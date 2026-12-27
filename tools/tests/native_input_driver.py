@@ -28,6 +28,7 @@ def main():
 
  flags=['/nologo','/std:c++20','/EHsc','/W4','/WX','/wd4100','/wd4505','/wd4458','/MTd' if a.msvc_debug else '/MT'] if msvc else ['-std=c++20','-pthread','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-parameter','-Wno-unused-variable','-Wno-misleading-indentation','-Wno-missing-field-initializers']
  includes=[out,ROOT,ROOT/'src/sys/sdl3',ROOT/'src/framework',ROOT/'src/ui/retained',ROOT/'src/ui/application',ROOT/'subprojects/packagefiles/sdl3/include',sdl]
+ if os.name=='nt' and not msvc:flags.remove('-pthread')
  flags+=[('/I' if msvc else '-I')+str(p) for p in includes]
  if a.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie','-no-pie']
  env={**os.environ,'TMP':str(out),'TEMP':str(out),'TMPDIR':str(out)}
