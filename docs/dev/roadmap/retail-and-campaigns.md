@@ -88,6 +88,22 @@ Completion substeps must keep three forms of evidence distinct:
   rerun on OpenGL, which again passes all 62 loads in order with no errors.
   None is an openQ4 defect. Gameplay between triggers remains unplayed.
 
+  **Nexus Hub ambush ([#310](https://github.com/openQ4/openQ4/issues/310), 27 December 2026).**
+  The convoy truck’s joint-bound collision box (`truck_clip_1`) already
+  overlapped the Harvester. After a missed sweep, the rising-platform
+  fallback pushed the Harvester off course. Single player now ignores
+  that existing overlap for scripted AI. Riders and new contacts keep
+  their usual behavior.
+
+  On Windows x64, an observer in the retail `game/hub1` map called
+  `map_hub1::eventSwitch` and fired `main_event_trigger` to play the ambush.
+  On both OpenGL and Vulkan, the left rear spike crossed Sgt. Bidwell’s
+  chest as he fell. At chest height the ankle-to-toe line passed within
+  10 map units of his chest joint in all 11 samples from 13.376 to 14.336
+  seconds, coming closest at 1.13 units. The blood effect followed Bidwell,
+  his health reached zero and he stayed down after the Harvester left.
+  The squad continued the scene.
+
   **Vehicle flashlights ([#311](https://github.com/openQ4/openQ4/issues/311), 27 December 2026).**
   The vehicle light now responds to the flashlight button in both modes.
   In single player on Windows x64, the retail `game/convoy2b` script put
