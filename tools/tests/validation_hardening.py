@@ -902,6 +902,8 @@ def validate_validation_wiring() -> None:
         # history and identity bans on a staged dedicated server with three
         # clients; mp_identity.py is wired.
         "mp_identity_smoke.py",
+        # Requires staged clients and retail maps for the live splitscreen match.
+        "mp_splitscreen_smoke.py",
         # Internet discovery through tools/master/openq4_master.py on loopback: a
         # staged dedicated server and a hidden client; master_protocol.py and
         # mp_server_discovery.py are wired.

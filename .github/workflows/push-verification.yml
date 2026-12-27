@@ -272,6 +272,8 @@ jobs:
             tools/tests/android_document_source.py \
             tools/tests/android_setup_task.py \
             tools/tests/android_setup_flow.py \
+            tools/tests/android_device_class_defaults.py \
+            tools/tests/android_removable_saf_storage.py \
             tools/tests/android_touch_setup.py \
             tools/tests/android_touch_layout.py \
             tools/tests/android_interface_setup.py \
@@ -481,6 +483,8 @@ jobs:
             tools/tests/mp_bot_navmesh_search.py \
             tools/tests/mp_bot_objectives.py \
             tools/tests/mp_bot_regressions.py \
+            tools/tests/mp_splitscreen_contract.py \
+            tools/tests/mp_splitscreen_smoke.py \
             tools/tests/mp_bot_recovery_traffic.py \
             tools/tests/mp_bot_server_menu.py \
             tools/tests/mp_instagib_contract.py \
@@ -975,6 +979,8 @@ jobs:
           python tools/tests/android_document_source.py
           python tools/tests/android_setup_task.py
           python tools/tests/android_setup_flow.py
+          python tools/tests/android_device_class_defaults.py --skip-live
+          python tools/tests/android_removable_saf_storage.py
           python tools/tests/android_touch_setup.py
           python tools/tests/android_touch_layout.py
           python tools/tests/android_interface_setup.py
@@ -1157,6 +1163,7 @@ jobs:
           python tools/tests/mp_bot_navmesh_search.py
           python tools/tests/mp_bot_objectives.py
           python tools/tests/mp_bot_regressions.py
+          python tools/tests/mp_splitscreen_contract.py
           python tools/tests/mp_bot_recovery_traffic.py
           python tools/tests/mp_bot_server_menu.py
           python tools/tests/mp_instagib_contract.py
