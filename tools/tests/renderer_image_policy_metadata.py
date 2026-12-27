@@ -25,7 +25,7 @@ STR = r'''
 '''
 IMAGE = r'''
  bool scratchImage=false,allowDownSize=true,levelLoadReferenced=false,referencedOutsideLevelLoad=false,retainedInLru=false;int scratchRequestedSamples=-1;
- int usage=0,filter=0,repeat=0,cubeFiles=0;unsigned flags=0;unsigned texnum=1;
+ int usage=0,filter=0,repeat=0,cubeFiles=0;unsigned flags=0;unsigned texnum=1;uint64_t storageGeneration=0;
  int GetFilter()const{return filter;}int GetRepeat()const{return repeat;}
  int GetUploadWidth()const{return opts.width;}int GetUploadHeight()const{return opts.height;}
  void ActuallyLoadImage(bool){++metadataNative;loaded=true;}
@@ -154,6 +154,11 @@ def unit(repository, changes=None):
     support=support.replace('bool IsFileBacked()const{return file;}','bool IsFileBacked()const{return file&&!scratchImage&&!opts.isPersistant;}')
     support=support.replace('struct Images {','struct idImageManager {'+MANAGER).replace('static Images* globalImages','static idImageManager* globalImages')
     support=support.replace('struct Decls {','struct Decls {void MediaPrint(const char*,...){}')
+    # The metadata tests exercise allocation on a split-resize cache miss.
+    support += """
+static bool vkSplitResizeParking=false;
+static bool VK_Image_TrySwapOrParkSplitResize(const idImage*,unsigned&,idImageOpts&,uint64_t&,int,int,int,int){return false;}
+"""
     methods=[]
     for file,signature in [('ImageManager.cpp','idImage\t*idImageManager::ImageFromFile('),('ImageManager.cpp','idImage *idImageManager::ImageHandleDeferred('),('ImageManager.cpp','idImage * idImageManager::ScratchImage('),('Image_load.cpp','void idImage::AllocImage( const idImageOpts'),('Image_load.cpp','void idImage::SetSamplerState('),('Image_load.cpp','void idImage::UploadScratch('),('Image_intrinsic.cpp','void idImage::MakeDefault(')]:
         methods.append(method(sources[file],signature))

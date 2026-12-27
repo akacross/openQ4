@@ -79,7 +79,7 @@ struct Common { template<class... T> void Warning(const char*,T...){} template<c
 struct { int frameCount=1; bool takingScreenshot=false; } tr;
 static bool R_SubmittedTakingScreenshot(){return tr.takingScreenshot;}
 struct { int frameCount=1; } backEnd;
-struct viewDef_t { struct { int x1=0,y1=0,x2=255,y2=255; } viewport; };
+struct viewDef_t { bool splitscreenActive=false; struct { int x1=0,y1=0,x2=255,y2=255; } viewport; };
 static bool hdrSceneRequested=false,hdrPreviewRequested=false;
 static bool VK_PostProcess_HDRSceneRequested(){return hdrSceneRequested;}
 static bool VK_HDRScene_PreviewRequested(const viewDef_t*){return hdrPreviewRequested;}
@@ -149,7 +149,14 @@ static constexpr size_t VK_VERTEX_RING_BYTES = 96u * 1024u * 1024u;
 static constexpr size_t VK_INDEX_RING_BYTES = 48u * 1024u * 1024u;
 struct vkRing_t { void* mapped=nullptr; int cursor=0; size_t capacity=VK_VERTEX_RING_BYTES; VmaAllocation allocation=nullptr; bool overflowWarned=false; bool growRequested=false; };
 struct Pipeline { VkPipeline pipeline{}; };
+static Cvar r_vkLazyRenderPass{false,0};
+struct PassTrim {};
+static void VK_RenderPassTrim_BeginFrame(PassTrim&,bool,const float*){}
+static void VK_Exec_FlushPendingWindowClear(){}
+static void VK_Exec_PassTraceEndFrame(const PassTrim&){}
 struct Executor {
+    PassTrim passTrim;
+    float clearColor[4]={};
     bool frameOpen=false,acquireWaitPending=false,displayColorMapped=false;
     bool acquireTimedOut=false; int acquireTimeoutFrame=0;
     int frameSlot=0; uint32_t swapImageIndex=0; VkCommandBuffer cmd=handle<VkCommandBuffer>(4);
