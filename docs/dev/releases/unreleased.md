@@ -783,15 +783,14 @@ the [development roadmap](../roadmap.md) for current scope.
 
 ## Change Log
 
-- **Dedicated servers can keep `bot_minPlayers` bots only while people are
-  present.** `bot_withHumans` (archived, default `0`) leaves existing
-  `bot_minPlayers` behaviour unchanged. Set it to `1` and `bot_minPlayers`
-  fills only while at least one human player, human spectator or pending human
-  connection is present; when the last person leaves, the autofill target drops
-  to zero, autofill bots are removed and an empty dedicated server can enter
-  its idle pause. Manually added (`addbot`) bots still stay on an empty server.
-  Arena Campaign sets `bot_minPlayers` to `0` and adds its authored bots with
-  `addbot`, so campaign matches are unaffected.
+- **Dedicated servers can keep bots only while people are present.**
+  `bot_withHumans` (archived, default `0`) leaves existing `bot_minPlayers`
+  behaviour unchanged. Set it to `1` and `bot_minPlayers` fills only while at
+  least one human player, human spectator or pending human connection is
+  present; when the last human leaves a dedicated server, every bot leaves,
+  including manually added (`addbot`) bots, so the empty server can idle-pause.
+  Listen servers and Arena Campaign (a listen server that adds its bots with
+  `addbot`) keep manually added bots, so campaign matches are unaffected.
 
 - **[Widescreen startup movies](../../user/startup-movies.md).** The id,
   Raven and Bethesda movies now play in 1080p straight from your Quake 4

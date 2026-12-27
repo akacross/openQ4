@@ -689,9 +689,12 @@ openQ4's bots play any multiplayer map with no per-map setup, so your server
 stays busy when it is quiet. Set **Fill With Bots** (`bot_minPlayers`) to the
 number of players you want and the server adds bots to reach it, freeing a
 slot each time a real player joins. Set `bot_withHumans 1` on a dedicated
-server if those autofill bots should leave when the last person disconnects,
-so the empty server can idle instead of simulating a bot-only match; manually
-added (`addbot`) bots still stay on an empty server. Both create-server bot
+server if bots should leave when the last person disconnects: `bot_minPlayers`
+only fills while a human is present, and when the last human leaves a dedicated
+server, every bot leaves, including manually added (`addbot`) bots, so the
+empty server can idle-pause instead of simulating a bot-only match. Listen
+servers and Arena Campaign (a listen server that adds its bots with `addbot`)
+keep manually added bots. Both create-server bot
 settings are on Create Server's **Match** tab, beside the player counts;
 **Bot Skill** uses the Arena campaign's names: Training, Rookie, Veteran,
 Nightmare and Impossible.
@@ -706,7 +709,7 @@ longer lines, and Quake 4's typing icon shows above it until it sends.
 | Setting | What it controls |
 |---|---|
 | `bot_minPlayers` | Keep the match topped up to this many players with bots (`0` turns bots off) |
-| `bot_withHumans` | When set (`1`), `bot_minPlayers` fills only while a human is connected or connecting, removing autofill bots after the last human leaves so an empty dedicated server can idle (`0` default) |
+| `bot_withHumans` | When set (`1`), `bot_minPlayers` fills only while a human is connected or connecting; when the last human leaves a dedicated server, every bot leaves (including manually added `addbot` bots) so the empty server can idle-pause, while listen servers and Arena Campaign keep manually added bots (`0` default) |
 | `bot_skill` | Bot difficulty, 1 (harmless) to 5 (unpleasant); default 3 |
 | `bot_skillVariance` | Spread bot skill this many levels either side of `bot_skill`, so a match is not all one difficulty |
 | `bot_characters` | `1` gives bots named characters with their own play style and voice; `0` uses anonymous bots on the plain skill curve |

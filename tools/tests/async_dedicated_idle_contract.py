@@ -505,17 +505,19 @@ int main() {
                "bot_withHumans did not keep the empty dedicated server paused after bot_minPlayers was set" );
 
         // 4c. Last human leaves with bot_withHumans 1 and bot_minPlayers 2:
-        // remaining autofill bot slots keep the server ticking until
-        // CheckMinPlayers removes them, then the empty dedicated server
-        // returns to 100 ms idle waits.
+        // remaining bot slots (both autofill and manual addbot bots) keep the
+        // dedicated server ticking until CheckMinPlayers removes every bot,
+        // then the empty dedicated server returns to 100 ms idle waits.
         resetEnv( srv );
         cvarStore.SetInt( "bot_withHumans", 1 );
         cvarStore.SetInt( "bot_minPlayers", 2 );
         srv.clients[ 0 ].clientState = SCS_INGAME;
         srv.clients[ 0 ].channel.remote.type = NA_IP;
         srv.clients[ 1 ].clientState = SCS_INGAME;
-        srv.clients[ 1 ].channel.remote.type = NA_BOT;
-        bool botRemoved = false;
+        srv.clients[ 1 ].channel.remote.type = NA_BOT; // autofill bot
+        srv.clients[ 2 ].clientState = SCS_INGAME;
+        srv.clients[ 2 ].channel.remote.type = NA_BOT; // manual addbot bot
+        int botsRemoved = 0;
         gameStore.onRunFrame = [&]( int ) {
             bool humanPresent = false;
             for ( int i = 0; i < MAX_ASYNC_CLIENTS; ++i ) {
@@ -524,9 +526,15 @@ int main() {
                     humanPresent = true;
                 }
             }
-            if ( !humanPresent && srv.clients[ 1 ].clientState >= SCS_PUREWAIT ) {
-                srv.clients[ 1 ].clientState = SCS_ZOMBIE;
-                botRemoved = true;
+            if ( !humanPresent ) {
+                for ( int i = MAX_ASYNC_CLIENTS - 1; i >= 0; --i ) {
+                    if ( srv.clients[ i ].clientState >= SCS_PUREWAIT &&
+                         srv.clients[ i ].channel.remote.type == NA_BOT ) {
+                        srv.clients[ i ].clientState = SCS_ZOMBIE;
+                        ++botsRemoved;
+                        break;
+                    }
+                }
             }
         };
         srv.serverPort.packets.push_back( { 5, 'D' } );
@@ -537,25 +545,82 @@ int main() {
             return false;
         };
         srv.RunFrame( true );
-        if ( !botRemoved ) {
-            check( !srv.ShouldPauseEmptyDedicated(), "server paused before remaining autofill bot was removed" );
+        if ( botsRemoved < 2 ) {
+            check( !srv.ShouldPauseEmptyDedicated(), "server paused before all remaining bots were removed" );
         }
-        while ( simClockMs < 80 && !botRemoved ) {
+        while ( simClockMs < 120 && botsRemoved < 2 ) {
             srv.RunFrame( true );
+            if ( botsRemoved == 1 ) {
+                check( !srv.ShouldPauseEmptyDedicated(), "server paused while a manual bot still held a slot" );
+            }
             if ( srv.gameTimeResidual < AsyncServer_NextGameFrameMsec( srv.gameFrame ) ) {
                 ++simClockMs;
             }
         }
-        check( botRemoved && srv.clients[ 1 ].clientState == SCS_ZOMBIE,
-               "bot_withHumans did not remove autofill bot after the last human left" );
-        check( srv.ShouldPauseEmptyDedicated(), "server did not resume idle pause after bot_withHumans cleared the autofill roster" );
+        check( botsRemoved == 2 && srv.clients[ 1 ].clientState == SCS_ZOMBIE &&
+               srv.clients[ 2 ].clientState == SCS_ZOMBIE,
+               "bot_withHumans did not remove both autofill and manual bots after the last human left" );
+        check( srv.ShouldPauseEmptyDedicated(), "server did not resume idle pause after bot_withHumans cleared every bot" );
         const int framesAfterHumansLeft = gameStore.runFrameCalls;
         srv.serverPort.blockingTimeouts.clear();
         for ( int pass = 0; pass < 5; ++pass ) {
             srv.RunFrame( true );
         }
         check( gameStore.runFrameCalls == framesAfterHumansLeft && srv.serverPort.blockingTimeouts.size() == 5,
-               "server did not stay paused after bot_withHumans removed the last autofill bot" );
+               "server did not stay paused after bot_withHumans removed the last bot" );
+
+        // 4d. Last human leaves with bot_withHumans 1 and bot_minPlayers 0 while
+        // a manually added (addbot) bot is present: the bot slot keeps the
+        // dedicated server ticking until CheckMinPlayers removes it, then the
+        // server enters 100 ms idle waits.
+        resetEnv( srv );
+        cvarStore.SetInt( "bot_withHumans", 1 );
+        cvarStore.SetInt( "bot_minPlayers", 0 );
+        srv.clients[ 0 ].clientState = SCS_INGAME;
+        srv.clients[ 0 ].channel.remote.type = NA_IP;
+        srv.clients[ 1 ].clientState = SCS_INGAME;
+        srv.clients[ 1 ].channel.remote.type = NA_BOT;
+        bool manualBotRemoved = false;
+        gameStore.onRunFrame = [&]( int ) {
+            bool humanPresent = false;
+            for ( int i = 0; i < MAX_ASYNC_CLIENTS; ++i ) {
+                if ( srv.clients[ i ].clientState >= SCS_PUREWAIT &&
+                     srv.clients[ i ].channel.remote.type != NA_BOT ) {
+                    humanPresent = true;
+                }
+            }
+            if ( !humanPresent && srv.clients[ 1 ].clientState >= SCS_PUREWAIT ) {
+                srv.clients[ 1 ].clientState = SCS_ZOMBIE;
+                manualBotRemoved = true;
+            }
+        };
+        srv.serverPort.packets.push_back( { 5, 'D' } );
+        srv.onPacket = [&]( byte kind ) -> bool {
+            if ( kind == 'D' ) {
+                srv.clients[ 0 ].clientState = SCS_ZOMBIE;
+            }
+            return false;
+        };
+        srv.RunFrame( true );
+        if ( !manualBotRemoved ) {
+            check( !srv.ShouldPauseEmptyDedicated(), "server paused before remaining manual bot was removed" );
+        }
+        while ( simClockMs < 80 && !manualBotRemoved ) {
+            srv.RunFrame( true );
+            if ( srv.gameTimeResidual < AsyncServer_NextGameFrameMsec( srv.gameFrame ) ) {
+                ++simClockMs;
+            }
+        }
+        check( manualBotRemoved && srv.clients[ 1 ].clientState == SCS_ZOMBIE,
+               "bot_withHumans with bot_minPlayers 0 did not remove manual bot after the last human left" );
+        check( srv.ShouldPauseEmptyDedicated(), "server did not enter idle pause after removing manual bot" );
+        const int framesAfterManualDrain = gameStore.runFrameCalls;
+        srv.serverPort.blockingTimeouts.clear();
+        for ( int pass = 0; pass < 5; ++pass ) {
+            srv.RunFrame( true );
+        }
+        check( gameStore.runFrameCalls == framesAfterManualDrain && srv.serverPort.blockingTimeouts.size() == 5,
+               "server did not stay paused after bot_withHumans removed the manual bot" );
 
         // 5. 40 OOB queries spaced 50 ms apart followed by a client join at 2050 ms:
         // housekeeping must keep running every <= 100 ms throughout the query stream,
@@ -1000,10 +1065,17 @@ def verify_static_wiring() -> None:
 
     bot_cpp = (ROOT / "src/game/bots/Bot.cpp").read_text(encoding="utf-8")
     check_min = function_body(bot_cpp, "void rvBotManager::CheckMinPlayers(")
+    require("if ( !bot_enable.GetBool() )" in check_min, "CheckMinPlayers must return early when bot_enable is 0")
+    require('cvarSystem->GetCVarBool( "net_serverDedicated" )' in check_min,
+            "CheckMinPlayers must distinguish dedicated servers from listen servers")
     require("bot_withHumans.GetBool()" in check_min, "CheckMinPlayers must honour bot_withHumans")
-    require("humans == 0" in check_min, "CheckMinPlayers must drop autofill target when no human is present")
-    require("autoFillBots" in check_min, "CheckMinPlayers must only drain autofill bots when empty")
-    require("PickBotToRemove( true, true )" in check_min, "CheckMinPlayers must drain autofill bots even from live rounds/duels when empty")
+    require("humans == 0" in check_min, "CheckMinPlayers must drain bots when no human is present")
+    require("activeBots" in check_min, "CheckMinPlayers must count all active bots (including unspawned) for dedicated drain")
+    require("PickBotToRemove( false, true )" in check_min,
+            "CheckMinPlayers must drain manual and autofill bots (even from live rounds/duels) on an empty dedicated server")
+    require("autoFillBots" in check_min, "CheckMinPlayers must keep manual bots on a listen server")
+    require("PickBotToRemove( true, true )" in check_min,
+            "CheckMinPlayers must drain only autofill bots on a listen server")
     require("RemoveBotAt( PickBotToRemove() );" in check_min, "CheckMinPlayers over-target path must preserve default PickBotToRemove() selection")
     pending_branch = function_body(check_min, "if ( clientConnectionPending[i] )")
     require("humans++" in pending_branch and "players" not in pending_branch and "connected" not in pending_branch,
@@ -1018,6 +1090,336 @@ def verify_static_wiring() -> None:
         ("bool idGameLocal::RunServerShutdown(", "g_serverShutdownPending.SetBool( false );"),
     ):
         require(needle in function_body(network, sig), f"{sig} must keep g_serverShutdownPending in sync")
+
+
+BOT_MIN_PLAYERS_SUPPORT = r'''
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+constexpr int MAX_CLIENTS = 32;
+constexpr int BOT_MINPLAYERS_BACKOFF_MSEC = 30000;
+
+template <typename T>
+T Max( T a, T b ) { return a > b ? a : b; }
+
+struct TestCVar {
+    int intVal = 0;
+    int GetInteger() const { return intVal; }
+    bool GetBool() const { return intVal != 0; }
+};
+
+static TestCVar bot_enable{ 1 };
+static TestCVar bot_minPlayers{ 0 };
+static TestCVar bot_withHumans{ 0 };
+
+struct TestCVarSystem {
+    std::unordered_map<std::string, int> values;
+    void SetInt( const char *name, int v ) { values[ name ] = v; }
+    bool GetCVarBool( const char *name ) const {
+        auto it = values.find( name );
+        return it != values.end() && it->second != 0;
+    }
+};
+static TestCVarSystem cvarStore, *cvarSystem = &cvarStore;
+
+struct idEntity {
+    bool isPlayer = false;
+    bool IsType( int type ) const { return isPlayer && type == 1; }
+};
+
+struct idPlayer : idEntity {
+    bool wantSpectate = false;
+    idPlayer() { isPlayer = true; }
+    static int GetClassType() { return 1; }
+};
+
+struct TestServerInfo {
+    std::unordered_map<std::string, int> values;
+    int GetInt( const char *name ) const {
+        auto it = values.find( name );
+        return it == values.end() ? 0 : it->second;
+    }
+};
+
+struct TestGameLocal {
+    int time = 0;
+    int numClients = MAX_CLIENTS;
+    idEntity *entities[ MAX_CLIENTS ]{};
+    TestServerInfo serverInfo;
+};
+static TestGameLocal gameLocal;
+
+static bool remoteHumanAddr[ MAX_CLIENTS ]{};
+static bool IsRemoteHumanClientAddress( int clientNum ) {
+    return clientNum >= 0 && clientNum < MAX_CLIENTS && remoteHumanAddr[ clientNum ];
+}
+
+struct TestBot {
+    bool active = false;
+    bool autoFill = false;
+    bool IsActive() const { return active; }
+    bool IsAutoFill() const { return active && autoFill; }
+};
+
+struct PickCall {
+    bool autoFillOnly = false;
+    bool allowInterruptLive = false;
+    int picked = -1;
+};
+
+struct rvBotManager {
+    TestBot bots[ MAX_CLIENTS ]{};
+    bool clientConnectionPending[ MAX_CLIENTS ]{};
+    int nextMinPlayerCheck = 0;
+
+    int addBotCalls = 0;
+    bool addBotSucceeds = true;
+    std::vector<PickCall> pickCalls;
+    std::vector<int> removedClients;
+
+    bool AddBot( const char *, int, bool, bool ) {
+        ++addBotCalls;
+        return addBotSucceeds;
+    }
+
+    int PickBotToRemove( bool autoFillOnly = false, bool allowInterruptLive = false ) const {
+        int picked = -1;
+        for ( int i = MAX_CLIENTS - 1; i >= 0; --i ) {
+            if ( !bots[ i ].IsActive() ) {
+                continue;
+            }
+            if ( autoFillOnly && !bots[ i ].IsAutoFill() ) {
+                continue;
+            }
+            picked = i;
+            break;
+        }
+        const_cast<rvBotManager *>( this )->pickCalls.push_back( { autoFillOnly, allowInterruptLive, picked } );
+        return picked;
+    }
+
+    bool RemoveBotAt( int clientNum ) {
+        if ( clientNum < 0 || clientNum >= MAX_CLIENTS || !bots[ clientNum ].IsActive() ) {
+            return false;
+        }
+        removedClients.push_back( clientNum );
+        bots[ clientNum ].active = false;
+        bots[ clientNum ].autoFill = false;
+        gameLocal.entities[ clientNum ] = nullptr;
+        return true;
+    }
+
+    void CheckMinPlayers( void );
+};
+
+/* @CHECK_MIN_PLAYERS@ */
+'''
+
+BOT_MIN_PLAYERS_MAIN = r'''
+static void check( bool ok, const char *message ) {
+    if ( !ok ) {
+        throw std::runtime_error( message );
+    }
+}
+
+struct TestScenario {
+    rvBotManager mgr;
+    idPlayer playerPool[ MAX_CLIENTS ];
+
+    void reset( bool dedicated, int minPlayers, bool withHumans, bool enable = true ) {
+        mgr = rvBotManager{};
+        gameLocal = TestGameLocal{};
+        gameLocal.serverInfo.values[ "si_maxPlayers" ] = 8;
+        gameLocal.serverInfo.values[ "si_privatePlayers" ] = 0;
+        for ( int i = 0; i < MAX_CLIENTS; ++i ) {
+            playerPool[ i ] = idPlayer{};
+            remoteHumanAddr[ i ] = false;
+        }
+        cvarStore.SetInt( "net_serverDedicated", dedicated ? 1 : 0 );
+        bot_enable.intVal = enable ? 1 : 0;
+        bot_minPlayers.intVal = minPlayers;
+        bot_withHumans.intVal = withHumans ? 1 : 0;
+    }
+
+    void addHuman( int slot, bool spectate = false ) {
+        playerPool[ slot ] = idPlayer{};
+        playerPool[ slot ].wantSpectate = spectate;
+        gameLocal.entities[ slot ] = &playerPool[ slot ];
+    }
+
+    void addPendingHuman( int slot, bool validRemote = true ) {
+        mgr.clientConnectionPending[ slot ] = true;
+        remoteHumanAddr[ slot ] = validRemote;
+    }
+
+    void addBot( int slot, bool autoFill, bool spawned = true ) {
+        mgr.bots[ slot ].active = true;
+        mgr.bots[ slot ].autoFill = autoFill;
+        if ( spawned ) {
+            playerPool[ slot ] = idPlayer{};
+            gameLocal.entities[ slot ] = &playerPool[ slot ];
+        }
+    }
+
+    void step() {
+        gameLocal.time = mgr.nextMinPlayerCheck;
+        mgr.CheckMinPlayers();
+    }
+};
+
+int main() {
+    try {
+        TestScenario s;
+
+        // 1. Dedicated + bot_withHumans 1 + bot_minPlayers 2 + no humans:
+        // drains autofill, spawned manual, and unspawned manual bots one per
+        // check via PickBotToRemove(false, true), then stops cleanly.
+        s.reset( true, 2, true );
+        s.addBot( 1, true, true );    // autofill, spawned
+        s.addBot( 2, false, true );   // manual addbot, spawned
+        s.addBot( 3, false, false );  // manual addbot, not yet spawned
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients.back() == 3 &&
+               !s.mgr.pickCalls.back().autoFillOnly && s.mgr.pickCalls.back().allowInterruptLive,
+               "dedicated empty drain did not remove unspawned manual bot with PickBotToRemove(false, true)" );
+        s.step();
+        check( s.mgr.removedClients.size() == 2 && s.mgr.removedClients.back() == 2 &&
+               !s.mgr.pickCalls.back().autoFillOnly && s.mgr.pickCalls.back().allowInterruptLive,
+               "dedicated empty drain did not remove spawned manual bot" );
+        s.step();
+        check( s.mgr.removedClients.size() == 3 && s.mgr.removedClients.back() == 1 &&
+               !s.mgr.pickCalls.back().autoFillOnly && s.mgr.pickCalls.back().allowInterruptLive,
+               "dedicated empty drain did not remove autofill bot" );
+        s.step();
+        check( s.mgr.removedClients.size() == 3 && s.mgr.addBotCalls == 0,
+               "dedicated empty server did not stay idle after draining all bots" );
+
+        // 2. Dedicated + bot_withHumans 1 + bot_minPlayers 0 + no humans:
+        // manual addbot bots must still leave even though bot_minPlayers is 0.
+        s.reset( true, 0, true );
+        s.addBot( 1, false, true );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients[ 0 ] == 1 &&
+               !s.mgr.pickCalls.back().autoFillOnly && s.mgr.pickCalls.back().allowInterruptLive &&
+               s.mgr.addBotCalls == 0,
+               "dedicated empty server with bot_withHumans 1 and bot_minPlayers 0 failed to drain manual bot" );
+
+        // 3. Dedicated + bot_withHumans 1 + bot_minPlayers 0 + human present
+        // (playing, spectating, or pending remote): manual bots stay and no autofill runs.
+        for ( int mode = 0; mode < 3; ++mode ) {
+            s.reset( true, 0, true );
+            s.addBot( 1, false, true );
+            if ( mode == 0 ) s.addHuman( 0, false );
+            else if ( mode == 1 ) s.addHuman( 0, true );
+            else s.addPendingHuman( 0, true );
+            s.step();
+            check( s.mgr.removedClients.empty() && s.mgr.addBotCalls == 0 && s.mgr.bots[ 1 ].IsActive(),
+                   "dedicated server with bot_minPlayers 0 altered bots while a human was present" );
+        }
+
+        // 4. Dedicated + bot_withHumans 1 + bot_enable 0 + no humans: untouched.
+        s.reset( true, 2, true, false );
+        s.addBot( 1, false, true );
+        s.step();
+        check( s.mgr.removedClients.empty() && s.mgr.addBotCalls == 0 && s.mgr.bots[ 1 ].IsActive(),
+               "bot_enable 0 modified bots" );
+
+        // 5. Listen server + bot_withHumans 1 + bot_minPlayers 0 (Arena Campaign):
+        // manual bots stay even if humans == 0 or humans == 1.
+        s.reset( false, 0, true );
+        s.addBot( 1, false, true );
+        s.step();
+        check( s.mgr.removedClients.empty() && s.mgr.addBotCalls == 0 && s.mgr.bots[ 1 ].IsActive(),
+               "listen server (Arena Campaign) with bot_minPlayers 0 removed manual bot" );
+
+        // 6. Listen server + bot_withHumans 1 + bot_minPlayers 2 + no humans:
+        // drains autofill bots via PickBotToRemove(true, true), keeps manual bots.
+        s.reset( false, 2, true );
+        s.addBot( 1, true, true );   // autofill
+        s.addBot( 2, false, true );  // manual
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients[ 0 ] == 1 &&
+               s.mgr.pickCalls.back().autoFillOnly && s.mgr.pickCalls.back().allowInterruptLive &&
+               s.mgr.bots[ 2 ].IsActive(),
+               "listen server empty drain did not restrict removal to autofill bots" );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.addBotCalls == 0 && s.mgr.bots[ 2 ].IsActive(),
+               "listen server empty drain removed manual addbot bot" );
+
+        // 7. Listen server + bot_withHumans 1 + bot_minPlayers 2 + local human:
+        // local player counts as human and autofill fills to bot_minPlayers.
+        s.reset( false, 2, true );
+        s.addHuman( 0, false );
+        s.step();
+        check( s.mgr.addBotCalls == 1 && s.mgr.removedClients.empty(),
+               "listen server with local human did not autofill to bot_minPlayers" );
+
+        // 8. bot_withHumans 0 unchanged (dedicated & listen):
+        // (a) bot_minPlayers 0 + manual bot + no humans: untouched.
+        s.reset( true, 0, false );
+        s.addBot( 1, false, true );
+        s.step();
+        check( s.mgr.removedClients.empty() && s.mgr.addBotCalls == 0 && s.mgr.bots[ 1 ].IsActive(),
+               "bot_withHumans 0 with bot_minPlayers 0 altered manual bot" );
+        // (b) bot_minPlayers 2 + no humans: fills with autofill bots.
+        s.reset( true, 2, false );
+        s.step();
+        check( s.mgr.addBotCalls == 1 && s.mgr.removedClients.empty(),
+               "bot_withHumans 0 did not autofill an empty dedicated server" );
+        // (c) bot_minPlayers 2 over target: removes via default PickBotToRemove(false, false).
+        s.reset( true, 2, false );
+        s.addBot( 1, true, true );
+        s.addBot( 2, true, true );
+        s.addBot( 3, false, true );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 &&
+               !s.mgr.pickCalls.back().autoFillOnly && !s.mgr.pickCalls.back().allowInterruptLive,
+               "bot_withHumans 0 over-target removal did not use default PickBotToRemove()" );
+
+        // 9. Occupied server with bot_withHumans 1 + bot_minPlayers 2:
+        // (a) Over-target uses default PickBotToRemove(false, false).
+        s.reset( true, 2, true );
+        s.addHuman( 0, false );
+        s.addBot( 1, true, true );
+        s.addBot( 2, true, true );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 &&
+               !s.mgr.pickCalls.back().autoFillOnly && !s.mgr.pickCalls.back().allowInterruptLive,
+               "occupied server over-target removal did not use default PickBotToRemove()" );
+        // (b) Human spectator counts as human (no drain) but not as playing toward wanted.
+        s.reset( true, 2, true );
+        s.addHuman( 0, true );
+        s.addBot( 1, true, true );
+        s.step();
+        check( s.mgr.addBotCalls == 1 && s.mgr.removedClients.empty(),
+               "human spectator did not keep bot_withHumans active while filling to bot_minPlayers" );
+        // (c) Pending remote human prevents drain and does not count as players/connected.
+        s.reset( true, 2, true );
+        s.addPendingHuman( 0, true );
+        s.addBot( 1, true, true );
+        s.step();
+        check( s.mgr.addBotCalls == 1 && s.mgr.removedClients.empty(),
+               "pending remote human did not keep bot_withHumans active without altering players/connected" );
+
+        std::puts( "bot_withHumans CheckMinPlayers contract: PASS" );
+        return 0;
+    } catch ( const std::exception &e ) {
+        std::fprintf( stderr, "FAIL: %s\n", e.what() );
+        return 1;
+    }
+}
+'''
+
+
+def build_bot_min_players_source() -> str:
+    bot_cpp = (ROOT / "src/game/bots/Bot.cpp").read_text(encoding="utf-8")
+    check_min = function_body(bot_cpp, "void rvBotManager::CheckMinPlayers(")
+    return BOT_MIN_PLAYERS_SUPPORT.replace("/* @CHECK_MIN_PLAYERS@ */", check_min) + BOT_MIN_PLAYERS_MAIN
 
 
 def build_server_source() -> str:
@@ -1082,6 +1484,7 @@ def main() -> int:
         path = Path(directory)
         run_cpp(compiler, path, "server_idle", build_server_source())
         run_cpp(compiler, path, "async_timer", build_timer_source())
+        run_cpp(compiler, path, "bot_min_players", build_bot_min_players_source())
     print("async_dedicated_idle_contract: ok")
     return 0
 

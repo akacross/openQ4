@@ -675,9 +675,12 @@ def validate_wiring() -> None:
         "bot character shutdown",
     )
 
-    # bot_withHumans gates bot_minPlayers autofill on connected/pending humans
-    # and removes only autofill bots when the last human leaves, keeping manual
-    # addbot bots intact while preserving default bot_withHumans 0 behaviour.
+    # bot_withHumans gates bot_minPlayers autofill on connected/pending humans.
+    # When the last human leaves a dedicated server, every bot (including manual
+    # addbot bots and bots on servers with bot_minPlayers 0) is drained so the
+    # empty server can idle-pause; listen servers (including Arena Campaign)
+    # drain only autofill bots and keep manual addbot bots; bot_withHumans 0 is
+    # unchanged.
     bot_h = strip_comments(read(mp / "bots" / "Bot.h"))
     require(
         bot_h,
@@ -689,15 +692,26 @@ def validate_wiring() -> None:
     check_min_at = bot_cpp.index("void rvBotManager::CheckMinPlayers(")
     check_min = braced_body(bot_cpp, check_min_at, "rvBotManager::CheckMinPlayers")
     for needle in (
+        "if ( !bot_enable.GetBool() )",
+        'cvarSystem->GetCVarBool( "net_serverDedicated" )',
+        "if ( wanted <= 0 && !( bot_withHumans.GetBool() && isDedicated ) )",
         "bot_withHumans.GetBool()",
         "humans == 0",
         "clientConnectionPending[i]",
+        "bots[i].IsActive()",
         "bots[i].IsAutoFill()",
+        "RemoveBotAt( PickBotToRemove( false, true ) );",
         "RemoveBotAt( PickBotToRemove( true, true ) );",
         "AddBot( NULL, -1, false, true )",
         "RemoveBotAt( PickBotToRemove() );",
     ):
         require(check_min, needle, "rvBotManager::CheckMinPlayers bot_withHumans wiring")
+    require_order(
+        check_min,
+        "if ( !bot_enable.GetBool() )",
+        "if ( bot_withHumans.GetBool() && humans == 0 )",
+        "bot_enable 0 must return before empty-server drain",
+    )
     require_order(
         check_min,
         "bot_withHumans.GetBool()",
@@ -712,11 +726,15 @@ def validate_wiring() -> None:
     )
 
     # Point 1: pending connections must only influence the bot_withHumans human
-    # presence check and never alter players/connected counts.
+    # presence check and never alter players/connected counts.  Active bots are
+    # counted both for spawned entities and unspawned bot slots so no bot is
+    # left behind during dedicated empty drain.
     has_player_at = check_min.index("if ( hasPlayer )")
     has_player_open = check_min.index("{", has_player_at)
     has_player_body = braced_body(check_min, has_player_at, "CheckMinPlayers hasPlayer branch")
     non_player_rest = check_min[has_player_open + len(has_player_body) + 2 :]
+    require(has_player_body, "activeBots++;", "CheckMinPlayers counts spawned active bots")
+    require(non_player_rest, "activeBots++;", "CheckMinPlayers counts unspawned active bots")
     for forbidden in ("connected++", "players++", "numBots++"):
         if forbidden in non_player_rest:
             raise AssertionError(
@@ -726,19 +744,34 @@ def validate_wiring() -> None:
     pending_body = braced_body(check_min, pending_at, "CheckMinPlayers pending connection branch")
     for needle in ("humans++", "IsRemoteHumanClientAddress( i )", "clientConnectionPending[i] = false;"):
         require(pending_body, needle, "pending connection validation in CheckMinPlayers")
-    for forbidden in ("players", "connected"):
+    for forbidden in ("players", "connected", "numBots", "activeBots", "autoFillBots"):
         if forbidden in pending_body:
             raise AssertionError(
                 f"pending connection branch in CheckMinPlayers must not touch {forbidden}"
             )
 
-    # Point 2: autofill-only PickBotToRemove selection is restricted to the
-    # bot_withHumans empty-server drain; normal over-target uses PickBotToRemove().
+    # Point 2: empty-server drain removes all bots (including manual addbot
+    # bots) on a dedicated server, drains only autofill bots on a listen server,
+    # guards wanted <= 0 before autofill/over-target logic, and preserves default
+    # PickBotToRemove() on the normal over-target path (bot_withHumans 0 and
+    # occupied servers).
     empty_drain_at = check_min.index("if ( bot_withHumans.GetBool() && humans == 0 )")
     empty_drain_open = check_min.index("{", empty_drain_at)
     empty_drain_body = braced_body(check_min, empty_drain_at, "CheckMinPlayers bot_withHumans drain")
-    require(empty_drain_body, "RemoveBotAt( PickBotToRemove( true, true ) );", "empty-server autofill drain")
+    ded_drain_at = empty_drain_body.index("if ( isDedicated )")
+    ded_drain_body = braced_body(empty_drain_body, ded_drain_at, "dedicated empty-server drain")
+    require(ded_drain_body, "if ( activeBots > 0 )", "dedicated drain checks all active bots")
+    require(ded_drain_body, "RemoveBotAt( PickBotToRemove( false, true ) );", "dedicated drain removes manual bots too")
+    listen_drain_at = empty_drain_body.index("else if ( autoFillBots > 0 )")
+    listen_drain_body = braced_body(empty_drain_body, listen_drain_at, "listen empty-server drain")
+    require(listen_drain_body, "RemoveBotAt( PickBotToRemove( true, true ) );", "listen drain removes only autofill bots")
     after_drain = check_min[empty_drain_open + len(empty_drain_body) + 2 :]
+    require_order(
+        after_drain,
+        "if ( wanted <= 0 )",
+        "AddBot( NULL, -1, false, true )",
+        "wanted <= 0 must return before autofill when humans are present",
+    )
     require(after_drain, "RemoveBotAt( PickBotToRemove() );", "default over-target removal path")
     if "PickBotToRemove(" in after_drain.replace("PickBotToRemove()", ""):
         raise AssertionError(

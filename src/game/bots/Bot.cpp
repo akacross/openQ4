@@ -12649,8 +12649,13 @@ void rvBotManager::CheckMinPlayers( void ) {
 	}
 	nextMinPlayerCheck = gameLocal.time + 2000;
 
+	if ( !bot_enable.GetBool() ) {
+		return;
+	}
+
 	const int wanted = bot_minPlayers.GetInteger();
-	if ( wanted <= 0 || !bot_enable.GetBool() ) {
+	const bool isDedicated = cvarSystem->GetCVarBool( "net_serverDedicated" );
+	if ( wanted <= 0 && !( bot_withHumans.GetBool() && isDedicated ) ) {
 		return;
 	}
 
@@ -12663,6 +12668,7 @@ void rvBotManager::CheckMinPlayers( void ) {
 	int connected		= 0;
 	int humans			= 0;
 	int numBots			= 0;
+	int activeBots		= 0;
 	int autoFillBots	= 0;
 
 	for ( int i = 0; i < MAX_CLIENTS; i++ ) {
@@ -12674,6 +12680,7 @@ void rvBotManager::CheckMinPlayers( void ) {
 			connected++;
 			if ( bots[i].IsActive() ) {
 				numBots++;
+				activeBots++;
 				if ( bots[i].IsAutoFill() ) {
 					autoFillBots++;
 				}
@@ -12685,8 +12692,11 @@ void rvBotManager::CheckMinPlayers( void ) {
 				}
 			}
 		} else {
-			if ( bots[i].IsAutoFill() ) {
-				autoFillBots++;
+			if ( bots[i].IsActive() ) {
+				activeBots++;
+				if ( bots[i].IsAutoFill() ) {
+					autoFillBots++;
+				}
 			}
 			if ( clientConnectionPending[i] ) {
 				// Re-validate pending slots against the server so a missed
@@ -12700,14 +12710,23 @@ void rvBotManager::CheckMinPlayers( void ) {
 		}
 	}
 
-	// bot_withHumans keeps Minimum Players fill off an empty server: with no
-	// human connected or connecting, the fill target drops to zero and only
-	// autofill bots are removed so an empty dedicated server can enter its
-	// idle pause.  Manually added bots (addbot) stay put.
+	// bot_withHumans keeps bots off an empty server: with no human player,
+	// human spectator or pending remote human connection present, a dedicated
+	// server drains every bot (including manually added addbot bots) so it can
+	// enter its idle pause.  On a listen server, only autofill bots are drained
+	// and manually added bots (such as Arena Campaign opponents) stay put.
 	if ( bot_withHumans.GetBool() && humans == 0 ) {
-		if ( autoFillBots > 0 ) {
+		if ( isDedicated ) {
+			if ( activeBots > 0 ) {
+				RemoveBotAt( PickBotToRemove( false, true ) );
+			}
+		} else if ( autoFillBots > 0 ) {
 			RemoveBotAt( PickBotToRemove( true, true ) );
 		}
+		return;
+	}
+
+	if ( wanted <= 0 ) {
 		return;
 	}
 
@@ -12782,7 +12801,7 @@ int rvBotManager::PickBotToRemove( bool autoFillOnly, bool allowInterruptLive ) 
 
 			// Removing someone mid-duel forfeits it, and pulling a living
 			// player out of a live round changes who wins it; those wait
-			// unless the server is empty and draining autofill bots.
+			// unless the server is empty and draining bots for bot_withHumans.
 			if ( !allowInterruptLive && playing && matchLive && seatedMode ) {
 				continue;
 			}

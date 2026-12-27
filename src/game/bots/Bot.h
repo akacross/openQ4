@@ -746,7 +746,7 @@ private:
 	// The bot autofill should remove now, or -1 to wait: from the larger team,
 	// dead or queued before alive, and never a seated duel or a live round
 	// player in the middle of what they are playing unless allowInterruptLive
-	// is set (draining autofill bots on an empty server for bot_withHumans).
+	// is set (draining bots on an empty server for bot_withHumans).
 	int						PickBotToRemove( bool autoFillOnly = false, bool allowInterruptLive = false ) const;
 	bool					RemoveBotAt( int clientNum );
 	void					UpdateLeaderChat( void );

@@ -4882,9 +4882,10 @@ bool idAsyncServer::ShouldPauseEmptyDedicated( void ) const {
 	}
 	if ( cvarSystem != NULL ) {
 		// bot_withHumans leaves bot_minPlayers idle on an empty server: once the
-		// last human leaves, existing autofill bots still occupy client slots
-		// (>= SCS_PUREWAIT above) so the server keeps ticking until CheckMinPlayers
-		// removes them, and manual addbot slots keep the server ticking as well.
+		// last human leaves, any remaining bots (both autofill and manually added
+		// addbot bots) still occupy client slots (>= SCS_PUREWAIT above), so the
+		// dedicated server keeps ticking until CheckMinPlayers removes every bot
+		// and only then enters its idle pause.
 		if ( cvarSystem->GetCVarBool( "bot_enable" ) &&
 			 cvarSystem->GetCVarInteger( "bot_minPlayers" ) > 0 &&
 			 !cvarSystem->GetCVarBool( "bot_withHumans" ) ) {
