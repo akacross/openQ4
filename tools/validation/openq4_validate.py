@@ -523,6 +523,7 @@ def run_python_tests(args: argparse.Namespace, root: Path, env: dict[str, str]) 
         root / "tools" / "tests" / "aas_compiler_contract.py",
         root / "tools" / "tests" / "aas_routing_capacity.py",
         root / "tools" / "tests" / "aas_walk_links.py",
+        root / "tools" / "tests" / "aas_brush_bevels.py",
         root / "tools" / "tests" / "stock_aas_availability.py",
         root / "tools" / "tests" / "aas_settings_contract.py",
         root / "tools" / "tests" / "arena_campaign.py",
