@@ -71,6 +71,27 @@ out of date the next time the map loads.
 
 ## Bio Processing navigation leak (#304)
 
+Run `runAAS game/m05_bio` if the compiled geometry already
+matches the source, or `dmap game/m05_bio.map` for a full rebuild. Keep the
+original brush order. The fix takes effect when the compiler writes new
+navigation files.
+
+### Cause and fix
+
+Expanding a straight prism along a coordinate axis only requires extending
+the caps and expanding its cross-section by a rectangle. The existing faces
+and axial planes supply those directions. Previously, the compiler also
+calculated bevels from clipped edges. Small rounding errors at opposite ends
+of a vertical crate edge made it look tilted. The extra plane opened a gap
+in the navigation geometry above the crate.
+
+`idBrush::AddBevelsForAxialBox` now identifies these prisms from the face
+normals. All non-axial normals must have a zero component along the same
+axis. Other brushes still get the full edge bevel pass. The compiler keeps
+the existing axial tolerance, outside flood and map checksum checks.
+
+### Reproduction before the fix
+
 On Windows x64 at `7da90350d`, `dmap game/m05_bio.map` on the installed
 Awakening source without hidef2k reproduced the partial build in
 [issue #304](https://github.com/openQ4/openQ4/issues/304#issuecomment-8107775074).
@@ -89,14 +110,25 @@ for `aas48`. In both generated brush maps, a plane with normal
 `(0 -0.9999999404 0.0003255208)` leaves a gap of about 0.076 units along
 Y at `z = -120`. Both leak trails pass through that gap.
 
-To isolate the order dependence, move the first two face lines of worldspawn
-primitive 41 (`crate1_top`) below the four `crate1_side` lines without changing
-their values. The two surfaces now meet and both sizes build. Reversing all
-six lines also works. A full compile with the two top faces last preserved
-the CRC and produced all five files. In 60-second single-player runs with
-the rebuilt and original files, both marines reached their first scripted
-stops by 40 seconds. The ZIP lacked the reporter's edited source, so the
-workaround still needs verification on that version.
+Moving the two `crate1_top` faces of worldspawn primitive 41 below the four
+`crate1_side` faces kept the same CRC but made both sizes build. Reversing
+all six lines had the same effect. The ZIP lacked the reporter's edited
+source, so these comparisons used the installed Awakening map.
+
+### Regression coverage
+
+`python tools/tests/aas_brush_bevels.py` runs the production bevel code on
+synthetic brushes in both face orders along each axis. A 1/32-unit endpoint
+error used to produce eleven planes on a prism that needs ten. The test also
+checks the axial tolerance and the sloped supports needed by a sheared brush.
+
+On Windows x64 a fresh `dmap game/m05_bio.map` of the unmodified Awakening
+map wrote all five AAS files with CRC `407340835`. The two missing sizes
+now have 5,868 areas (`aas32`) and 4,222 areas (`aas48`). The brush maps
+generated with the reporter's `.proc` also seal both crossings in either
+face order. In the rebuilt level both marines left the lift and reached
+their first scripted stops within 40 seconds. Route queries succeeded for
+both the tactical soldier and the gunner.
 
 ## Relationship to the retail compiler
 
