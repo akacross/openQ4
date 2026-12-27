@@ -33,7 +33,7 @@ checks on previously closed items.
 | [#308 Gun Position presets](https://github.com/openQ4/openQ4/issues/308) | UI-01 | [Barrel alignment](https://github.com/openQ4/openQ4/commit/e584004cb) landed after 0.16.0. Reselect Centered in a newer build and check Right and Lower Right separately. |
 | [#309 Cryogenic Facility world leak](https://github.com/openQ4/openQ4/issues/309) | CORE-05, Q4-04 | [Three translucent top faces](../dmap-compilation.md#cryogenic-facility-world-leak-309) explain the leak. A local rebuild with caulk succeeded. Await confirmation on the reporter’s setup. |
 | [#310 Nexus Hub ambush](https://github.com/openQ4/openQ4/issues/310) | Q4-02 | Compare the Harvester’s strike with the Rhino marine’s death in the same scripted sequence. |
-| [#311 Vehicle flashlights](https://github.com/openQ4/openQ4/issues/311) | Q4-02 | The [vehicle light handler](https://github.com/openQ4/openQ4/blob/v0.16.0/src/game/vehicle/VehicleParts.cpp#L563-L578) only handles the switch in multiplayer. Check that the beam turns on and off in both the Hover Tank and the Walker during the campaign. |
+| [#311 Vehicle flashlights](https://github.com/openQ4/openQ4/issues/311) | Q4-02 | The [0.16.0 handler](https://github.com/openQ4/openQ4/blob/v0.16.0/src/game/vehicle/VehicleParts.cpp#L563-L578) ignored the flashlight button in single player. Both vehicles now pass the [campaign beam check](retail-and-campaigns.md#q4-task-evidence-and-acceptance) on OpenGL and Vulkan in development. |
 
 ## Earlier evidence
 
