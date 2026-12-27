@@ -431,8 +431,8 @@ def validate_filesystem_pure_pack_contract() -> None:
     reject(async_server, "forcing si_pure 0", "forced pure-server disable diagnostic")
     require(
         async_network_header,
-        "const int ASYNC_PROTOCOL_MINOR\t\t= 43;",
-        "openQ4 network protocol 2.43",
+        "const int ASYNC_PROTOCOL_MINOR\t\t= 44;",
+        "openQ4 network protocol 2.44",
     )
     require(
         source,

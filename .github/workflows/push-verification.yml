@@ -149,6 +149,7 @@ jobs:
             tools/tests/aas_compiler_contract.py \
             tools/tests/aas_routing_capacity.py \
             tools/tests/aas_walk_links.py \
+            tools/tests/aas_brush_bevels.py \
             tools/tests/stock_aas_availability.py \
             tools/tests/aas_settings_contract.py \
             tools/tests/chat_gameplay_smoke.py \
@@ -271,6 +272,8 @@ jobs:
             tools/tests/android_document_source.py \
             tools/tests/android_setup_task.py \
             tools/tests/android_setup_flow.py \
+            tools/tests/android_device_class_defaults.py \
+            tools/tests/android_removable_saf_storage.py \
             tools/tests/android_touch_setup.py \
             tools/tests/android_touch_layout.py \
             tools/tests/android_interface_setup.py \
@@ -420,6 +423,7 @@ jobs:
             tools/tests/linux_metadata_fuzz.py \
             tools/tests/linux_packaging_guidance.py \
             tools/tests/linux_sanitizer_ci.py \
+            tools/tests/freebsd_platform_contract.py \
             tools/tests/linux_sdl3_glew_loader.py \
             tools/tests/linux_vsync_support.py \
             tools/tests/linux_wayland_build_contract.py \
@@ -479,6 +483,8 @@ jobs:
             tools/tests/mp_bot_navmesh_search.py \
             tools/tests/mp_bot_objectives.py \
             tools/tests/mp_bot_regressions.py \
+            tools/tests/mp_splitscreen_contract.py \
+            tools/tests/mp_splitscreen_smoke.py \
             tools/tests/mp_bot_recovery_traffic.py \
             tools/tests/mp_bot_server_menu.py \
             tools/tests/mp_instagib_contract.py \
@@ -896,6 +902,7 @@ jobs:
           python tools/tests/aas_compiler_contract.py
           python tools/tests/aas_routing_capacity.py
           python tools/tests/aas_walk_links.py
+          python tools/tests/aas_brush_bevels.py
           python tools/tests/stock_aas_availability.py
           python tools/tests/aas_settings_contract.py
           python tools/tests/chat_history.py
@@ -972,6 +979,8 @@ jobs:
           python tools/tests/android_document_source.py
           python tools/tests/android_setup_task.py
           python tools/tests/android_setup_flow.py
+          python tools/tests/android_device_class_defaults.py --skip-live
+          python tools/tests/android_removable_saf_storage.py
           python tools/tests/android_touch_setup.py
           python tools/tests/android_touch_layout.py
           python tools/tests/android_interface_setup.py
@@ -1094,6 +1103,7 @@ jobs:
           python tools/tests/linux_packaging_guidance.py
           python tools/tests/linux_pk4_legacy_tools.py
           python tools/tests/linux_sanitizer_ci.py
+          python tools/tests/freebsd_platform_contract.py
           python tools/tests/linux_sdl3_glew_loader.py
           python tools/tests/linux_vsync_support.py
           python tools/tests/linux_wayland_build_contract.py
@@ -1153,6 +1163,7 @@ jobs:
           python tools/tests/mp_bot_navmesh_search.py
           python tools/tests/mp_bot_objectives.py
           python tools/tests/mp_bot_regressions.py
+          python tools/tests/mp_splitscreen_contract.py
           python tools/tests/mp_bot_recovery_traffic.py
           python tools/tests/mp_bot_server_menu.py
           python tools/tests/mp_instagib_contract.py

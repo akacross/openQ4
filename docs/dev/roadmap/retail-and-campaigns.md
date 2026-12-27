@@ -87,6 +87,35 @@ Completion substeps must keep three forms of evidence distinct:
   the same on both renderers. It adds two more kinds from REL-01's C2 chain
   rerun on OpenGL, which again passes all 62 loads in order with no errors.
   None is an openQ4 defect. Gameplay between triggers remains unplayed.
+
+  **Nexus Hub ambush ([#310](https://github.com/openQ4/openQ4/issues/310), 27 December 2026).**
+  The convoy truck’s joint-bound collision box (`truck_clip_1`) already
+  overlapped the Harvester. After a missed sweep, the rising-platform
+  fallback pushed the Harvester off course. Single player now ignores
+  that existing overlap for scripted AI. Riders and new contacts keep
+  their usual behavior.
+
+  On Windows x64, an observer in the retail `game/hub1` map called
+  `map_hub1::eventSwitch` and fired `main_event_trigger` to play the ambush.
+  On both OpenGL and Vulkan, the left rear spike crossed Sgt. Bidwell’s
+  chest as he fell. At chest height the ankle-to-toe line passed within
+  10 map units of his chest joint in all 11 samples from 13.376 to 14.336
+  seconds, coming closest at 1.13 units. The blood effect followed Bidwell,
+  his health reached zero and he stayed down after the Harvester left.
+  The squad continued the scene.
+
+  **Vehicle flashlights ([#311](https://github.com/openQ4/openQ4/issues/311), 27 December 2026).**
+  The vehicle light now responds to the flashlight button in both modes.
+  In single player on Windows x64, the retail `game/convoy2b` script put
+  the player in the Hover Tank (`vehicle_gev_4`). In `game/walker`,
+  `testVehicle playerWalker enter` put the player in the Walker.
+  Both lights started off. Three `_impulse50` commands switched each beam
+  on, off and on again from the same position. At 1280×720, mean brightness
+  on the tunnel wall rose from 2–5 to 33 and on the rock beside the ramp
+  from 17 to 88 (0–255 scale) on both OpenGL and Vulkan. The vehicle light
+  regression in `savegame_restore_render_handles.py` fails with the 0.16.0
+  switch and passes with the fix.
+
 - [ ] **Q4-03 — P1, investigation and qualification: remaining BSE/effect parity.**
   Resolve initial-light current-versus-spawn transform and rotated model-particle
   normal/tangent questions from the October audit. Qualify light/sound/decal,
@@ -122,6 +151,27 @@ Completion substeps must keep three forms of evidence distinct:
   OpenGL and Vulkan, including nonzero particle/trace activity and quiet frames
   after stop/delete. Immediate resaves contain no unresolved references. This is
   scoped lifecycle evidence, not visual/audio parity or the whole list above.
+
+  **Sentry explosions ([#300](https://github.com/openQ4/openQ4/issues/300), 27 December 2026).**
+  Ordinary kills applied blast damage and removed the drone without playing
+  the explosion. The Sentry now plays its stock `fx_gib` at the body joint.
+  Hits that already trigger the actor’s gib effect still use that path.
+
+  In single player on Windows x64, trigger `monster_sentry_10` in the retail
+  `game/hub1` map, then run `damage monster_sentry_10 7 damage_machinegun`.
+  Health fell from 100 to −5. Before the fix, Vulkan showed no explosion
+  and spawned no debris. Afterward, `bse_debug 1` logged one explosion per
+  kill, three metal fragments on Vulkan and four on OpenGL, plus one
+  organic fragment on each. With `com_fixedTic 1`, all pieces moved away
+  from the body joint and reached 31–96 map units by tick ten. None
+  remained after their five-second lifetime.
+
+  A second test used `testMission shot monster_sentry_10 body 0 0 0 damage_machinegun 1`
+  from inside the passage at `2147 -5472 -2666`. On both renderers the
+  eighth hit left 4 health and the ninth killed the Sentry with one
+  explosion. Separate Vulkan checks at exactly 0 health and with
+  `damage_gib` also produced one explosion each.
+
 - [ ] **Q4-04 — P1, qualification: Awakening campaign closure.** Play all thirteen
   maps and restore saves during unique weapon/status/vehicle/boss states; qualify
   freeze persistence, damage gates, animation speed, and turret effects. Recheck

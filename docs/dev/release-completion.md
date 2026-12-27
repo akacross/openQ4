@@ -16,6 +16,64 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Sentry explosions (#300)
+
+Destroying a flying Sentry with ordinary gunfire now triggers the explosion
+and scatters debris. Previously, the drone could disappear on the spot.
+
+## Unreleased — Nexus Hub ambush (#310)
+
+The Harvester now impales Sgt. Bidwell during the ambush in Nexus Hub.
+Previously, a convoy truck could push the Harvester off course, leaving
+Bidwell to fall while the spike missed him.
+
+## Unreleased — Hover Tank and Walker flashlights (#311)
+
+Use your usual flashlight button to switch the headlights on and off in
+the Hover Tank and Walker during the single-player campaign. The fix keeps
+the existing key bindings and save format.
+
+## Unreleased — Bio Processing navigation (#304)
+
+Map authors can rebuild The Awakening's Bio Processing level without editing
+the crate that caused the navigation build to fail. If your previous build
+left the squad wandering after the lift, run `runAAS game/m05_bio` with the
+matching map source and geometry. Include the new `.aas32` and `.aas48`
+files when you distribute the map. The original campaign needs no changes.
+
+## FreeBSD stabilization and runtime verification, 26 December 2026
+
+- **FreeBSD x64 source-build, runtime, ELF hardening, and CI stabilization:**
+  - **Engine, POSIX, and toolchain fixes:** switched FreeBSD IPv4 interface enumeration in `src/sys/posix/posix_net.cpp` from fixed-stride `SIOCGIFCONF` (incompatible with BSD variable `sa_len`) to `getifaddrs()`; added `machdep.tsc_freq` CPU frequency fallback in `src/sys/linux/main.cpp`; subtracted `vm.swap_reserved` from `vm.swap_total` in `src/sys/posix/posix_main.cpp`; added `/usr/local/lib/libcurl.so.4` fallback in `src/sys/posix/posix_update.cpp`; fixed LP64 `uint64_t &` mismatch in `src/renderer/Vulkan/vk_Image.cpp`; fixed FreeBSD 14.5 (`#define NULL nullptr`) compile errors across `Actor.cpp`, `Item.cpp`, `AI.cpp`, `AI_events.cpp`, `Common.cpp`, and `Window.cpp`; guarded `<alloca.h>` for BSD `<cstdlib>` and `glew.h` C++11 stdint headers; enabled LLVM 20+ non-Apple libc++ floating `std::from_chars` plus a FreeBSD SSE FTZ fallback guard in `subprojects/packagefiles/jsoncpp/fast-double.patch` so exact subnormal settings-journal round-trips pass under FTZ/DAZ; and added missing `dependency('threads')` / `-pthread`, Freedesktop desktop/icon staging, cross-DSO `-fno-sanitize=vptr`, and `sys.executable` portability across Meson targets and test harnesses.
+  - **Validation and CI hardening:** added `host_is_freebsd()` ELF PIE/RELRO/BIND_NOW/non-executable-stack, `game_x64.so` public export (`GetGameAPI`, `openQ4_Mem_GetModuleStats`), `openq4.desktop`, and fail-closed FreeBSD base-library headless dedicated `DT_NEEDED` checks to `tools/validation/openq4_validate.py` (with regression coverage in `tools/tests/validation_hardening.py` and `tools/tests/freebsd_platform_contract.py`); extended `tools/tests/linux_dedicated_server_smoke.py`, `tools/build/stage_fast_install.py`, `tools/tests/renderer_validation_matrix.py`, and `tools/tests/savegame_cross_load.py` for FreeBSD; repaired `linux_sdl3_glew_loader.py`, `macos_dedicated_server_smoke_contract.py`, and `macos_sanitizer_ci.py` for `is_unix_desktop`; and upgraded `.github/workflows/freebsd-build.yml` to run staged ELF/dedicated validation, assetless dedicated smoke (`+netIPv4SelfTest`), and core native tests.
+  - **Live FreeBSD 14.5-RELEASE x64 VMware runtime verification (Clang 21.1.8, Meson 1.12.0, SDL3 3.4.16, OpenAL Soft 1.25.2 OSS, Mesa 26.2.2 OpenGL 4.6 + Vulkan 1.4 `lavapipe`, stock Quake 4 1.4.2 assets; physical bare-metal FreeBSD signoff remains open):**
+    - Staged `.install/` validation (`openq4_validate.py push --skip-python-tests --skip-build --install`) passes in 0.1 s; `linux_dedicated_server_smoke.py` passes in 1.65 s (including `IPv4 network self-test: passed` and clean `game_mp` shutdown); all FreeBSD portability/LP64/checksum/JSON/settings-journal/updater/job-system/savegame/PK4 native tests and `mp_match_*` contracts pass.
+    - Stock SP `game/airdefense1` with real OpenAL Soft OSS (`OSS Default`, 48 kHz, EFX reverb) passes full load, `saveGame` (`OQ4I` CRC32 verified), `loadGame`, visual capture, and clean `jobsShutdown`/`BSE Shutdown` on both OpenGL 4.6 (`22.9 s`) and Vulkan 1.4 `lavapipe` (`34.4 s`).
+    - Two-process Stock MP `mp/q4dm1` passes with headless `openQ4-ded_x64` (`DISPLAY` unset, SDL video canary clean, `Dedicated map ready: mp/q4dm1` in `831 ms`) and `openQ4-client_x64` joining over `127.0.0.1:28014`, spawning, capturing active gameplay, disconnecting, and exiting cleanly (`rc=0`).
+    - Assetless `renderer_validation_matrix.py` passes 11/11 cases on FreeBSD (`renderer-default-safety-selftest`, `sdl3-x11-window-lifecycle`, `sdl3-x11-display-diagnostics`, `sdl3-force-x11-display-diagnostics`, `renderer-vk-fallback-drill`, `renderer-vk-device-fallback-drill`, `renderer-vk-window-recovery`, plus `renderer-vk-clear-startup`, `renderer-vk-surface-recovery`, `renderer-vk-swapchain-recovery`, and `renderer-vk-resources-recovery` under `VK_LAYER_KHRONOS_validation 1.4.360` with zero validation warnings).
+
+## Retail distance comparison closes AUD-01, 26 December 2026
+
+- [x] AUD-01: The focused rendered comparison between retail Quake 4 1.4.2 and openQ4 passes all 21 audible placements and all 6 silent placements across three original looping shaders (`weapon_lightninggun_fireloop`, `weapon_lightninggun_hum`, `ambient_light_hum01`) in Hangar 1's portal-sky room, closing AUD-01 (`.tmp/aud01/dec25-openq4-r3/` and `.tmp/aud01/dec25-retail-r2/`, client SHA-256 `e371d466faf7183c6b055066fcce32da87c47e7b854e76101be560ef4ea761a4`, `game_x64.dll` SHA-256 `0f17df789fdd6e53ef79b850b05c5282d1a1f4b85b51e13566d0e09130314a82`, zero focus interruptions).
+- **Harness hardening (`tools/tests/sound_distance_retail_compare.py`, `tools/tests/sound_distance_retail.py`):**
+  - Removed the remaining spawn-room/steam loops (`speaker_3`, `speaker_13`, `speaker_46`, `Start_Drone001`, `Start_Battle_001`, `speaker_0`, `speaker_1`, `speaker_2`, `light_7564`) and the overhead portal-sky flyover ships/airburst (`fx_flyer_damage`, bound `fx_air_*`, parent `mvr_fx_*`) in both games; raised retail's `s_decompressionLimit` to 5 so the 4.089 s `ambient_light_hum01` preloads instead of starving on stream.
+  - Selected the cleaner pass by combined placement+gap power (`on + background`), pre-armed `god`/`notarget`/`noclip` once before retail's wait-for-focus hover loop to prevent slow-load fall damage, and replaced in-place wait-script overwrites with write-once `vstr cmp_loop` handoff configs to eliminate Windows sharing-violation stalls.
+- **Measured results:** All 54 quiet gaps and all 6 at/beyond-maximum placements are digitally silent (`-inf dB`) in both engines; pass spreads stay ≤ 0.23 dB; retail matches the authored linear curve within 0.10 dB; openQ4 matches retail within 0.61 dB relative beyond minimum distance (far-field absolute deltas 0.00–0.39 dB) and within 0.91 dB relative / 1.54 dB absolute inside minimum distance. See [audio modernization](audio-modernization.md#running-the-distance-comparison-22-december-2026) and `tools/tests/sound_distance_retail.py` (19/19 passing).
+
+## Multiplayer buying mode audit & Horde warmup fix, 26 December 2026
+
+- **Fixed Horde and non-buying modes getting stuck forever in warmup when Buying (or Team Damage) was previously enabled:**
+  - `idMultiplayerGame::InitializeCompetitiveRules()` now masks casual imports of `MP_RULE_BUYING_ENABLED` by `GTF_BUYING` and `MP_RULE_TEAM_DAMAGE` by `GTF_TEAM`, while `MirrorCompetitiveRulesToLegacy()` preserves the host's archived `si_isBuyingEnabled` and `si_teamDamage` preferences across modes where those rules do not apply. Previously, an archived `si_isBuyingEnabled 1` (or `si_teamDamage 1`) caused `MatchRules::ValidateDraft()` to reject casual drafts in Horde, Tourney, Duel, Clan Arena, Freeze Tag, and Red Rover, leaving `si_matchRules` invalid and preventing warmup from ever advancing to countdown/live play.
+  - Create Server now locks/hides Buying outside `GTF_BUYING` modes (`DM`, `Team DM`, `CTF`, `Arena CTF`, `DeadZone`, `One Flag CTF`, `Arena One Flag CTF`) across desktop Retained UI (`createserver.rui`), touch Retained UI (`touch/createserver.rui`), and Stock UI (`mainmenu.gui`).
+- **Hardened Buying mode match lifecycle, dedicated-server authority, voting/admin, and warmup practice:**
+  - `rvGameState::NewState()` now authoritatively clears `isBuyingAllowedRightNow` on `WARMUP`, `COUNTDOWN`, and `GAMEREVIEW` (fixing dedicated servers leaving buying open across same-map match cycles) and dismisses an open buy card on `WARMUP`/`COUNTDOWN`.
+  - Added `idPlayer::ResetBuyingLoadout()` and `idMultiplayerGame::ClearTeamPowerups()`, and gated `SpawnToPoint()` carryover recording/restoration, kill/suicide/teamkill/flag-carrier cash (`Player.cpp`), flag return/steal cash (`Item.cpp`), flag capture cash (`MultiplayerGame.cpp`), and stat-award cash (`StatManager.cpp`) on `IsBuyingAllowedRightNow()`. Bought weapons, weapon mods, credits, and team powerups now reset cleanly across `GAMEON`/`SUDDENDEATH` restarts, `GAMEREVIEW`, `MapRestart()`, and `SwitchToTeam()`.
+  - Fixed `idGameLocal::IsTeamPowerups()` to require active buying in a non-arena, non-One-Flag team mode; blocked `callvote buying 1|2` and admin buying enablement outside `GTF_BUYING` modes or under fixed-loadout modifiers (`si_instagib` / `si_weaponArena`); and updated `GetMapWeaponMask()` so `si_warmupWeapons 1` grants purchasable catalog weapons during buying warmup and revokes them at match start.
+- **Verification (Windows x64 OpenGL, stock Quake 4 1.4.2 assets, `.install/`):**
+  - Contract & UI gates pass: `mp_match_casual_rules_contract.py` (all 13 public gametypes × buying/team-damage/ready combinations), `mp_buying_rules_contract.py` (with stock PK4s), `mp_match_rules_contract.py`, `mp_match_summary_contract.py`, `mp_warmup_arsenal_contract.py`, `mp_match_polish_contract.py`, `mp_create_server_contract.py`, and `ui_retained_gate.py`.
+  - Native Meson tests pass: `openq4-ui-retained-buy`, `openq4-ui-retained-screens-mp-create`, `openq4-ui-retained-screens-mp-pages`, `openq4-ui-retained-screens-mp-card`, `openq4-ui-retained-screens-mp-vote-match`, `openq4-ui-retained-screens-mp-admin`, `openq4-ui-retained-touch`, and `openq4-horde-{director,swarm,snapshot,radar}`.
+  - Live gameplay qualification passes: `tools/ui/capture_buy_menu.py` (`awakening`, `quake4`, `bots`, and `remote` dedicated server: 4/4 PASS) plus live verification of Horde warmup-to-Wave-1 transitions with archived `si_isBuyingEnabled 1` & `si_teamDamage 1` (`si_useReady 0` and `1`), buying warmup arsenal (`0x3ff`) revocation at `GAMEON`, `serverMapRestart` & dedicated-server same-map cycle reset (`isBuyingAllowedRightNow` closed and zero leaked weapons/mods/credits in Match 2 warmup), and Create Server visual inspection (Deathmatch active vs Horde & Tourney dimmed/locked). See [player buying guide](../user/buying.md) and [buying engineering notes](mp-buying.md).
+
 ## Multiplayer splitscreen (MP-25), 25 December 2026
 
 - **Up to 4 local players in multiplayer (listen, dedicated, and Horde mode):**
