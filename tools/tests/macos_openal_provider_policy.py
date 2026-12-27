@@ -103,7 +103,7 @@ def validate_apple_compatibility() -> None:
             "Apple OpenAL headers without EFX")
     debug = read(".github/workflows/macos-debug.yml")
     require(debug, "macos-debug:\n    if: inputs.bridge != 'openal'", "OpenAL-only retry")
-    require(debug, "macos-openal-migration:\n    if: (inputs.bridge == 'both' || inputs.bridge == 'openal') && inputs.probe_run_id == ''",
+    require(debug, "macos-openal-migration:\n    if: ((inputs.bridge == 'both' && inputs.source_checks != 'renderer') || inputs.bridge == 'openal') && inputs.probe_run_id == ''",
             "Apple OpenAL selection")
 
 
