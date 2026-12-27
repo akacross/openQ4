@@ -622,6 +622,65 @@ int main() {
         check( gameStore.runFrameCalls == framesAfterManualDrain && srv.serverPort.blockingTimeouts.size() == 5,
                "server did not stay paused after bot_withHumans removed the manual bot" );
 
+        // 4e. Persistent bot on an empty dedicated server with bot_withHumans 1:
+        // when the last human leaves, the normal addbot bot drains while the
+        // persistent bot stays in its client slot and keeps the dedicated server
+        // ticking; once an admin removes the persistent bot, the server enters
+        // 100 ms idle waits.
+        resetEnv( srv );
+        cvarStore.SetInt( "bot_withHumans", 1 );
+        cvarStore.SetInt( "bot_minPlayers", 2 );
+        srv.clients[ 0 ].clientState = SCS_INGAME;
+        srv.clients[ 0 ].channel.remote.type = NA_IP;
+        srv.clients[ 1 ].clientState = SCS_INGAME;
+        srv.clients[ 1 ].channel.remote.type = NA_BOT; // persistent bot
+        srv.clients[ 2 ].clientState = SCS_INGAME;
+        srv.clients[ 2 ].channel.remote.type = NA_BOT; // normal addbot bot
+        bool normalBotRemoved = false;
+        gameStore.onRunFrame = [&]( int ) {
+            bool humanPresent = false;
+            for ( int i = 0; i < MAX_ASYNC_CLIENTS; ++i ) {
+                if ( srv.clients[ i ].clientState >= SCS_PUREWAIT &&
+                     srv.clients[ i ].channel.remote.type != NA_BOT ) {
+                    humanPresent = true;
+                }
+            }
+            if ( !humanPresent && srv.clients[ 2 ].clientState >= SCS_PUREWAIT ) {
+                srv.clients[ 2 ].clientState = SCS_ZOMBIE;
+                normalBotRemoved = true;
+            }
+        };
+        srv.serverPort.packets.push_back( { 5, 'D' } );
+        srv.onPacket = [&]( byte kind ) -> bool {
+            if ( kind == 'D' ) {
+                srv.clients[ 0 ].clientState = SCS_ZOMBIE;
+            }
+            return false;
+        };
+        srv.RunFrame( true );
+        while ( simClockMs < 80 && !normalBotRemoved ) {
+            srv.RunFrame( true );
+            if ( srv.gameTimeResidual < AsyncServer_NextGameFrameMsec( srv.gameFrame ) ) {
+                ++simClockMs;
+            }
+        }
+        check( normalBotRemoved && srv.clients[ 2 ].clientState == SCS_ZOMBIE &&
+               srv.clients[ 1 ].clientState == SCS_INGAME,
+               "normal bot was not drained while persistent bot stayed" );
+        check( !srv.ShouldPauseEmptyDedicated(),
+               "dedicated server paused while a persistent bot still occupied a client slot" );
+        // Admin removes the persistent bot; once no bots remain, server pauses.
+        srv.clients[ 1 ].clientState = SCS_ZOMBIE;
+        check( srv.ShouldPauseEmptyDedicated(),
+               "dedicated server did not resume idle pause after admin removed the persistent bot" );
+        const int framesAfterPersistentKick = gameStore.runFrameCalls;
+        srv.serverPort.blockingTimeouts.clear();
+        for ( int pass = 0; pass < 5; ++pass ) {
+            srv.RunFrame( true );
+        }
+        check( gameStore.runFrameCalls == framesAfterPersistentKick && srv.serverPort.blockingTimeouts.size() == 5,
+               "server did not stay paused after admin removed the last persistent bot" );
+
         // 5. 40 OOB queries spaced 50 ms apart followed by a client join at 2050 ms:
         // housekeeping must keep running every <= 100 ms throughout the query stream,
         // 0 game frames during queries, and the join pass runs 1 frame (not 123).
@@ -1070,9 +1129,10 @@ def verify_static_wiring() -> None:
             "CheckMinPlayers must distinguish dedicated servers from listen servers")
     require("bot_withHumans.GetBool()" in check_min, "CheckMinPlayers must honour bot_withHumans")
     require("humans == 0" in check_min, "CheckMinPlayers must drain bots when no human is present")
-    require("activeBots" in check_min, "CheckMinPlayers must count all active bots (including unspawned) for dedicated drain")
+    require("removableBots" in check_min, "CheckMinPlayers must count non-persistent active bots (including unspawned) for dedicated drain and trimming")
+    require("!bots[i].IsPersistent()" in check_min, "CheckMinPlayers must exclude persistent bots from automatic removal")
     require("PickBotToRemove( false, true )" in check_min,
-            "CheckMinPlayers must drain manual and autofill bots (even from live rounds/duels) on an empty dedicated server")
+            "CheckMinPlayers must drain non-persistent manual and autofill bots (even from live rounds/duels) on an empty dedicated server")
     require("autoFillBots" in check_min, "CheckMinPlayers must keep manual bots on a listen server")
     require("PickBotToRemove( true, true )" in check_min,
             "CheckMinPlayers must drain only autofill bots on a listen server")
@@ -1080,6 +1140,22 @@ def verify_static_wiring() -> None:
     pending_branch = function_body(check_min, "if ( clientConnectionPending[i] )")
     require("humans++" in pending_branch and "players" not in pending_branch and "connected" not in pending_branch,
             "pending connections must only affect bot_withHumans human presence, not players/connected counts")
+
+    pick_remove = function_body(bot_cpp, "int rvBotManager::PickBotToRemove(")
+    require("bots[i].IsPersistent()" in pick_remove,
+            "PickBotToRemove must never pick persistent bots")
+
+    bot_init = function_body(bot_cpp, "void rvBot::Init(")
+    bot_init_fresh = function_body(bot_init, "if ( !rejoining )")
+    require("persistent = isPersistent && !isAutoFill;" in bot_init_fresh,
+            "rvBot::Init must preserve persistent across map-change rejoins")
+    bot_shutdown = function_body(bot_cpp, "void rvBot::Shutdown(")
+    require("persistent\t\t= false;" in bot_shutdown or "persistent = false;" in bot_shutdown,
+            "rvBot::Shutdown must clear persistent flag")
+
+    syscmds = (ROOT / "src/game/gamesys/SysCmds.cpp").read_text(encoding="utf-8")
+    require('"addbot_persistent"' in syscmds and "Cmd_AddBotPersistent_f" in syscmds,
+            "SysCmds.cpp must register addbot_persistent")
 
     require('idCVar g_serverShutdownPending( "g_serverShutdownPending", "0", CVAR_GAME | CVAR_BOOL | CVAR_NOCHEAT | CVAR_ROM,' in network,
             "Game_network.cpp must declare internal g_serverShutdownPending")
@@ -1093,6 +1169,8 @@ def verify_static_wiring() -> None:
 
 
 BOT_MIN_PLAYERS_SUPPORT = r'''
+#include <cctype>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1103,9 +1181,33 @@ BOT_MIN_PLAYERS_SUPPORT = r'''
 
 constexpr int MAX_CLIENTS = 32;
 constexpr int BOT_MINPLAYERS_BACKOFF_MSEC = 30000;
+constexpr int CMD_EXEC_INSERT = 0;
 
 template <typename T>
 T Max( T a, T b ) { return a > b ? a : b; }
+
+struct idStr {
+    static int Icmp( const char *a, const char *b ) {
+        while ( *a && *b ) {
+            const int ca = std::tolower( static_cast<unsigned char>( *a++ ) );
+            const int cb = std::tolower( static_cast<unsigned char>( *b++ ) );
+            if ( ca != cb ) {
+                return ca - cb;
+            }
+        }
+        return std::tolower( static_cast<unsigned char>( *a ) ) -
+               std::tolower( static_cast<unsigned char>( *b ) );
+    }
+};
+
+static const char *va( const char *fmt, ... ) {
+    static char buf[ 256 ];
+    va_list args;
+    va_start( args, fmt );
+    std::vsnprintf( buf, sizeof( buf ), fmt, args );
+    va_end( args );
+    return buf;
+}
 
 struct TestCVar {
     int intVal = 0;
@@ -1162,8 +1264,12 @@ static bool IsRemoteHumanClientAddress( int clientNum ) {
 struct TestBot {
     bool active = false;
     bool autoFill = false;
+    bool persistent = false;
+    std::string name;
     bool IsActive() const { return active; }
     bool IsAutoFill() const { return active && autoFill; }
+    bool IsPersistent() const { return active && persistent; }
+    const char *GetName() const { return name.c_str(); }
 };
 
 struct PickCall {
@@ -1171,6 +1277,15 @@ struct PickCall {
     bool allowInterruptLive = false;
     int picked = -1;
 };
+
+struct rvBotManager;
+static rvBotManager *activeMgr = nullptr;
+
+struct TestCmdSystem {
+    std::vector<std::string> commands;
+    void BufferCommandText( int, const char *text );
+};
+static TestCmdSystem cmdStore, *cmdSystem = &cmdStore;
 
 struct rvBotManager {
     TestBot bots[ MAX_CLIENTS ]{};
@@ -1190,7 +1305,7 @@ struct rvBotManager {
     int PickBotToRemove( bool autoFillOnly = false, bool allowInterruptLive = false ) const {
         int picked = -1;
         for ( int i = MAX_CLIENTS - 1; i >= 0; --i ) {
-            if ( !bots[ i ].IsActive() ) {
+            if ( !bots[ i ].IsActive() || bots[ i ].IsPersistent() ) {
                 continue;
             }
             if ( autoFillOnly && !bots[ i ].IsAutoFill() ) {
@@ -1210,12 +1325,23 @@ struct rvBotManager {
         removedClients.push_back( clientNum );
         bots[ clientNum ].active = false;
         bots[ clientNum ].autoFill = false;
+        bots[ clientNum ].persistent = false;
         gameLocal.entities[ clientNum ] = nullptr;
         return true;
     }
 
+    bool RemoveBot( const char *name );
+    void RemoveAll( void );
     void CheckMinPlayers( void );
 };
+
+void TestCmdSystem::BufferCommandText( int, const char *text ) {
+    commands.push_back( text );
+    int slot = -1;
+    if ( activeMgr != nullptr && std::sscanf( text, "kick %d", &slot ) == 1 ) {
+        activeMgr->RemoveBotAt( slot );
+    }
+}
 
 /* @CHECK_MIN_PLAYERS@ */
 '''
@@ -1233,6 +1359,8 @@ struct TestScenario {
 
     void reset( bool dedicated, int minPlayers, bool withHumans, bool enable = true ) {
         mgr = rvBotManager{};
+        activeMgr = &mgr;
+        cmdStore = TestCmdSystem{};
         gameLocal = TestGameLocal{};
         gameLocal.serverInfo.values[ "si_maxPlayers" ] = 8;
         gameLocal.serverInfo.values[ "si_privatePlayers" ] = 0;
@@ -1257,9 +1385,11 @@ struct TestScenario {
         remoteHumanAddr[ slot ] = validRemote;
     }
 
-    void addBot( int slot, bool autoFill, bool spawned = true ) {
+    void addBot( int slot, bool autoFill, bool spawned = true, bool persistent = false, const char *name = nullptr ) {
         mgr.bots[ slot ].active = true;
         mgr.bots[ slot ].autoFill = autoFill;
+        mgr.bots[ slot ].persistent = persistent && !autoFill;
+        mgr.bots[ slot ].name = name ? name : ( "Bot" + std::to_string( slot ) );
         if ( spawned ) {
             playerPool[ slot ] = idPlayer{};
             gameLocal.entities[ slot ] = &playerPool[ slot ];
@@ -1338,18 +1468,20 @@ int main() {
                "listen server (Arena Campaign) with bot_minPlayers 0 removed manual bot" );
 
         // 6. Listen server + bot_withHumans 1 + bot_minPlayers 2 + no humans:
-        // drains autofill bots via PickBotToRemove(true, true), keeps manual bots.
+        // drains autofill bots via PickBotToRemove(true, true), keeps manual and persistent bots.
         s.reset( false, 2, true );
-        s.addBot( 1, true, true );   // autofill
-        s.addBot( 2, false, true );  // manual
+        s.addBot( 1, true, true );         // autofill
+        s.addBot( 2, false, true );        // manual addbot
+        s.addBot( 3, false, true, true );  // persistent
         s.step();
         check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients[ 0 ] == 1 &&
                s.mgr.pickCalls.back().autoFillOnly && s.mgr.pickCalls.back().allowInterruptLive &&
-               s.mgr.bots[ 2 ].IsActive(),
+               s.mgr.bots[ 2 ].IsActive() && s.mgr.bots[ 3 ].IsActive(),
                "listen server empty drain did not restrict removal to autofill bots" );
         s.step();
-        check( s.mgr.removedClients.size() == 1 && s.mgr.addBotCalls == 0 && s.mgr.bots[ 2 ].IsActive(),
-               "listen server empty drain removed manual addbot bot" );
+        check( s.mgr.removedClients.size() == 1 && s.mgr.addBotCalls == 0 &&
+               s.mgr.bots[ 2 ].IsActive() && s.mgr.bots[ 3 ].IsActive(),
+               "listen server empty drain removed manual or persistent bot" );
 
         // 7. Listen server + bot_withHumans 1 + bot_minPlayers 2 + local human:
         // local player counts as human and autofill fills to bot_minPlayers.
@@ -1406,6 +1538,159 @@ int main() {
         check( s.mgr.addBotCalls == 1 && s.mgr.removedClients.empty(),
                "pending remote human did not keep bot_withHumans active without altering players/connected" );
 
+        // 10. Dedicated + bot_withHumans 1 + bot_minPlayers 2 + no humans:
+        // autofill and normal addbot bots drain, persistent bots stay, and drain
+        // stops cleanly once only persistent bots remain.
+        s.reset( true, 2, true );
+        s.addBot( 1, true, true, false, "AutoBot" );
+        s.addBot( 2, false, true, false, "NormalBot" );
+        s.addBot( 3, false, true, true, "Anchor" );
+        s.addBot( 4, false, false, true, "AnchorPending" );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients.back() == 2 &&
+               s.mgr.bots[ 3 ].IsActive() && s.mgr.bots[ 4 ].IsActive(),
+               "dedicated empty drain did not remove normal addbot bot while preserving persistent bots" );
+        s.step();
+        check( s.mgr.removedClients.size() == 2 && s.mgr.removedClients.back() == 1 &&
+               s.mgr.bots[ 3 ].IsActive() && s.mgr.bots[ 4 ].IsActive(),
+               "dedicated empty drain did not remove autofill bot while preserving persistent bots" );
+        const size_t picksAfterNonPersistentDrain = s.mgr.pickCalls.size();
+        s.step();
+        check( s.mgr.removedClients.size() == 2 &&
+               s.mgr.pickCalls.size() == picksAfterNonPersistentDrain &&
+               s.mgr.bots[ 3 ].IsActive() && s.mgr.bots[ 4 ].IsActive() &&
+               s.mgr.addBotCalls == 0,
+               "dedicated empty drain did not stop once only persistent bots remained" );
+
+        // 11. Dedicated + bot_withHumans 1 + bot_minPlayers 0 + no humans:
+        // normal addbot drains while persistent bot stays.
+        s.reset( true, 0, true );
+        s.addBot( 1, false, true, false, "NormalBot" );
+        s.addBot( 2, false, true, true, "Anchor" );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients[ 0 ] == 1 &&
+               s.mgr.bots[ 2 ].IsActive(),
+               "dedicated bot_minPlayers 0 drain did not remove normal bot while preserving persistent bot" );
+        const size_t picksAfterMinZeroDrain = s.mgr.pickCalls.size();
+        s.step();
+        check( s.mgr.removedClients.size() == 1 &&
+               s.mgr.pickCalls.size() == picksAfterMinZeroDrain &&
+               s.mgr.bots[ 2 ].IsActive(),
+               "dedicated bot_minPlayers 0 drain touched remaining persistent bot" );
+
+        // 12. Persistent bots count as players toward bot_minPlayers so autofill
+        // does not add extra bots on top of them beyond the target.
+        s.reset( true, 2, true );
+        s.addHuman( 0, false );
+        s.addBot( 1, false, true, true, "Anchor" );
+        s.step();
+        check( s.mgr.addBotCalls == 0 && s.mgr.removedClients.empty(),
+               "autofill added extra bot on top of human + persistent bot meeting bot_minPlayers" );
+        s.reset( true, 2, false );
+        s.addBot( 1, false, true, true, "Anchor1" );
+        s.addBot( 2, false, true, true, "Anchor2" );
+        s.step();
+        check( s.mgr.addBotCalls == 0 && s.mgr.removedClients.empty(),
+               "bot_withHumans 0 added extra bot on top of persistent bots meeting bot_minPlayers" );
+        s.reset( true, 3, true );
+        s.addHuman( 0, false );
+        s.addBot( 1, false, true, true, "Anchor" );
+        s.step();
+        check( s.mgr.addBotCalls == 1 && s.mgr.removedClients.empty(),
+               "autofill did not top up above human + persistent bot when below bot_minPlayers" );
+
+        // 13. Persistent bots survive automatic over-target trimming (players > wanted
+        // and connected > maxAutoFill) under both bot_withHumans 1 and bot_withHumans 0,
+        // while non-persistent bots are trimmed first.
+        // (a) bot_withHumans 1, players > wanted, only persistent bots: untouched.
+        s.reset( true, 2, true );
+        s.addHuman( 0, false );
+        s.addBot( 1, false, true, true, "Anchor1" );
+        s.addBot( 2, false, true, true, "Anchor2" );
+        s.step();
+        check( s.mgr.removedClients.empty() && s.mgr.pickCalls.empty() &&
+               s.mgr.bots[ 1 ].IsActive() && s.mgr.bots[ 2 ].IsActive(),
+               "over-target trimming (bot_withHumans 1) removed persistent bots" );
+        // (b) bot_withHumans 1, players > wanted, normal + persistent: trims normal only.
+        s.reset( true, 2, true );
+        s.addHuman( 0, false );
+        s.addBot( 1, false, true, false, "NormalBot" );
+        s.addBot( 2, false, true, true, "Anchor" );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients[ 0 ] == 1 &&
+               s.mgr.bots[ 2 ].IsActive(),
+               "over-target trimming did not remove normal bot while preserving persistent bot" );
+        // (c) bot_withHumans 0, players > wanted, only persistent bots: untouched.
+        s.reset( true, 2, false );
+        s.addBot( 1, false, true, true, "Anchor1" );
+        s.addBot( 2, false, true, true, "Anchor2" );
+        s.addBot( 3, false, true, true, "Anchor3" );
+        s.step();
+        check( s.mgr.removedClients.empty() && s.mgr.pickCalls.empty() &&
+               s.mgr.bots[ 1 ].IsActive() && s.mgr.bots[ 2 ].IsActive() && s.mgr.bots[ 3 ].IsActive(),
+               "over-target trimming (bot_withHumans 0) removed persistent bots" );
+        // (d) bot_withHumans 0, players > wanted, autofill + persistent: trims autofill only.
+        s.reset( true, 2, false );
+        s.addBot( 1, true, true, false, "AutoBot" );
+        s.addBot( 2, false, true, true, "Anchor1" );
+        s.addBot( 3, false, true, true, "Anchor2" );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients[ 0 ] == 1 &&
+               s.mgr.bots[ 2 ].IsActive() && s.mgr.bots[ 3 ].IsActive(),
+               "over-target trimming (bot_withHumans 0) did not trim autofill while preserving persistent bots" );
+        // (e) connected > maxAutoFill (si_maxPlayers 4 -> maxAutoFill 3): persistent
+        // bots survive, while a non-persistent bot is trimmed.
+        s.reset( true, 4, true );
+        gameLocal.serverInfo.values[ "si_maxPlayers" ] = 4;
+        s.addHuman( 0, false );
+        s.addBot( 1, false, true, true, "Anchor1" );
+        s.addBot( 2, false, true, true, "Anchor2" );
+        s.addBot( 3, false, true, true, "Anchor3" );
+        s.step();
+        check( s.mgr.removedClients.empty() && s.mgr.pickCalls.empty() &&
+               s.mgr.bots[ 1 ].IsActive() && s.mgr.bots[ 2 ].IsActive() && s.mgr.bots[ 3 ].IsActive(),
+               "connected > maxAutoFill trimming removed persistent bots" );
+        s.reset( true, 4, true );
+        gameLocal.serverInfo.values[ "si_maxPlayers" ] = 4;
+        s.addHuman( 0, false );
+        s.addBot( 1, false, true, false, "NormalBot" );
+        s.addBot( 2, false, true, true, "Anchor1" );
+        s.addBot( 3, false, true, true, "Anchor2" );
+        s.step();
+        check( s.mgr.removedClients.size() == 1 && s.mgr.removedClients[ 0 ] == 1 &&
+               s.mgr.bots[ 2 ].IsActive() && s.mgr.bots[ 3 ].IsActive(),
+               "connected > maxAutoFill trimming did not remove normal bot while preserving persistent bots" );
+
+        // 14. Admin removebot and kickbots can remove persistent bots:
+        // (a) removebot without a name prefers non-persistent bots first, then removes persistent.
+        s.reset( true, 0, true );
+        s.addBot( 1, false, true, false, "NormalBot" );
+        s.addBot( 2, false, true, true, "Anchor" );
+        check( s.mgr.RemoveBot( nullptr ) && s.mgr.removedClients.size() == 1 &&
+               s.mgr.removedClients[ 0 ] == 1 && s.mgr.bots[ 2 ].IsActive(),
+               "removebot without a name did not prefer non-persistent bot first" );
+        check( s.mgr.RemoveBot( nullptr ) && s.mgr.removedClients.size() == 2 &&
+               s.mgr.removedClients[ 1 ] == 2 && !s.mgr.bots[ 2 ].IsActive(),
+               "removebot without a name could not remove remaining persistent bot" );
+        check( !s.mgr.RemoveBot( nullptr ), "removebot succeeded when no bots remained" );
+        // (b) removebot by name removes a persistent bot even when non-persistent bots exist.
+        s.reset( true, 0, true );
+        s.addBot( 1, false, true, false, "NormalBot" );
+        s.addBot( 2, false, true, true, "Anchor" );
+        check( s.mgr.RemoveBot( "anchor" ) && s.mgr.removedClients.size() == 1 &&
+               s.mgr.removedClients[ 0 ] == 2 && !s.mgr.bots[ 2 ].IsActive() &&
+               s.mgr.bots[ 1 ].IsActive(),
+               "removebot <name> could not remove a named persistent bot" );
+        // (c) kickbots (RemoveAll) removes both non-persistent and persistent bots.
+        s.reset( true, 0, true );
+        s.addBot( 1, true, true, false, "AutoBot" );
+        s.addBot( 2, false, true, false, "NormalBot" );
+        s.addBot( 3, false, true, true, "Anchor" );
+        s.mgr.RemoveAll();
+        check( !s.mgr.bots[ 1 ].IsActive() && !s.mgr.bots[ 2 ].IsActive() && !s.mgr.bots[ 3 ].IsActive() &&
+               s.mgr.removedClients.size() == 3,
+               "kickbots (RemoveAll) did not remove persistent bots" );
+
         std::puts( "bot_withHumans CheckMinPlayers contract: PASS" );
         return 0;
     } catch ( const std::exception &e ) {
@@ -1418,8 +1703,12 @@ int main() {
 
 def build_bot_min_players_source() -> str:
     bot_cpp = (ROOT / "src/game/bots/Bot.cpp").read_text(encoding="utf-8")
-    check_min = function_body(bot_cpp, "void rvBotManager::CheckMinPlayers(")
-    return BOT_MIN_PLAYERS_SUPPORT.replace("/* @CHECK_MIN_PLAYERS@ */", check_min) + BOT_MIN_PLAYERS_MAIN
+    extracted = "\n\n".join((
+        function_body(bot_cpp, "bool rvBotManager::RemoveBot("),
+        function_body(bot_cpp, "void rvBotManager::RemoveAll("),
+        function_body(bot_cpp, "void rvBotManager::CheckMinPlayers("),
+    ))
+    return BOT_MIN_PLAYERS_SUPPORT.replace("/* @CHECK_MIN_PLAYERS@ */", extracted) + BOT_MIN_PLAYERS_MAIN
 
 
 def build_server_source() -> str:

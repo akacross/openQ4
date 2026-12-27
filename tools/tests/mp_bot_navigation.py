@@ -900,7 +900,7 @@ def validate_cvars() -> None:
             raise AssertionError(f"{name} must retain the integer diagnostic type")
 
     commands = read(mp / "gamesys" / "SysCmds.cpp")
-    for command in ("addbot", "removebot", "kickbots", "botlist", "navmesh"):
+    for command in ("addbot", "addbot_persistent", "removebot", "kickbots", "botlist", "navmesh"):
         require(commands, f'"{command}"', "game console commands")
 
 

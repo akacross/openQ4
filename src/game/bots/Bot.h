@@ -90,7 +90,8 @@ public:
 	// skillOverride is the optional per-bot level from "addbot <name> <skill>".
 	// -1 means "follow bot_skill", which is what every other caller wants.
 	void					Init( int clientNum, const char *name, int skillOverride = -1,
-							  bool requireExactCharacter = false, bool isAutoFill = false );
+							  bool requireExactCharacter = false, bool isAutoFill = false,
+							  bool isPersistent = false );
 	void					Shutdown( void );
 
 	// Re-point this bot at the character of the same name in a freshly parsed
@@ -100,6 +101,7 @@ public:
 
 	bool					IsActive( void ) const { return active; }
 	bool					IsAutoFill( void ) const { return active && autoFilled; }
+	bool					IsPersistent( void ) const { return active && persistent; }
 	idEntity *				GetHordeTarget( void ) const { return hordeTarget.GetEntity(); }
 	int						GetClientNum( void ) const { return clientNum; }
 	const char *			GetName( void ) const { return name.c_str(); }
@@ -319,6 +321,7 @@ private:
 	idStr					name;
 	bool					active;
 	bool					autoFilled;			// added by bot_minPlayers, not manual addbot
+	bool					persistent;			// added by addbot_persistent; ignored by bot_withHumans and automatic trimming
 	bool					initialTeamAssignmentPending;	// ignore inherited slot userinfo once
 	int						teamAssignment;		// pre-spawn reservation, TEAM_NONE when unset
 	int						teamAssignmentInstance;
@@ -613,7 +616,8 @@ public:
 	// Console entry points.  skillLevel is the optional per-bot override from
 	// "addbot <name> <skill>"; -1 means follow bot_skill.
 	bool					AddBot( const char *name, int skillLevel = -1,
-								bool requireExactCharacter = false, bool autoFill = false );
+								bool requireExactCharacter = false, bool autoFill = false,
+								bool persistent = false );
 	bool					RemoveBot( const char *name );
 	void					RemoveAll( void );
 	void					ListBots( bool weaponDetail = false ) const;
@@ -743,8 +747,9 @@ public:
 
 private:
 	void					CheckMinPlayers( void );
-	// The bot autofill should remove now, or -1 to wait: from the larger team,
-	// dead or queued before alive, and never a seated duel or a live round
+	// The bot automatic trimming or draining should remove now, or -1 to wait:
+	// never picks a persistent bot; prefers the larger team and dead or queued
+	// bots before alive ones, and never removes a seated duel or a live round
 	// player in the middle of what they are playing unless allowInterruptLive
 	// is set (draining bots on an empty server for bot_withHumans).
 	int						PickBotToRemove( bool autoFillOnly = false, bool allowInterruptLive = false ) const;
@@ -806,6 +811,7 @@ private:
 	int						pendingSkill;
 	bool					pendingExactCharacter;
 	bool					pendingAutoFill;
+	bool					pendingPersistent;
 	bool					allocatingBotSlot;
 	// Remote human slots between ServerClientConnect and ServerClientBegin
 	// (including remote humans reloading across a map change).
