@@ -10,6 +10,9 @@ the [development roadmap](../roadmap.md) for current scope.
 
 ## Highlights
 
+- **Vehicle flashlights work again in the campaign.** Use your usual flashlight
+  button in the Hover Tank and Walker. No rebinding is needed (#311).
+
 - **Complete mobile and touch menu overhaul (`AND-04`).** Every retained menu
   screen now has a dedicated physical-dp touch layout in Quake 4's Marine,
   Strogg and *The Awakening* styles — from Title, Mods, Updates and Pause

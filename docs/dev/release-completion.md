@@ -16,6 +16,12 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Hover Tank and Walker flashlights (#311)
+
+Use your usual flashlight button to switch the headlights on and off in
+the Hover Tank and Walker during the single-player campaign. The fix keeps
+the existing key bindings and save format.
+
 ## Unreleased — Bio Processing navigation (#304)
 
 Map authors can rebuild The Awakening's Bio Processing level without editing
