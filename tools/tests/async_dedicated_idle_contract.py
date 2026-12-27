@@ -1174,6 +1174,7 @@ BOT_MIN_PLAYERS_SUPPORT = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -1337,8 +1338,10 @@ struct rvBotManager {
 
 void TestCmdSystem::BufferCommandText( int, const char *text ) {
     commands.push_back( text );
+    std::istringstream command( text );
+    std::string verb;
     int slot = -1;
-    if ( activeMgr != nullptr && std::sscanf( text, "kick %d", &slot ) == 1 ) {
+    if ( activeMgr != nullptr && command >> verb >> slot && verb == "kick" ) {
         activeMgr->RemoveBotAt( slot );
     }
 }
