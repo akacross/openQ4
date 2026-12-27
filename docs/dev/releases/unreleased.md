@@ -10,6 +10,9 @@ the [development roadmap](../roadmap.md) for current scope.
 
 ## Highlights
 
+- **Sentries explode in midair again.** Even a finishing shot from the
+  machinegun sends debris flying (#300).
+
 - **The Harvester’s strike lands in Nexus Hub.** Its spike now hits Sgt. Bidwell
   during the ambush on Rhino Squad (#310).
 

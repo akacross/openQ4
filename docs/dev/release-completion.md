@@ -16,6 +16,11 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Sentry explosions (#300)
+
+Destroying a flying Sentry with ordinary gunfire now triggers the explosion
+and scatters debris. Previously, the drone could disappear on the spot.
+
 ## Unreleased — Nexus Hub ambush (#310)
 
 The Harvester now impales Sgt. Bidwell during the ambush in Nexus Hub.
