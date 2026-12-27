@@ -151,6 +151,27 @@ Completion substeps must keep three forms of evidence distinct:
   OpenGL and Vulkan, including nonzero particle/trace activity and quiet frames
   after stop/delete. Immediate resaves contain no unresolved references. This is
   scoped lifecycle evidence, not visual/audio parity or the whole list above.
+
+  **Sentry explosions ([#300](https://github.com/openQ4/openQ4/issues/300), 27 December 2026).**
+  Ordinary kills applied blast damage and removed the drone without playing
+  the explosion. The Sentry now plays its stock `fx_gib` at the body joint.
+  Hits that already trigger the actor’s gib effect still use that path.
+
+  In single player on Windows x64, trigger `monster_sentry_10` in the retail
+  `game/hub1` map, then run `damage monster_sentry_10 7 damage_machinegun`.
+  Health fell from 100 to −5. Before the fix, Vulkan showed no explosion
+  and spawned no debris. Afterward, `bse_debug 1` logged one explosion per
+  kill, three metal fragments on Vulkan and four on OpenGL, plus one
+  organic fragment on each. With `com_fixedTic 1`, all pieces moved away
+  from the body joint and reached 31–96 map units by tick ten. None
+  remained after their five-second lifetime.
+
+  A second test used `testMission shot monster_sentry_10 body 0 0 0 damage_machinegun 1`
+  from inside the passage at `2147 -5472 -2666`. On both renderers the
+  eighth hit left 4 health and the ninth killed the Sentry with one
+  explosion. Separate Vulkan checks at exactly 0 health and with
+  `damage_gib` also produced one explosion each.
+
 - [ ] **Q4-04 — P1, qualification: Awakening campaign closure.** Play all thirteen
   maps and restore saves during unique weapon/status/vehicle/boss states; qualify
   freeze persistence, damage gates, animation speed, and turret effects. Recheck
