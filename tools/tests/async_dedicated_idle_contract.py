@@ -45,6 +45,8 @@ constexpr int CVAR_NETWORKSYNC = 1;
 constexpr int CVAR_USERINFO = 2;
 constexpr int PING_RESEND_TIME = 500;
 constexpr int PENDING_USERINFO_RESERVE_BYTES = 256;
+constexpr int SPLITSCREEN_PENDING_USERINFO_RESERVE_BYTES = 8192;
+namespace openq4 { constexpr int MAX_SPLITSCREEN_SEATS = 4; }
 
 template <typename T>
 T Min( T a, T b ) { return a < b ? a : b; }
@@ -299,6 +301,8 @@ struct idAsyncServer {
     void DuplicateUsercmds( int, int ) {}
     void CountLateUsercmds( int ) {}
     void SendPendingUserInfo( int, int ) {}
+    bool IsNetworklessClient( int slot ) const { return slot == localClientNum; }
+    int GetSplitGroupClients( int slot, int *group ) const { group[0] = slot; return 1; }
     void SendPingToClient( int ) {}
     bool SendSnapshotToClient( int ) { return true; }
     void SendEmptyToClient( int ) { emptySendTimes.push_back( serverTime ); }
