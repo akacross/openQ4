@@ -16,6 +16,12 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Nexus Hub ambush (#310)
+
+The Harvester now impales Sgt. Bidwell during the ambush in Nexus Hub.
+Previously, a convoy truck could push the Harvester off course, leaving
+Bidwell to fall while the spike missed him.
+
 ## Unreleased — Hover Tank and Walker flashlights (#311)
 
 Use your usual flashlight button to switch the headlights on and off in

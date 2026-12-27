@@ -10,6 +10,9 @@ the [development roadmap](../roadmap.md) for current scope.
 
 ## Highlights
 
+- **The Harvester’s strike lands in Nexus Hub.** Its spike now hits Sgt. Bidwell
+  during the ambush on Rhino Squad (#310).
+
 - **Vehicle flashlights work again in the campaign.** Use your usual flashlight
   button in the Hover Tank and Walker. No rebinding is needed (#311).
 
