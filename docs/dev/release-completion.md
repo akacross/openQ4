@@ -16,6 +16,14 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Bio Processing navigation (#304)
+
+Map authors can rebuild The Awakening's Bio Processing level without editing
+the crate that caused the navigation build to fail. If your previous build
+left the squad wandering after the lift, run `runAAS game/m05_bio` with the
+matching map source and geometry. Include the new `.aas32` and `.aas48`
+files when you distribute the map. The original campaign needs no changes.
+
 ## FreeBSD stabilization and runtime verification, 26 December 2026
 
 - **FreeBSD x64 source-build, runtime, ELF hardening, and CI stabilization:**
