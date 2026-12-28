@@ -12216,7 +12216,8 @@ def validate_layered_point_cube_contract() -> None:
 def validate_depth_compare_cache_and_ase_transform_contract() -> None:
     """Pin three parity contracts guarding GL/Vulkan authored lighting:
     1. ModernGLExecutor and draw_arb2 must invalidate ARB2's shadow-map depth
-       sampling cache whenever GL_TEXTURE_COMPARE_MODE is cleared directly.
+       sampling cache whenever GL_TEXTURE_COMPARE_MODE is cleared directly, and
+       idImage::PurgeImage when the texture's name is given back.
     2. ASE *MESH reset in Model_ase.cpp must preserve mesh.transform populated
        by the preceding *NODE_TM block so vertex/face normals are not zeroed.
     3. Vulkan level-load material precaching must not warn or install failed
@@ -12245,6 +12246,15 @@ def validate_depth_compare_cache_and_ase_transform_contract() -> None:
             "RB_ShadowMapInvalidateDepthSamplingState( atlas.image->GetDeviceHandle() );",
         ),
         "draw_arb2 invalidates its shadow depth-sampling cache after clearing compare mode on modern receiver atlases",
+    )
+    require_order(
+        read("src/renderer/OpenGL/gl_Image.cpp"),
+        (
+            "glDeleteTextures( 1, (GLuint *)&texnum );",
+            "RB_ShadowMapInvalidateDepthSamplingState( texnum );",
+            "texnum = TEXTURE_NOT_LOADED;",
+        ),
+        "a deleted texture's name takes its shadow depth-sampling state with it",
     )
     require(gles, "void RB_ShadowMapInvalidateDepthSamplingState( unsigned int texnum )",
             "GLES backend stubs RB_ShadowMapInvalidateDepthSamplingState for ModernGLExecutor linkage")

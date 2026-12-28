@@ -7,15 +7,15 @@ rolled back, and by ARB2 again, all in one process and from one game state. The
 weapon is shown, hidden, zoomed and fired. gfxInfo has to prove which path drew
 each capture: a modern capture that declined is a failure, not a match.
 
-  --baseline <client>  compares the client's frames without the modern path, before
-                       and after it was used, byte for byte with an unmodified
-                       client's. Effects are off, because their timing differs
-                       from run to run. The weapon's idle sway and a flickering
-                       light still do, so each client runs --runs times: a
-                       capture passes when both clients drew the same frame, or
-                       differ by no more than two unmodified runs do.
-                       --set r_renderApi=vulkan compares the Vulkan renderer the
-                       same way.
+  --baseline <client>  compares the client's frames without the modern path byte
+                       for byte with an unmodified client's, and its frames
+                       after the path was used with its own from before. Effects
+                       are off, because their timing differs from run to run.
+                       The weapon's idle sway and a flickering light still do,
+                       so each client runs --runs times: a capture passes when
+                       both clients drew the same frame, or differ by no more
+                       than two unmodified runs do. --set r_renderApi=vulkan
+                       compares the Vulkan renderer the same way.
   --timings            measures paired ARB2 / modern CPU and GPU frame times
                        instead of comparing images; --variant adds a modern run
                        with other CVar values to every round.
@@ -49,6 +49,8 @@ FAILURE_TOKENS = (
     "GL_INVALID_", "GL_OUT_OF_MEMORY", "GL_STACK_", "Unknown command", "self-test failed", "self-test FAILED",
     "screenshot: bad dimensions", "tracked texture unit", "failed to link", "link failed", "compile failed",
     "frame geometry ring overflow", "cross-check mismatch",
+    # What the driver itself calls an error or undefined, with --gl-debug
+    "type=error", "type=undefined",
 )
 
 BASE_CVARS: dict[str, object] = {
@@ -263,46 +265,44 @@ def capture_script(views, weapons, shapes: int) -> list[str]:
     for view, place in views:
         for weapon in weapons:
             name = f"{view}_{weapon}"
-            # The modern path and ARB2 share the static shadow cache, and a map ARB2
-            # reuses from it has slightly different edges from one it draws for the
-            # view. "first" is the frame before the modern path touched the cache.
-            lines += freeze_commands(place, weapon) + classic + ["wait 6"] + shot(f"{name}_first")
-            lines += modern + ["wait 10"] + classic + ["wait 6"]
+            lines += freeze_commands(place, weapon) + classic + ["wait 6"]
             lines += shot(f"{name}_arb2") + shot(f"{name}_arb2_again")
             lines += modern + ["wait 10"] + shot(f"{name}_modern") + report(f"{name}_modern")
             lines += [f"r_rendererModernClassicShapes {shapes & ~SHAPE_DEPTH_HACK}", "wait 6"]
             lines += shot(f"{name}_rollback") + report(f"{name}_rollback")
             lines += classic + ["wait 6"] + shot(f"{name}_after")
-            lines += ["ui_showGun 0", "wait 8"] + modern + ["wait 10"] + classic + ["wait 6"] + shot(f"{name}_hidden")
+            lines += ["ui_showGun 0", "wait 8"] + shot(f"{name}_hidden")
             lines += modern + ["wait 10"] + shot(f"{name}_hidden_modern") + report(f"{name}_hidden_modern")
             lines += classic + ["wait 4", "ui_showGun 1", "wait 8"]
     return lines + ["g_stopTime 0", "wait 4", "quit"]
 
 
-IDENTITY_SHOTS = ("off", "hidden", "after", "hidden_after")
-
-
 def identity_script(views, weapons, shapes: int) -> list[str]:
     lines = ["wait 90", "god", "notarget", "noclip", "give all", "wait 10"]
     toggle = path_commands(True, shapes) + ["wait 10"] + path_commands(False, shapes) + ["wait 6"]
-    # Everything is captured once before the modern path has drawn anything. It is
-    # then used with the weapon hidden, which both clients own, so that both leave
-    # the shared shadow cache in the same state.
+    # Everything is captured once before the modern path has drawn anything. Then
+    # the path is used at every place and each frame captured on both sides of it,
+    # with the weapon hidden meanwhile so that both clients own the modern frame.
     for used in (False, True):
         for view, place in views:
             for weapon in weapons:
                 name = f"{view}_{weapon}"
                 lines += freeze_commands(place, weapon)
+                lines += shot(f"{name}_{'before' if used else 'off'}") + ["ui_showGun 0", "wait 8"]
+                lines += shot(f"{name}_{'hidden_before' if used else 'hidden'}")
                 if used:
-                    lines += ["ui_showGun 0", "wait 8"] + toggle + ["ui_showGun 1", "wait 8"]
-                lines += shot(f"{name}_{'after' if used else 'off'}") + ["ui_showGun 0", "wait 8"]
-                lines += shot(f"{name}_{'hidden_after' if used else 'hidden'}") + ["ui_showGun 1", "wait 8"]
+                    lines += toggle + shot(f"{name}_hidden_after") + ["ui_showGun 1", "wait 8"] + shot(f"{name}_after")
+                lines += ["ui_showGun 1", "wait 8"]
     return lines + ["g_stopTime 0", "wait 4", "quit"]
 
 
 def log_failures(log: str) -> list[str]:
-    return list(dict.fromkeys(line.strip()[:220] for line in log.splitlines()
-                              if any(token in line for token in FAILURE_TOKENS)))
+    # One line for each kind: the driver repeats a warning with other object names
+    kinds: dict[str, list[str]] = {}
+    for line in log.splitlines():
+        if any(token in line for token in FAILURE_TOKENS):
+            kinds.setdefault(re.sub(r"\d+", "", line), []).append(line.strip()[:300])
+    return [f"{lines[0]} ({len(lines)} times)" for lines in kinds.values()]
 
 
 def run_identity(args, map_key: str, shadow: str) -> dict[str, object]:
@@ -324,30 +324,39 @@ def run_identity(args, map_key: str, shadow: str) -> dict[str, object]:
             if role == "tested":
                 failures += log_failures(log)
             shots.setdefault(role, []).append(save / "baseoq4" / "screenshots")
-    identity = []
-    for view, _ in views:
-        for weapon in weapons:
-            for kind in IDENTITY_SHOTS:
-                name = f"{view}_{weapon}_{kind}"
-                files = {role: [folder / f"{name}.tga" for folder in folders] for role, folders in shots.items()}
-                if not all(path.is_file() for paths in files.values() for path in paths):
-                    failures.append(f"{name}: a capture is missing")
+    identity, used = [], []
+    for name in (f"{view}_{weapon}" for view, _ in views for weapon in weapons):
+        for kind in ("off", "hidden"):
+            files = {role: [folder / f"{name}_{kind}.tga" for folder in folders] for role, folders in shots.items()}
+            if not all(path.is_file() for paths in files.values() for path in paths):
+                failures.append(f"{name}_{kind}: a capture is missing")
+                continue
+            drawn = {role: sorted({digest(path) for path in paths}) for role, paths in files.items()}
+            same = bool(set(drawn["unmodified"]) & set(drawn["tested"]))
+            entry: dict[str, object] = {"name": f"{name}_{kind}", "same": same, "sha256": drawn}
+            identity.append(entry)
+            if same:
+                continue
+            unmodified = files["unmodified"]
+            entry["closest"] = min((compare(a, b) for a in unmodified for b in files["tested"]),
+                                   key=lambda difference: (difference["max"], difference["mean"]))
+            noise = [compare(a, b) for a in unmodified for b in unmodified if a != b]
+            entry["noise"] = {key: max(difference[key] for difference in noise) for key in ("mean", "max")} if noise else None
+            if not noise or any(entry["closest"][key] > entry["noise"][key] for key in ("mean", "max")):
+                failures.append(f"{name}_{kind}: differs from the unmodified client by {entry['closest']}, "
+                                f"its own runs by {entry['noise']}")
+        for before, after in (("before", "after"), ("hidden_before", "hidden_after")):
+            changed = {}
+            for role, folders in shots.items():
+                pairs = [(folder / f"{name}_{before}.tga", folder / f"{name}_{after}.tga") for folder in folders]
+                if not all(path.is_file() for pair in pairs for path in pair):
+                    failures.append(f"{name}_{after}: a capture is missing")
                     continue
-                drawn = {role: sorted({digest(path) for path in paths}) for role, paths in files.items()}
-                same = bool(set(drawn["unmodified"]) & set(drawn["tested"]))
-                entry: dict[str, object] = {"name": name, "same": same, "sha256": drawn}
-                identity.append(entry)
-                if same:
-                    continue
-                unmodified = files["unmodified"]
-                entry["closest"] = min((compare(a, b) for a in unmodified for b in files["tested"]),
-                                       key=lambda difference: (difference["max"], difference["mean"]))
-                noise = [compare(a, b) for a in unmodified for b in unmodified if a != b]
-                entry["noise"] = {key: max(difference[key] for difference in noise) for key in ("mean", "max")} if noise else None
-                if not noise or any(entry["closest"][key] > entry["noise"][key] for key in ("mean", "max")):
-                    failures.append(f"{name}: differs from the unmodified client by {entry['closest']}, "
-                                    f"its own runs by {entry['noise']}")
-    return {"case": f"identity-{map_key}-{shadow}", "exit": 0, "failures": failures, "identity": identity}
+                changed[role] = sum(digest(first) != digest(second) for first, second in pairs)
+            used.append({"name": f"{name}_{after}", "changed": changed})
+            if changed.get("tested"):
+                failures.append(f"{name}_{after}: the frame changed after the modern path was used")
+    return {"case": f"identity-{map_key}-{shadow}", "exit": 0, "failures": failures, "identity": identity, "used": used}
 
 
 def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
@@ -370,7 +379,7 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
         for weapon in weapons:
             name = f"{view}_{weapon}"
             files = {key: shots / f"{name}_{key}.tga" for key in
-                     ("first", "arb2", "arb2_again", "modern", "rollback", "after", "hidden", "hidden_modern")}
+                     ("arb2", "arb2_again", "modern", "rollback", "after", "hidden", "hidden_modern")}
             missing = [key for key, path in files.items() if not path.is_file()]
             if missing:
                 failures.append(f"{name}: no capture for {', '.join(missing)}")
@@ -384,11 +393,8 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
             entry["owner"] = ownership(section(log, f"{name}_modern"))
             entry["ownerRollback"] = ownership(section(log, f"{name}_rollback"))
             entry["ownerHidden"] = ownership(section(log, f"{name}_hidden_modern"))
-            classic = {digest(files["arb2"])}
-            if shadow == "shadowmap":
-                classic.add(digest(files["first"]))
-            entry["rollbackIdentical"] = digest(files["rollback"]) in classic
-            entry["afterIdentical"] = digest(files["after"]) in classic
+            entry["rollbackIdentical"] = digest(files["rollback"]) == digest(files["arb2"])
+            entry["afterIdentical"] = digest(files["after"]) == digest(files["arb2"])
             write_difference(files["arb2"], files["modern"], shots / f"{name}_difference.png")
             results.append(entry)
             owner, rolled, hidden = entry["owner"], entry["ownerRollback"], entry["ownerHidden"]
@@ -513,6 +519,10 @@ def print_case(result: dict[str, object]) -> None:
         for entry in entries:
             if not entry["same"]:
                 print(f"    {entry['name']}: closest {entry['closest']}, unmodified runs differ by up to {entry['noise']}")
+        for role in ("unmodified", "tested"):
+            changed = [entry["name"] for entry in result["used"] if entry["changed"].get(role)]
+            print(f"  after the modern path was used, {len(changed)} of {len(result['used'])} frames of the {role} "
+                  f"client had changed{': ' + ', '.join(changed) if changed else ''}")
     for row in result.get("rows", ()):
         print(f"  {row['view']} gun={row['gun']}")
         for path, sample in row.items():

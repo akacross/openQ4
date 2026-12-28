@@ -1032,6 +1032,8 @@ void idImage::PurgeImage() {
 		R_InvalidateFramebufferCopyFBO( texnum );
 		glDeleteTextures( 1, (GLuint *)&texnum );	// this should be the ONLY place it is ever called!
 		R_GLStateCache().NotifyTextureDeleted( texnum );
+		// The next texture to get this name starts with default sampling state.
+		RB_ShadowMapInvalidateDepthSamplingState( texnum );
 		texnum = TEXTURE_NOT_LOADED;
 	}
 	// clear all the current binding caches, so the next bind will do a real one
