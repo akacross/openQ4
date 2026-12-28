@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Live checks of transparency batching and overdraw capping (REN-29).
+
+Every run enters a real map with a hidden, muted client and freezes game time
+once the scene is set up, so two captures differ only by what was changed.
+
+  off      the default is byte-identical to a baseline build, also after the
+           features were switched on and off again
+  parity   the batched and capped pictures equal a baseline build's, which holds
+           whenever only the speed of the feature changed
+  fade     with r_transparencyCapSkip the cap appears without a visible step, and
+           a scene that is not worth capping is left alone
+  stress   render thread modes, resize, vid_restart, map change, stereo and the
+           overlay, with Vulkan validation or OpenGL error checks on
+  capture  writes the scenes' primitives for openq4-transparency-batch-benchmark
+  cost     CPU microseconds of the feature, baseline against candidate
+  timing   whole-frame OFF-ON-ON-OFF timings of the frozen scenes
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import sys
+
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError:
+    np = Image = None
+
+ROOT = Path(__file__).resolve().parents[2]
+CASES = ("off", "parity", "fade", "stress", "capture", "cost", "timing")
+CFG = "transparency_batch.cfg"
+LOG = "logs/transparency_batch.log"
+
+FAILURE_TOKENS = (
+    "VUID-", "Validation Error", "SYNC-HAZARD", "Unknown command", "GL_INVALID_", "GL error",
+    "tracked texture unit", "frame geometry ring overflow", "failed to resume the main rendering scope",
+    "shader compile", "program link", "ERROR:",
+)
+
+ARENA = (9400.0, -6700.0, 24.0)
+ARENA_VIEW = "setviewpos 9400 -6700 72 0 90 0"
+FIRES = ("effects/fire/column_128.fx", "effects/smoke/slowsmoke_256.fx", "effects/fire/wall_128.fx",
+         "effects/smoke/air_defense_smokecolumn.fx", "effects/fire/columnshort_64.fx", "effects/smoke/slowsmoke_64.fx")
+
+# Lightning seeds the particles' shared random numbers from the clock. Comparing
+# two processes therefore needs a run in which no such effect ever plays.
+REPEATABLE = {"bse_singleEffect": "effects/fire/"}
+
+RESET = ("r_transparencyBatching 0", "r_transparencyOverdrawCap 0", "r_showTransparencyOverdraw 0",
+         "r_transparencyMaxLayers 8", "r_transparencyTileSize 64")
+
+
+def spawn(cls: str, name: str, x: float, y: float, extra: str = "", z: float = ARENA[2]) -> str:
+    return f"spawn {cls} name {name} origin \"{x:.0f} {y:.0f} {z:.0f}\" {extra}".rstrip()
+
+
+def effects_scene() -> list[str]:
+    """Eighteen overlapping fires and smoke columns in front of the camera."""
+    lines = ["killMonsters", "killMoveables", "wait 10", ARENA_VIEW]
+    for i in range(18):
+        x = ARENA[0] + (i % 6 - 2.5) * 70.0
+        y = ARENA[1] + 230.0 + (i // 6) * 110.0
+        lines.append(spawn("func_fx", f"tb_fx{i}", x, y, f"fx {FIRES[i % len(FIRES)]} loop 1 start_on 1"))
+    return lines + ["wait 420"]
+
+
+def combat_scene() -> list[str]:
+    """Exploding barrels among fighting Strogg and marines, stopped in mid-blast."""
+    lines = ["killMonsters", "killMoveables", "wait 10", ARENA_VIEW]
+    for i in range(4):
+        lines.append(spawn("monster_gunner", f"tb_g{i}", ARENA[0] - 300 + 200 * i, ARENA[1] + 620))
+        lines.append(spawn("char_marine_hyperblaster", f"tb_m{i}", ARENA[0] - 240 + 160 * i, ARENA[1] + 330))
+    for i in range(12):
+        lines.append(spawn("moveable_barrel_exploding1", f"tb_b{i}", ARENA[0] + (i % 4 - 1.5) * 110.0,
+                           ARENA[1] + 260.0 + (i // 4) * 90.0, "burn 0"))
+    lines.append("wait 150")
+    for i in range(12):
+        lines += [f"damage tb_b{i} 1000", "wait 4"]
+    return lines + ["wait 20"]
+
+
+def ordinary_scene() -> list[str]:
+    """The map's own opening battle with its few smoke columns."""
+    return ["setviewpos 10324 -6964 420 12 0 0", "wait 240"]
+
+
+def hall_scene() -> list[str]:
+    """Fires and their smoke in an indoor hall."""
+    lines = ["killMonsters", "wait 10", "setviewpos 3568 -5780 -296 0 0 0"]
+    for i in range(12):
+        lines.append(spawn("func_fx", f"tb_fx{i}", 3568 + 200 + (i // 4) * 90, -5780 + (i % 4 - 1.5) * 80,
+                           f"fx {FIRES[i % len(FIRES)]} loop 1 start_on 1", -340))
+    return lines + ["wait 300"]
+
+
+SCENES = {"effects": ("game/airdefense1", effects_scene), "combat": ("game/airdefense1", combat_scene),
+          "ordinary": ("game/airdefense1", ordinary_scene), "hall": ("game/hub2", hall_scene)}
+
+
+def scene_lines(scene: str) -> list[str]:
+    return ["noclip", "notarget", "god", "g_showHud 0", "ui_showGun 0", *RESET, "wait 30",
+            *SCENES[scene][1](), "g_stopTime 1", "wait 20"]
+
+
+def shot(name: str) -> str:
+    return f"screenshot screenshots/{name}.png"
+
+
+def set_cvar(args: list[str], key: str, value: object) -> None:
+    if key in args:
+        args[args.index(key) + 1] = str(value)
+    else:
+        args[:0] = ["+set", key, str(value)]
+
+
+def launch_args(map_name: str) -> list[str]:
+    configs = json.loads((ROOT / ".vscode/launch.json").read_text(encoding="utf-8"))["configurations"]
+    for cfg in configs:
+        args = [a.replace("${workspaceFolder}", str(ROOT)) for a in cfg.get("args", [])]
+        if "+map" in args and args[args.index("+map") + 1].startswith("game/") and "r_renderApi" in args:
+            args[args.index("+map") + 1] = map_name
+            return args
+    raise SystemExit("no single-player launch configuration found")
+
+
+def run_client(binary: Path, api: str, out: Path, lines: list[str], *, size=(1280, 720), validation=1,
+               cvars: dict[str, object] | None = None, timeout=300, map_name="game/airdefense1") -> str:
+    """Runs one client to completion and returns its log."""
+    out = out.resolve()
+    game = out / "baseoq4"
+    for folder, pattern in (("screenshots", "*.png"), ("traces", "*.csv"), ("transparency", "*.tbq"), ("logs", "*.log")):
+        (game / folder).mkdir(parents=True, exist_ok=True)
+        for stale in (game / folder).glob(pattern):
+            stale.unlink()
+    (game / CFG).write_text("\n".join([*lines, "quit"]) + "\n", encoding="utf-8")
+    args = launch_args(map_name)
+    settings: dict[str, object] = {
+        "fs_savepath": out, "fs_devpath": out, "logFile": 2, "logFileName": LOG,
+        "r_renderApi": api, "r_vkValidation": validation if api == "vulkan" else 0, "r_ignoreGLErrors": 0,
+        "r_hiddenWindow": 1, "r_fullscreen": 0, "r_fullscreenDesktop": 0, "r_borderless": 0,
+        "r_borderlessDefaultMigrated": 1, "r_mode": -1, "r_customWidth": size[0], "r_customHeight": size[1],
+        "r_windowWidth": size[0], "r_windowHeight": size[1], "in_mouse": 0, "in_nograb": 1,
+        "win_allowMultipleInstances": 1, "com_skipLoadingContinue": 1, "com_allowConsole": 1, "com_maxfps": 0,
+        "com_hiddenWindowCap": 0, "com_fixedTic": 1, "r_swapInterval": 0, "g_autoScreenshot": 0,
+        "g_autoSkipCinematics": 1, "r_multiSamples": 0, "r_postAA": 0, "r_temporalAA": 0, "r_hdrAutoExposure": 0,
+        "sv_cheats": 1, "s_noSound": 1, "ui_retained": 0, "r_transparencyCapSkip": 0,
+        "r_transparencyBatching": 0, "r_transparencyOverdrawCap": 0,
+    }
+    if api == "gl" and validation:
+        settings |= {"r_glDebugContext": 1, "r_glDebugOutput": 1}
+    settings |= cvars or {}
+    for key, value in settings.items():
+        set_cvar(args, key, value)
+    args += ["+exec", CFG]
+    with (out / "stdout.txt").open("w") as stdout, (out / "stderr.txt").open("w") as stderr:
+        proc = subprocess.Popen([str(binary.resolve()), *args], cwd=binary.resolve().parent, stdout=stdout, stderr=stderr,
+                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        try:
+            code: object = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            code = "timeout"
+    path = game / LOG
+    text = re.sub(r"\^\d", "", path.read_text(errors="replace")) if path.exists() else ""
+    if code != 0:
+        raise RuntimeError(f"{out.name}: client exit {code}")
+    return text
+
+
+def log_errors(text: str, label: str) -> list[str]:
+    found = []
+    for line in text.splitlines():
+        if any(token in line for token in FAILURE_TOKENS):
+            found.append(f"{label}: {line.strip()[:220]}")
+    return found[:8]
+
+
+def statuses(text: str) -> dict[str, dict[str, str]]:
+    """The last rendererTransparencyStatus output after each `echo TB_<tag>`."""
+    out: dict[str, dict[str, str]] = {}
+    tag = None
+    for line in text.splitlines():
+        match = re.match(r"^TB_(\S+)$", line.strip())
+        if match:
+            tag = match[1]
+        elif tag and "=" in line and ("transparency" in line.lower() or "cpuUs" in line):
+            out.setdefault(tag, {}).update(re.findall(r"(\w+)=([^\s,()]+)", line))
+    return out
+
+
+def picture(out: Path, name: str) -> Path:
+    path = out / "baseoq4" / "screenshots" / f"{name}.png"
+    if not path.exists():
+        raise RuntimeError(f"{out.name}: no capture {name}")
+    return path
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def difference(a: Path, b: Path) -> dict[str, float]:
+    x = np.asarray(Image.open(a).convert("RGB"), dtype=np.int16)
+    y = np.asarray(Image.open(b).convert("RGB"), dtype=np.int16)
+    if x.shape != y.shape:
+        raise RuntimeError(f"{a.name} and {b.name} differ in size")
+    delta = np.abs(x - y)
+    return {"changed": int(np.count_nonzero(delta.max(axis=2))), "max": int(delta.max()),
+            "mean": round(float(delta.mean()), 5)}
+
+
+def both_runtimes(args, api: str, name: str, scene: str, lines: list[str], errors: list[str], cvars=None,
+                  **kw) -> dict[str, Path]:
+    dirs = {}
+    for label, binary in (("base", args.baseline), ("new", args.binary)):
+        out = args.out / f"{name}_{api}_{label}"
+        text = run_client(binary, api, out, lines, cvars={**args.device, **(cvars or {})}, map_name=SCENES[scene][0], **kw)
+        errors += log_errors(text, out.name)
+        dirs[label] = out
+    return dirs
+
+
+def case_off(args, api: str, errors: list[str]) -> dict:
+    report = {}
+    for scene in args.scenes:
+        lines = [*scene_lines(scene), shot("off"), "r_transparencyBatching 1", "r_transparencyOverdrawCap 1", "wait 30",
+                 *RESET, "wait 6", shot("off_again")]
+        dirs = both_runtimes(args, api, f"off_{scene}", scene, lines, errors, REPEATABLE)
+        hashes = {f"{label}_{name}": sha(picture(out, name)) for label, out in dirs.items() for name in ("off", "off_again")}
+        report[scene] = hashes
+        if len(set(hashes.values())) != 1:
+            report[scene + "_difference"] = difference(picture(dirs["base"], "off"), picture(dirs["new"], "off"))
+            errors.append(f"off {api} {scene}: captures are not byte-identical")
+    return report
+
+
+MODES = {
+    "batch": ("r_transparencyBatching 1",),
+    "cap": ("r_transparencyOverdrawCap 1",),
+    "both": ("r_transparencyBatching 1", "r_transparencyOverdrawCap 1"),
+    "cap2": ("r_transparencyBatching 1", "r_transparencyOverdrawCap 1", "r_transparencyMaxLayers 2"),
+    "tile24": ("r_transparencyBatching 1", "r_transparencyOverdrawCap 1", "r_transparencyTileSize 24",
+               "r_transparencyMaxLayers 3"),
+}
+
+
+def case_parity(args, api: str, errors: list[str]) -> dict:
+    report = {}
+    for scene in args.scenes:
+        lines = scene_lines(scene) + [shot("off")]
+        for mode, cvars in MODES.items():
+            lines += [*RESET, *cvars, "wait 6", f"echo TB_{mode}", "rendererTransparencyStatus", shot(mode)]
+        dirs = both_runtimes(args, api, f"parity_{scene}", scene, lines, errors, REPEATABLE)
+        info = statuses((dirs["new"] / "baseoq4" / LOG).read_text(errors="replace"))
+        rows = {}
+        for mode in ("off", *MODES):
+            a, b = picture(dirs["base"], mode), picture(dirs["new"], mode)
+            row = {"identical": sha(a) == sha(b), "status": info.get(mode, {})}
+            if not row["identical"]:
+                row["difference"] = difference(a, b)
+                errors.append(f"parity {api} {scene} {mode}: differs from the baseline {row['difference']}")
+            if mode != "off":
+                row["against_off"] = difference(picture(dirs["new"], "off"), b)
+            rows[mode] = row
+        report[scene] = rows
+    return report
+
+
+def case_fade(args, api: str, errors: list[str]) -> dict:
+    """Captures every frame while the cap comes in, on a scene heavy enough to need it."""
+    frames = 48
+    lines = scene_lines("effects") + ["r_transparencyMaxLayers 4", shot("uncapped"), "r_transparencyCapSkip 0",
+                                      "r_transparencyOverdrawCap 1", "wait 4", shot("capped"),
+                                      "r_transparencyOverdrawCap 0", "wait 40", "r_transparencyCapSkip 1", "echo TB_fade",
+                                      "r_transparencyOverdrawCap 1"]
+    for i in range(frames):
+        lines += [shot(f"fade_{i:02d}")]
+    lines += ["wait 4", "rendererTransparencyStatus", shot("settled")]
+    out = args.out / f"fade_{api}"
+    text = run_client(args.binary, api, out, lines, size=args.fade_size, cvars=args.device)
+    errors += log_errors(text, out.name)
+    step = difference(picture(out, "uncapped"), picture(out, "capped"))
+    names = ["uncapped", *(f"fade_{i:02d}" for i in range(frames)), "settled"]
+    steps = [difference(picture(out, a), picture(out, b)) for a, b in zip(names, names[1:])]
+    report = {"one_step": step, "steps": steps, "status": statuses(text).get("fade", {}),
+              "first_identical": steps[0]["changed"] == 0,
+              "settled_is_capped": sha(picture(out, "settled")) == sha(picture(out, "capped")),
+              "largest_step_mean": max(s["mean"] for s in steps), "largest_step_max": max(s["max"] for s in steps)}
+    if report["status"].get("capRan") != "1":
+        errors.append(f"fade {api}: the cap never engaged, so nothing was measured")
+    elif not report["first_identical"] or not report["settled_is_capped"]:
+        errors.append(f"fade {api}: the fade does not start uncapped or end capped")
+
+    lines = scene_lines("ordinary") + [shot("off"), "r_transparencyCapSkip 1", "r_transparencyOverdrawCap 1", "wait 30",
+                                       "echo TB_ordinary", "rendererTransparencyStatus", shot("skipped")]
+    out = args.out / f"skip_{api}"
+    text = run_client(args.binary, api, out, lines, cvars=args.device)
+    errors += log_errors(text, out.name)
+    report["ordinary"] = {"identical": sha(picture(out, "off")) == sha(picture(out, "skipped")),
+                          "status": statuses(text).get("ordinary", {})}
+    if not report["ordinary"]["identical"] or report["ordinary"]["status"].get("capRan") != "0":
+        errors.append(f"fade {api}: the ordinary scene was not left alone")
+    return report
+
+
+def case_stress(args, api: str, errors: list[str]) -> dict:
+    """Error checking on, features on, through everything that rebuilds renderer state."""
+    on = ["r_transparencyBatching 1", "r_transparencyOverdrawCap 1", "r_transparencyMaxLayers 3"]
+    report = {}
+    threads = (0, 1, 2) if api == "vulkan" else (0,)
+    for thread in threads:
+        lines = scene_lines("effects") + on + [
+            "wait 20", "echo TB_on", "rendererTransparencyStatus", shot("on"),
+            "r_showTransparencyOverdraw 1", "wait 6", shot("heat"), "r_showTransparencyOverdraw 0",
+            "r_transparencyCapSkip 1", "wait 40", "r_transparencyOverdrawCap 0", "wait 4", "r_transparencyOverdrawCap 1", "wait 40",
+            "r_customWidth 1600", "r_customHeight 900", "r_windowWidth 1600", "r_windowHeight 900", "vid_restart", "wait 40",
+            shot("resized"), "echo TB_resized", "rendererTransparencyStatus",
+            "r_customWidth 1280", "r_customHeight 720", "r_windowWidth 1280", "r_windowHeight 720", "vid_restart", "wait 40",
+            "g_stopTime 0", "wait 60", "r_stereo3D 1", "wait 30", "echo TB_stereo", "rendererTransparencyStatus",
+            "r_stereo3D 0", "wait 10", "map game/hub2", "wait 120", "echo TB_map", "rendererTransparencyStatus", shot("map"),
+        ]
+        out = args.out / f"stress_{api}_{thread}"
+        text = run_client(args.binary, api, out, lines, cvars={**args.device, "r_vkRenderThread": thread}, timeout=420)
+        errors += log_errors(text, out.name)
+        report[f"render_thread_{thread}"] = {"on_sha": sha(picture(out, "on")), "status": statuses(text)}
+    if len({row["on_sha"] for row in report.values()}) != 1:
+        errors.append(f"stress {api}: the picture depends on r_vkRenderThread")
+    return report
+
+
+def case_capture(args, api: str, errors: list[str]) -> dict:
+    report = {}
+    for scene in args.scenes:
+        lines = scene_lines(scene) + ["r_transparencyBatching 1", "r_transparencyOverdrawCap 1", "wait 4", "echo TB_scene",
+                                      "rendererTransparencyStatus", "rendererTransparencyStatus capture", "wait 4", shot("scene")]
+        out = args.out / f"capture_{scene}_{api}"
+        text = run_client(args.binary, api, out, lines, validation=0, cvars=args.device, size=args.size, map_name=SCENES[scene][0])
+        errors += log_errors(text, out.name)
+        files = sorted((out / "baseoq4" / "transparency").glob("*.tbq"))
+        report[scene] = {"files": [str(f) for f in files], "status": statuses(text).get("scene", {})}
+        if not files:
+            errors.append(f"capture {scene}: nothing was written")
+    return report
+
+
+def case_cost(args, api: str, errors: list[str]) -> dict:
+    """What the feature costs the front end, sampled over many frames of the same frozen scene."""
+    report = {}
+    for scene in args.scenes:
+        lines = scene_lines(scene)
+        for mode in ("batch", "cap", "both"):
+            lines += [*RESET, *MODES[mode], "wait 30"]
+            for i in range(24):
+                lines += [f"echo TB_{mode}.{i}", "rendererTransparencyStatus", "wait 3"]
+        dirs = both_runtimes(args, api, f"cost_{scene}", scene, lines, errors, validation=0, size=args.size)
+        rows = {}
+        for label, out in dirs.items():
+            info = statuses((out / "baseoq4" / LOG).read_text(errors="replace"))
+            for mode in ("batch", "cap", "both"):
+                samples = [float(v["cpuUs"]) for k, v in info.items() if k.startswith(mode + ".") and "cpuUs" in v]
+                if not samples:
+                    errors.append(f"cost {scene} {label} {mode}: no samples")
+                    continue
+                rows[f"{mode}_{label}"] = {"median": statistics.median(samples), "min": min(samples), "n": len(samples),
+                                           "prims": info[f"{mode}.0"].get("prims", info[f"{mode}.0"].get("inputPrims"))}
+        report[scene] = rows
+    return report
+
+
+def read_trace(path: Path, keep: int) -> dict[str, list[float]]:
+    rows = list(csv.DictReader(path.open()))[-keep:]
+    return {"cpu": [float(r["cpuUs"]) for r in rows if float(r["cpuUs"]) > 0],
+            "gpu": [float(r["gpuUs"]) for r in rows if r["gpuValid"] == "1" and float(r["gpuUs"]) > 0]}
+
+
+def case_timing(args, api: str, errors: list[str]) -> dict:
+    report = {}
+    on = [f"r_transparencyBatching {int('batch' in args.timed or 'both' in args.timed)}",
+          f"r_transparencyOverdrawCap {int('cap' in args.timed or 'both' in args.timed)}",
+          f"r_transparencyCapSkip {args.cap_skip}"]
+    keep = 220
+    for scene in args.scenes:
+        lines = scene_lines(scene) + ["r_rendererMetrics 1", "wait 60"]
+        order = ["off", "on", "on", "off"] * args.rounds
+        for i, state in enumerate(order):
+            lines += [*(on if state == "on" else RESET), "wait 330", f"echo TB_{state}.{i}", "rendererTransparencyStatus",
+                      f"rendererBenchmarkCapture traces/{i:02d}_{state}.csv"]
+        out = args.out / f"timing_{scene}_{api}_{args.size[1]}_{args.timed}_{args.label}"
+        text = run_client(args.binary, api, out, lines, validation=0, size=args.size, map_name=SCENES[scene][0],
+                          cvars={**args.device, "r_rendererGpuTimers": 1})
+        errors += log_errors(text, out.name)
+        info = statuses(text)
+        blocks = []
+        for i, state in enumerate(order):
+            trace = read_trace(out / "baseoq4" / "traces" / f"{i:02d}_{state}.csv", keep)
+            blocks.append({"state": state, **{k: statistics.median(v) if v else None for k, v in trace.items()}})
+        row: dict[str, object] = {"blocks": blocks, "status": info.get("on.1", {})}
+        for kind in ("cpu", "gpu"):
+            off = [b[kind] for b in blocks if b["state"] == "off" and b[kind]]
+            new = [b[kind] for b in blocks if b["state"] == "on" and b[kind]]
+            if off and new:
+                a, b = statistics.mean(off), statistics.mean(new)
+                row[kind] = {"off_us": round(a, 1), "on_us": round(b, 1), "change_pct": round(100.0 * (b - a) / a, 2),
+                             "off_spread_pct": round(100.0 * (max(off) - min(off)) / a, 2)}
+        report[scene] = row
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binary", type=Path, required=True, help="client of the build under test")
+    parser.add_argument("--baseline", type=Path, help="client of an unmodified build (off, parity and cost)")
+    parser.add_argument("--out", type=Path, default=ROOT / ".tmp" / "transparency_batch")
+    parser.add_argument("--case", nargs="+", choices=CASES, default=["fade", "stress"])
+    parser.add_argument("--api", nargs="+", choices=("gl", "vulkan"), default=["vulkan", "gl"])
+    parser.add_argument("--scenes", nargs="+", choices=tuple(SCENES), default=list(SCENES))
+    parser.add_argument("--size", default="1280x720", help="for capture, cost and timing")
+    parser.add_argument("--fade-size", default="1280x720")
+    parser.add_argument("--vk-device", help="r_vkDevice index of the GPU to use")
+    parser.add_argument("--timed", choices=("batch", "cap", "both"), default="both")
+    parser.add_argument("--cap-skip", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--rounds", type=int, default=2, help="OFF-ON-ON-OFF rounds of the timing case")
+    parser.add_argument("--label", default="run")
+    args = parser.parse_args()
+    if np is None:
+        parser.error("Pillow and NumPy are required")
+    if args.baseline is None and {"off", "parity", "cost"} & set(args.case):
+        parser.error("--baseline is required for off, parity and cost")
+    args.size = tuple(int(v) for v in args.size.split("x"))
+    args.fade_size = tuple(int(v) for v in args.fade_size.split("x"))
+    args.device = {"r_vkDevice": args.vk_device} if args.vk_device is not None else {}
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    errors: list[str] = []
+    report: dict[str, object] = {"binary": str(args.binary), "size": args.size}
+    for case in args.case:
+        for api in args.api:
+            try:
+                report[f"{case}_{api}"] = globals()[f"case_{case}"](args, api, errors)
+            except RuntimeError as failure:
+                errors.append(f"{case} {api}: {failure}")
+    report["errors"] = errors
+    name = f"report_{'_'.join(args.case)}_{'_'.join(args.api)}_{args.size[1]}_{args.label}.json"
+    (args.out / name).write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=1))
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,7 +2,9 @@
 //
 
 #include "src/renderer/TransparencyBatchCore.h"
+#include "tools/tests/native/TransparencyQuadSets.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -673,6 +675,382 @@ static void TestNearStraddleDepthBoundsAndSmallSubview() {
 	}
 }
 
+static bool SameOutput( const TransparencyBatchWorkspace_t &a, const TransparencyBatchWorkspace_t &b ) {
+	if ( a.outVerts.size() != b.outVerts.size() || a.outRuns.size() != b.outRuns.size()
+			|| a.outAbsorbingIndexes != b.outAbsorbingIndexes || a.outEmissiveIndexes != b.outEmissiveIndexes ) {
+		return false;
+	}
+	if ( !a.outVerts.empty()
+			&& std::memcmp( a.outVerts.data(), b.outVerts.data(), a.outVerts.size() * sizeof( BatchVertex_t ) ) != 0 ) {
+		return false;
+	}
+	for ( size_t r = 0; r < a.outRuns.size(); ++r ) {
+		const BatchRun_t &ra = a.outRuns[r];
+		const BatchRun_t &rb = b.outRuns[r];
+		if ( ra.stateKey != rb.stateKey || ra.stateIndex != rb.stateIndex || ra.stream != rb.stream
+				|| ra.firstIndex != rb.firstIndex || ra.indexCount != rb.indexCount
+				|| ra.sourcePrimCount != rb.sourcePrimCount || ra.emittedTriCount != rb.emittedTriCount
+				|| std::memcmp( ra.boundsMin, rb.boundsMin, sizeof( ra.boundsMin ) ) != 0
+				|| std::memcmp( ra.boundsMax, rb.boundsMax, sizeof( ra.boundsMax ) ) != 0 ) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void RandomScene( transparencySets::Random_t &rnd, int kind, std::vector<InputPrimitive_t> &prims, BatchConfig_t &cfg ) {
+	static const int widths[6] = { 1280, 2560, 3840, 640, 2048, 333 };
+	static const int heights[6] = { 720, 1440, 2160, 480, 1536, 777 };
+	static const int tiles[6] = { 16, 32, 64, 128, 192, 256 };
+	const int size = rnd.Below( 6 );
+	cfg = DefaultConfig( true, true, ( rnd.Below( 2 ) != 0 ) ? 8 : 1 + rnd.Below( 20 ), tiles[rnd.Below( 6 )] );
+	cfg.enableBatching = rnd.Below( 6 ) != 0;
+	cfg.viewportWidth = widths[size];
+	cfg.viewportHeight = heights[size];
+	if ( rnd.Below( 2 ) != 0 ) {
+		cfg.minTileCoverage = rnd.Range( 0.0f, 1.0f );
+		cfg.opacityCutoff = rnd.Range( 0.5f, 1.0f );
+	}
+	const uint32_t seed = rnd.Next();
+	if ( kind == 0 ) {
+		prims = transparencySets::MakeEmitters( { seed, 1 + rnd.Below( 12 ), 1 + rnd.Below( 300 ), 150.0f, 900.0f, 20.0f, 120.0f, 60.0f } );
+	} else if ( kind == 1 ) {
+		prims = transparencySets::MakeEmitters( { seed, 1 + rnd.Below( 12 ), 1 + rnd.Below( 300 ), 20.0f, 1200.0f, 2.0f, 60.0f, 80.0f } );
+	} else if ( kind == 2 ) {
+		prims = transparencySets::MakeOpaqueWall( seed, 40 + rnd.Below( 200 ) );
+		cfg.maxLayersPerTile = 18 + rnd.Below( 47 );
+		cfg.opacityCutoff = rnd.Range( 0.97f, 0.9985f );
+	} else {
+		prims = transparencySets::MakeHostile( seed, 1 + rnd.Below( 220 ) );
+	}
+}
+
+// Every vector path must produce the scalar path's exact bytes, and counting
+// tiles for display must not change what is drawn.
+static void TestSimdLevelsMatchScalar() {
+	float mv[16], mvp[16];
+	transparencySets::BuildCamera( mv, mvp );
+	TransparencyBatchWorkspace_t reference;
+	TransparencyBatchWorkspace_t ws;
+	transparencySets::Random_t rnd( 0xBEEFu );
+	int clipped = 0;
+	int dropped = 0;
+	int exempt = 0;
+	int straddling = 0;
+	int cutoffTiles = 0;
+	for ( int scene = 0; scene < 240; ++scene ) {
+		std::vector<InputPrimitive_t> prims;
+		BatchConfig_t cfg;
+		RandomScene( rnd, scene % 4, prims, cfg );
+		cfg.simdLevel = SIMD_LEVEL_SCALAR;
+		cfg.exactTileStats = true;
+		BuildTransparencyBatches( prims.data(), static_cast<int>( prims.size() ), mv, mvp, cfg, reference );
+		clipped += reference.stats.clippedPrims;
+		dropped += reference.stats.droppedPrims;
+		exempt += reference.stats.exemptSmallPrims;
+		cutoffTiles += ( scene % 4 == 2 ) ? reference.stats.cappedTiles : 0;
+		for ( size_t i = 0; i < prims.size(); ++i ) {
+			straddling += ( reference.prepared[i].flags & detail::PRIM_FLAG_NEAR_STRADDLE ) != 0u ? 1 : 0;
+		}
+		for ( int level = SIMD_LEVEL_SCALAR; level <= SIMD_LEVEL_AVX2; ++level ) {
+			for ( int exact = 0; exact < 2; ++exact ) {
+				cfg.simdLevel = static_cast<SimdLevel_t>( level );
+				cfg.exactTileStats = exact != 0;
+				BuildTransparencyBatches( prims.data(), static_cast<int>( prims.size() ), mv, mvp, cfg, ws );
+				EXPECT_TRUE( SameOutput( reference, ws ), "vector and scalar paths emit identical streams" );
+				EXPECT_TRUE( ws.stats.survivingPrims == reference.stats.survivingPrims
+					&& ws.stats.clippedPrims == reference.stats.clippedPrims
+					&& ws.stats.exemptSmallPrims == reference.stats.exemptSmallPrims,
+					"vector and scalar paths count the same survivors" );
+				if ( exact != 0 ) {
+					EXPECT_TRUE( ws.tileRawHeat == reference.tileRawHeat && ws.tileCappedHeat == reference.tileCappedHeat
+						&& ws.stats.cappedTiles == reference.stats.cappedTiles
+						&& ws.stats.droppedTileLayerSlots == reference.stats.droppedTileLayerSlots
+						&& ws.stats.peakTileLayers == reference.stats.peakTileLayers,
+						"vector and scalar paths count the same tile layers" );
+				}
+			}
+		}
+	}
+	EXPECT_TRUE( clipped > 200 && dropped > 2000 && exempt > 500 && straddling > 200 && cutoffTiles > 500,
+		"the random scenes reach clipping, dropping, exemption, near clipping and the opacity cutoff" );
+}
+
+// Checks the bit-mask capping against a direct "sort, then keep the K nearest
+// per tile" model on sprites that fill whole tiles.
+static void TestCappingMatchesDirectModel() {
+	const int tiles = 20;
+	float mv[16], mvp[16];
+	BuildSimpleCameraMatrices( mv, mvp, 1.0f );
+	TransparencyBatchWorkspace_t ws;
+	transparencySets::Random_t rnd( 77u );
+	for ( int scene = 0; scene < 60; ++scene ) {
+		const int cap = 1 + rnd.Below( 9 );
+		const int count = 20 + rnd.Below( 120 );
+		BatchConfig_t cfg = DefaultConfig( false, true, cap, 32 );
+		cfg.viewportWidth = tiles * 32;
+		cfg.viewportHeight = tiles * 32;
+		cfg.opacityCutoff = 1.0f;
+		cfg.exactTileStats = ( scene & 1 ) != 0;
+
+		struct box_t { int x0, x1, y0, y1; float dist; int stream; };
+		std::vector<box_t> boxes;
+		std::vector<InputPrimitive_t> prims;
+		for ( int i = 0; i < count; ++i ) {
+			box_t b;
+			b.x0 = rnd.Below( tiles );
+			b.x1 = b.x0 + rnd.Below( std::min( tiles - b.x0, 9 ) );
+			b.y0 = rnd.Below( tiles );
+			b.y1 = b.y0 + rnd.Below( std::min( tiles - b.y0, 9 ) );
+			b.dist = 50.0f + static_cast<float>( ( i * 37 ) % 149 );	// all different: 149 is prime
+			b.stream = rnd.Below( 2 );
+			boxes.push_back( b );
+			const float inset = 0.0005f;	// every tile still counts as fully covered
+			const float scale = 2.0f / static_cast<float>( tiles );
+			prims.push_back( MakeScreenAlignedQuad(
+				-1.0f + ( static_cast<float>( b.x0 ) + inset ) * scale, -1.0f + ( static_cast<float>( b.x1 + 1 ) - inset ) * scale,
+				-1.0f + ( static_cast<float>( b.y0 ) + inset ) * scale, -1.0f + ( static_cast<float>( b.y1 + 1 ) - inset ) * scale,
+				b.dist, 1.0f, static_cast<uint32_t>( i ), static_cast<uint32_t>( i ), 0u,
+				b.stream ? STREAM_EMISSIVE : STREAM_ABSORBING ) );
+		}
+		BuildTransparencyBatches( prims.data(), count, mv, mvp, cfg, ws );
+		std::vector<uint32_t> drawnIndexes( static_cast<size_t>( count ), 0u );
+		for ( const BatchRun_t &run : ws.outRuns ) {
+			drawnIndexes[run.stateIndex] += run.indexCount;
+		}
+
+		for ( int i = 0; i < count; ++i ) {
+			int touched = 0;
+			int keptTiles = 0;
+			for ( int ty = boxes[i].y0; ty <= boxes[i].y1; ++ty ) {
+				for ( int tx = boxes[i].x0; tx <= boxes[i].x1; ++tx ) {
+					int nearer = 0;
+					for ( const box_t &o : boxes ) {
+						nearer += ( o.stream == boxes[i].stream && o.dist < boxes[i].dist
+							&& tx >= o.x0 && tx <= o.x1 && ty >= o.y0 && ty <= o.y1 ) ? 1 : 0;
+					}
+					++touched;
+					keptTiles += ( nearer < cap ) ? 1 : 0;
+				}
+			}
+			const float share = static_cast<float>( keptTiles ) / static_cast<float>( touched );
+			const bool drawn = share >= ( ( touched <= 16 ) ? 0.50f : 0.45f );
+			const bool whole = drawn && ( keptTiles == touched || touched <= 16 );
+			EXPECT_TRUE( ( drawnIndexes[static_cast<size_t>( i )] > 0u ) == drawn, "the K nearest layers of each tile survive" );
+			EXPECT_TRUE( !whole || drawnIndexes[static_cast<size_t>( i )] == 6u, "a surviving sprite is drawn whole" );
+		}
+	}
+}
+
+// Plans one set with extraLayers added to the cap; -1 leaves it uncapped.
+static void PlanSet( const std::vector<InputPrimitive_t> &prims, const float mv[16], const float mvp[16],
+		BatchConfig_t cfg, int extraLayers, TransparencyBatchWorkspace_t &ws ) {
+	cfg.enableBatching = true;
+	cfg.enableOverdrawCap = extraLayers >= 0;
+	cfg.extraLayers = std::max( extraLayers, 0 );
+	BuildTransparencyBatches( prims.data(), static_cast<int>( prims.size() ), mv, mvp, cfg, ws );
+}
+
+static CapEstimate_t EstimateSet( const std::vector<InputPrimitive_t> &prims, const float mv[16], const float mvp[16],
+		BatchConfig_t cfg, TransparencyBatchWorkspace_t &ws ) {
+	PlanSet( prims, mv, mvp, cfg, 0, ws );
+	// project again: planning marks primitives that touch no tile as culled
+	const PrimitiveSet_t set = { ws.inputPositions.data(), ws.inputAttributes.data(), static_cast<int>( prims.size() ) };
+	CapEstimate_t estimate;
+	estimate.Clear();
+	if ( BeginTransparencyView( mv, mvp, cfg, set.count, ws ) ) {
+		ProjectTransparencyPrims( set, 0, set.count, ws );
+		EstimateTransparencyCap( 0, set.count, ws, estimate );
+	}
+	return estimate;
+}
+
+// "Nothing to drop" must really mean an unchanged image, and so must the number
+// of extra layers a fade starts from.
+static void TestEstimateIsSafe() {
+	float mv[16], mvp[16];
+	transparencySets::BuildCamera( mv, mvp );
+	TransparencyBatchWorkspace_t capped;
+	TransparencyBatchWorkspace_t uncapped;
+	transparencySets::Random_t rnd( 0x51DEu );
+	int harmless = 0;
+	int busy = 0;
+	double estimated = 0.0;
+	double saved = 0.0;
+	for ( int scene = 0; scene < 300; ++scene ) {
+		std::vector<InputPrimitive_t> prims;
+		BatchConfig_t cfg;
+		RandomScene( rnd, scene % 4, prims, cfg );
+		if ( scene % 3 == 0 ) {
+			prims.resize( std::min<size_t>( prims.size(), 12u ) );
+		}
+		cfg.enableBatching = true;
+		const CapEstimate_t estimate = EstimateSet( prims, mv, mvp, cfg, capped );
+		PlanSet( prims, mv, mvp, cfg, -1, uncapped );
+		PlanSet( prims, mv, mvp, cfg, 0, capped );
+		if ( !estimate.canDrop ) {
+			++harmless;
+			EXPECT_TRUE( SameOutput( capped, uncapped ), "a view the estimate calls lossless is unchanged by capping" );
+		} else {
+			++busy;
+		}
+		if ( scene % 4 == 0 && cfg.maxLayersPerTile == 8 ) {
+			estimated += estimate.savedAreaPx;
+			saved += capped.stats.uncappedScreenPixels - capped.stats.emittedScreenPixels;
+		}
+		PlanSet( prims, mv, mvp, cfg, HarmlessExtraLayers( estimate, cfg ), capped );
+		EXPECT_TRUE( SameOutput( capped, uncapped ), "a fade starts and ends on the uncapped image" );
+	}
+	EXPECT_TRUE( harmless > 30 && busy > 100, "the scenes include lossless and capped views" );
+	EXPECT_TRUE( estimated > 0.5 * saved && estimated < 2.0 * saved, "the fill estimate is within a factor of two over many scenes" );
+}
+
+// The governor must not flicker, and may only change one image into another in
+// steps that each remove or restore a few of the farthest layers.
+static void TestCapGovernorHysteresisAndFade() {
+	const BatchConfig_t cfg = DefaultConfig( true, true );
+	CapEstimate_t estimate;
+	estimate.Clear();
+	estimate.canDrop = true;
+	estimate.peakLayers = 200;
+	TransparencyCapGovernor_t gov;
+	gov.Clear();
+
+	// Below the upper threshold nothing starts, however long it lasts.
+	for ( int f = 0; f < 200; ++f ) {
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 140.0, 100.0 ) == -1, "capping needs a clear gain to start" );
+	}
+	// Above it capping fades in from an uncapped image and never turns back.
+	int extra = StepTransparencyCapGovernor( gov, estimate, cfg, 160.0, 100.0 );
+	EXPECT_TRUE( extra == HarmlessExtraLayers( estimate, cfg ) && extra == 196, "the fade starts at a cap that drops nothing" );
+	int frames = 0;
+	while ( extra > 0 && frames < 1000 ) {
+		const int next = StepTransparencyCapGovernor( gov, estimate, cfg, 160.0, 100.0 );
+		EXPECT_TRUE( next < extra && extra - next <= 1 + extra / 16, "each frame sheds a few layers" );
+		extra = next;
+		++frames;
+	}
+	EXPECT_TRUE( extra == 0 && frames < 120, "the fade ends at the configured cap" );
+	// A saving that swings across both thresholds keeps capping steady.
+	for ( int f = 0; f < 1000; ++f ) {
+		const double savedNs = ( f % CAP_RELEASE_FRAMES ) == 0 ? 90.0 : 10.0;
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, savedNs, 100.0 ) == 0, "short drops do not release the cap" );
+	}
+	// Frames in which nothing can be dropped skip the work but keep the state.
+	estimate.canDrop = false;
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 200.0, 100.0 ) == -1 && gov.capping, "a lossless frame is skipped" );
+	estimate.canDrop = true;
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 200.0, 100.0 ) == 0, "capping resumes at once after a lossless frame" );
+	// A lasting drop lets go after the hold, in steps.
+	for ( int f = 0; f < CAP_RELEASE_FRAMES - 1; ++f ) {
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 10.0, 100.0 ) == 0, "the cap holds before it lets go" );
+	}
+	extra = 0;
+	for ( frames = 0; frames < 1000; ++frames ) {
+		const int next = StepTransparencyCapGovernor( gov, estimate, cfg, 10.0, 100.0 );
+		if ( next < 0 ) {
+			break;
+		}
+		EXPECT_TRUE( next > extra && next - extra <= 1 + extra / 16, "each frame restores a few layers" );
+		extra = next;
+	}
+	EXPECT_TRUE( !gov.capping && frames < 120 && extra + 1 + extra / 16 >= 196, "capping ends once it drops nothing" );
+
+	// The same fade on a real view: from one frame to the next, no tile may lose
+	// more layers than the step.
+	float mv[16], mvp[16];
+	transparencySets::BuildCamera( mv, mvp );
+	const std::vector<InputPrimitive_t> prims = transparencySets::MakeEmitters( { 11u, 18, 900, 180.0f, 900.0f, 40.0f, 110.0f, 60.0f } );
+	TransparencyBatchWorkspace_t ws;
+	const CapEstimate_t real = EstimateSet( prims, mv, mvp, cfg, ws );
+	gov.Clear();
+	PlanSet( prims, mv, mvp, cfg, -1, ws );
+	int lastExtra = HarmlessExtraLayers( real, cfg );
+	std::vector<uint8_t> lastHeat;
+	int lastSurviving = ws.stats.survivingPrims;
+	for ( frames = 0; frames < 200; ++frames ) {
+		extra = StepTransparencyCapGovernor( gov, real, cfg, 1000.0, 1.0 );
+		PlanSet( prims, mv, mvp, cfg, extra, ws );
+		EXPECT_TRUE( ws.stats.survivingPrims <= lastSurviving, "fading in only removes primitives" );
+		if ( !lastHeat.empty() ) {
+			for ( size_t t = 0; t < lastHeat.size(); ++t ) {
+				// both optical streams can shed one step each
+				EXPECT_TRUE( static_cast<int>( lastHeat[t] ) - static_cast<int>( ws.tileCappedHeat[t] ) <= 2 * ( lastExtra - extra ),
+					"a tile sheds no more layers than the step" );
+			}
+		}
+		lastHeat = ws.tileCappedHeat;
+		lastSurviving = ws.stats.survivingPrims;
+		lastExtra = extra;
+		if ( extra == 0 ) {
+			break;
+		}
+	}
+	TransparencyBatchWorkspace_t steady;
+	PlanSet( prims, mv, mvp, cfg, 0, steady );
+	EXPECT_TRUE( extra == 0 && SameOutput( ws, steady ), "the fade ends on the ordinary capped image" );
+}
+
+// The staged calls an engine front end makes, with projection and vertex output
+// on several threads and more than one sort band, against one call per band.
+static void TestStagedBandsAcrossThreads() {
+	float mv[16], mvp[16];
+	transparencySets::BuildCamera( mv, mvp );
+	std::vector<InputPrimitive_t> prims = transparencySets::MakeEmitters( { 5u, 14, 1500, 150.0f, 900.0f, 30.0f, 110.0f, 60.0f } );
+	const std::vector<InputPrimitive_t> hostile = transparencySets::MakeHostile( 9u, 700 );
+	const int firstBand = static_cast<int>( prims.size() );
+	prims.insert( prims.end(), hostile.begin(), hostile.end() );
+	const int count = static_cast<int>( prims.size() );
+
+	auto threaded = []( int items, auto &&fn ) {
+		std::atomic<int> next( 0 );
+		std::vector<std::thread> threads;
+		for ( int t = 0; t < 4; ++t ) {
+			threads.emplace_back( [&next, &fn, items]() {
+				for ( int begin = next.fetch_add( 61 ); begin < items; begin = next.fetch_add( 61 ) ) {
+					fn( begin, std::min( begin + 61, items ) );
+				}
+			} );
+		}
+		for ( std::thread &t : threads ) {
+			t.join();
+		}
+	};
+
+	TransparencyBatchWorkspace_t inputs;
+	BatchConfig_t cfg = DefaultConfig( true, true );
+	cfg.parallelThreshold = 1;
+	BuildTransparencyBatches( prims.data(), count, mv, mvp, cfg, inputs );
+	const PrimitiveSet_t set = { inputs.inputPositions.data(), inputs.inputAttributes.data(), count };
+
+	TransparencyBatchWorkspace_t ws;
+	TransparencyBatchWorkspace_t single;
+	EXPECT_TRUE( BeginTransparencyView( mv, mvp, cfg, count, ws ), "a view with primitives begins" );
+	threaded( count, [&set, &ws]( int begin, int end ) { ProjectTransparencyPrims( set, begin, end, ws ); } );
+	const int bands[3] = { 0, firstBand, count };
+	for ( int b = 0; b < 2; ++b ) {
+		PlanTransparencyBatches( set, bands[b], bands[b + 1], 0, ws, [&prims]( uint32_t primIndex, BatchVertex_t verts[4] ) {
+			std::memcpy( verts, prims[primIndex].verts, sizeof( prims[primIndex].verts ) );
+		} );
+		ws.outVerts.assign( ws.emittedVerts, BatchVertex_t() );
+		BatchVertex_t *out = ws.outVerts.data();
+		EmitTransparencyVertices( ws,
+			[&prims, out]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert ) {
+				std::memcpy( out + baseVert, prims[primIndex].verts, vertCount * sizeof( BatchVertex_t ) );
+			},
+			[out]( const BatchVertex_t *verts, uint32_t vertCount, uint32_t baseVert ) {
+				std::memcpy( out + baseVert, verts, vertCount * sizeof( BatchVertex_t ) );
+			},
+			threaded );
+		ws.outAbsorbingIndexes.assign( ws.emittedIndexes[STREAM_ABSORBING], 0u );
+		ws.outEmissiveIndexes.assign( ws.emittedIndexes[STREAM_EMISSIVE], 0u );
+		EmitTransparencyIndexes( ws, STREAM_ABSORBING, ws.outAbsorbingIndexes.data() );
+		EmitTransparencyIndexes( ws, STREAM_EMISSIVE, ws.outEmissiveIndexes.data() );
+		BuildTransparencyBatches( prims.data() + bands[b], bands[b + 1] - bands[b], mv, mvp, cfg, single );
+		EXPECT_TRUE( !ws.outRuns.empty() && SameOutput( ws, single ), "a band is planned as if it were alone" );
+	}
+}
+
 } // namespace
 
 int main() {
@@ -687,11 +1065,16 @@ int main() {
 	TestNonOverlappingAbsorbingRunCoalescing();
 	TestFinalFlushOrderingAndFadeModes();
 	TestNearStraddleDepthBoundsAndSmallSubview();
+	TestSimdLevelsMatchScalar();
+	TestCappingMatchesDirectModel();
+	TestEstimateIsSafe();
+	TestCapGovernorHysteresisAndFade();
+	TestStagedBandsAcrossThreads();
 
 	if ( g_failures > 0 ) {
 		std::fprintf( stderr, "TransparencyBatchTest: %d failure(s)\n", g_failures );
 		return EXIT_FAILURE;
 	}
-	std::printf( "TransparencyBatchTest: ALL 11/11 suites PASSED\n" );
+	std::printf( "TransparencyBatchTest: ALL 16/16 suites PASSED\n" );
 	return EXIT_SUCCESS;
 }
