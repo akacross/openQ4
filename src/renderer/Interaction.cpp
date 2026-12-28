@@ -2258,20 +2258,14 @@ bool idInteraction::GatherPreparation( const interactionPrepEntity_t &entity, in
 	prep.built = !create;
 	prep.surfacesVisible = entity.surfacesVisible;
 	prep.volumes = volumes;
-	prep.referenceBounds = entityDef->referenceBounds;
-	prep.origin = parms.origin;
-	prep.axis = parms.axis;
-	prep.noSelfShadow = parms.noSelfShadow;
-	prep.noShadow = parms.noShadow;
-	prep.frustumValid = false;
-	prep.intersectsView = true;
-	prep.hasProjection = false;
-	prep.numSurfaces = 0;
-	prep.surfaces = NULL;
 
-	prep.cost = viewTest ? 900 : 0;
-	if ( geometry ) {
-		prep.cost += entity.geometryCost * ( ( entity.surfacesVisible ? 1 : 0 ) + ( volumes ? 2 : 0 ) );
+	// nanoseconds, from r_parallelFrontEndMinCost 0 runs on the stock maps
+	prep.cost = viewTest ? 600 : 100;
+	if ( geometry && create ) {
+		prep.cost += entity.geometryCost * 2 * ( ( entity.surfacesVisible ? 1 : 0 ) + ( volumes ? 2 : 0 ) );
+	} else if ( geometry ) {
+		// what is still deferred was mostly outside the view last time as well
+		prep.cost += numDeferredLightTris * 60;
 	}
 	return true;
 }
@@ -2359,6 +2353,17 @@ idInteraction::RunPreparation
 ===============
 */
 void idInteraction::RunPreparation( interactionPrep_t &prep, interactionScratch_t &scratch ) const {
+	prep.referenceBounds = entityDef->referenceBounds;
+	prep.origin = entityDef->parms.origin;
+	prep.axis = entityDef->parms.axis;
+	prep.noSelfShadow = entityDef->parms.noSelfShadow;
+	prep.noShadow = entityDef->parms.noShadow;
+	prep.frustumValid = false;
+	prep.intersectsView = true;
+	prep.hasProjection = false;
+	prep.numSurfaces = 0;
+	prep.surfaces = NULL;
+
 	if ( prep.viewTest ) {
 		prep.frustumValid = prep.needsFrustum ? R_BuildInteractionFrustum( entityDef, lightDef, prep.frustum ) : true;
 		if ( prep.frustumValid ) {

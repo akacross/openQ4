@@ -231,12 +231,12 @@ static pendingSurface_t &R_PendingSurfaces_Alloc( drawSurf_t *drawSurf, int cost
 }
 
 void R_PendingSurfaces_AddDeform( drawSurf_t *drawSurf ) {
-	R_PendingSurfaces_Alloc( drawSurf, 300 + drawSurf->geo->numVerts * 12 );
+	R_PendingSurfaces_Alloc( drawSurf, 1200 + drawSurf->geo->numVerts * 12 );
 }
 
 void R_PendingSurfaces_AddDecal( drawSurf_t *drawSurf, idRenderModelDecal *decal, decalDrawPayload_t *payload ) {
 	pendingSurface_t &pending = R_PendingSurfaces_Alloc( drawSurf,
-		600 + payload->tri->numVerts * ( 10 + 20 * payload->numStages ) );
+		1200 + payload->tri->numVerts * ( 10 + 20 * payload->numStages ) );
 	pending.decal = decal;
 	pending.payload = payload;
 }
@@ -362,6 +362,9 @@ static void R_Digest_Tris( uint64 &hash, const srfTriangles_t *tri ) {
 	if ( tri->indexes != NULL ) {
 		R_Digest_Bytes( hash, tri->indexes, tri->numIndexes * sizeof( tri->indexes[0] ) );
 	}
+	if ( tri->shadowVertexes != NULL ) {
+		R_Digest_Bytes( hash, tri->shadowVertexes, tri->numVerts * sizeof( tri->shadowVertexes[0] ) );
+	}
 	if ( tri->verts != NULL ) {
 		for ( int i = 0; i < tri->numVerts; ++i ) {
 			const idDrawVert &vert = tri->verts[i];
@@ -400,17 +403,32 @@ static void R_Digest_Surf( frontEndDigest_t &digest, const drawSurf_t *surf ) {
 	}
 }
 
-static void R_Digest_Chain( frontEndDigest_t &digest, const drawSurf_t *surf ) {
-	for ( ; surf != NULL; surf = surf->nextOnLight ) {
-		R_Digest_Surf( digest, surf );
-	}
-	R_Digest_Int( digest.placement, digest.surfs );
-}
 
 static const char *R_Digest_Text( const frontEndDigest_t &digest ) {
 	return va( "%d/%lld:%016llx:%016llx:%016llx", digest.surfs, static_cast<long long>( digest.indexes ),
 		static_cast<unsigned long long>( digest.geometry ), static_cast<unsigned long long>( digest.placement ),
 		static_cast<unsigned long long>( digest.shading ) );
+}
+
+// One surface's own line, for finding what two differing views differ in.
+static void R_Digest_PrintSurf( const char *list, int number, const drawSurf_t *surf ) {
+	if ( r_showFrontEndDigest.GetInteger() <= 1 ) {
+		return;
+	}
+	frontEndDigest_t one = { FRONTEND_DIGEST_SEED, FRONTEND_DIGEST_SEED, FRONTEND_DIGEST_SEED, 0, 0 };
+	R_Digest_Surf( one, surf );
+	common->Printf( "FRONTEND_SURF %s %d entity=%d material=%s flags=%d scissor=%d,%d,%d,%d %s\n", list, number,
+		surf->space != NULL && surf->space->entityDef != NULL ? surf->space->entityDef->index : -1,
+		surf->material != NULL ? surf->material->GetName() : "none", surf->dsFlags,
+		surf->scissorRect.x1, surf->scissorRect.y1, surf->scissorRect.x2, surf->scissorRect.y2, R_Digest_Text( one ) );
+}
+
+static void R_Digest_Chain( frontEndDigest_t &digest, const char *list, const drawSurf_t *surf ) {
+	for ( ; surf != NULL; surf = surf->nextOnLight ) {
+		R_Digest_PrintSurf( list, digest.surfs, surf );
+		R_Digest_Surf( digest, surf );
+	}
+	R_Digest_Int( digest.placement, digest.surfs );
 }
 
 /*
@@ -432,13 +450,7 @@ void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
 	frontEndDigest_t ambient = { seed, seed, seed, 0, 0 };
 	for ( int i = 0; i < viewDef->numDrawSurfs; ++i ) {
 		const drawSurf_t *surf = viewDef->drawSurfs[i];
-		if ( r_showFrontEndDigest.GetInteger() > 1 ) {
-			frontEndDigest_t one = { seed, seed, seed, 0, 0 };
-			R_Digest_Surf( one, surf );
-			common->Printf( "FRONTEND_SURF %d entity=%d material=%s %s\n", i,
-				surf->space != NULL && surf->space->entityDef != NULL ? surf->space->entityDef->index : -1,
-				surf->material != NULL ? surf->material->GetName() : "none", R_Digest_Text( one ) );
-		}
+		R_Digest_PrintSurf( "ambient", i, surf );
 		R_Digest_Surf( ambient, surf );
 		// light surfaces have none
 		R_Digest_Bytes( ambient.shading, &surf->sort, sizeof( surf->sort ) );
@@ -451,19 +463,19 @@ void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
 		numLights++;
 		R_Digest_Int( lit.placement, light->lightDef != NULL ? light->lightDef->index : -1 );
 		R_Digest_Bytes( lit.placement, &light->scissorRect, sizeof( light->scissorRect ) );
-		R_Digest_Chain( lit, light->globalInteractions );
-		R_Digest_Chain( lit, light->localInteractions );
-		R_Digest_Chain( lit, light->translucentInteractions );
-		R_Digest_Chain( shadows, light->globalShadows );
-		R_Digest_Chain( shadows, light->localShadows );
-		R_Digest_Chain( shadows, light->globalShadowMapStencilSupplements );
-		R_Digest_Chain( shadows, light->localShadowMapStencilSupplements );
-		R_Digest_Chain( shadows, light->globalShadowMapCasters );
-		R_Digest_Chain( shadows, light->localShadowMapCasters );
-		R_Digest_Chain( shadows, light->globalShadowMapDynamicCasters );
-		R_Digest_Chain( shadows, light->localShadowMapDynamicCasters );
-		R_Digest_Chain( shadows, light->globalTranslucentShadowMapCasters );
-		R_Digest_Chain( shadows, light->localTranslucentShadowMapCasters );
+		R_Digest_Chain( lit, "globalInteractions", light->globalInteractions );
+		R_Digest_Chain( lit, "localInteractions", light->localInteractions );
+		R_Digest_Chain( lit, "translucentInteractions", light->translucentInteractions );
+		R_Digest_Chain( shadows, "globalShadows", light->globalShadows );
+		R_Digest_Chain( shadows, "localShadows", light->localShadows );
+		R_Digest_Chain( shadows, "globalShadowMapStencilSupplements", light->globalShadowMapStencilSupplements );
+		R_Digest_Chain( shadows, "localShadowMapStencilSupplements", light->localShadowMapStencilSupplements );
+		R_Digest_Chain( shadows, "globalShadowMapCasters", light->globalShadowMapCasters );
+		R_Digest_Chain( shadows, "localShadowMapCasters", light->localShadowMapCasters );
+		R_Digest_Chain( shadows, "globalShadowMapDynamicCasters", light->globalShadowMapDynamicCasters );
+		R_Digest_Chain( shadows, "localShadowMapDynamicCasters", light->localShadowMapDynamicCasters );
+		R_Digest_Chain( shadows, "globalTranslucentShadowMapCasters", light->globalTranslucentShadowMapCasters );
+		R_Digest_Chain( shadows, "localTranslucentShadowMapCasters", light->localTranslucentShadowMapCasters );
 	}
 
 	// The heap counts are printed apart: a front end that allocates more often

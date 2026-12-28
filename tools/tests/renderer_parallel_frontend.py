@@ -257,7 +257,7 @@ def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
 
 def jobs_script(options: argparse.Namespace, settings: tuple[str, ...]) -> tuple[str, list[str], int]:
     map_name, script, views = scene_script(options)
-    script = [*settings, *script, "rendererFrontEndPrepStatus reset"]
+    script = [*settings, *(pair.replace("=", " ", 1) for pair in options.set), *script, "rendererFrontEndPrepStatus reset"]
     shots = 0
     for view in views:
         script += [view] if view else []
@@ -386,7 +386,10 @@ def mode_perf(options: argparse.Namespace) -> tuple[dict, list[str]]:
     variants: list[tuple[str, Path, dict[str, object]]] = [("candidate", options.binary, {})]
     if options.baseline:
         variants.insert(0, ("baseline", options.baseline.resolve(), {}))
-    variants.append(("stages-off", options.binary, {"r_parallelFrontEndStages": 0}))
+    variants.append(("stages-off", options.binary, {"r_parallelFrontEndStages": 0, "bse_parallelMinCost": 1000000}))
+    for text in options.variant:
+        name, _, pairs = text.partition(":")
+        variants.append((name, options.binary, dict(pair.split("=", 1) for pair in pairs.split(","))))
     samples: dict[str, list[float]] = {name: [] for name, _, _ in variants}
     rounds: dict[str, list[dict[str, float]]] = {name: [] for name, _, _ in variants}
     failures: list[str] = []
@@ -440,6 +443,7 @@ def main() -> int:
     parser.add_argument("--shots", type=int, default=2,
                         help="jobs: captures of each view; hub2 opens a mission notice, on the wall clock, during a third")
     parser.add_argument("--baseline", type=Path, help="perf: the client to compare with")
+    parser.add_argument("--variant", action="append", default=[], metavar="NAME:CVAR=VALUE,...", help="perf: this build with other cvars (repeatable)")
     parser.add_argument("--rounds", type=int, default=3, help="perf: runs of each build")
     parser.add_argument("--sweep-msec", type=int, default=8000, help="perf: how long two turns of the view take")
     parser.add_argument("--whole-frame", action="store_true", help="perf: time the back end too")

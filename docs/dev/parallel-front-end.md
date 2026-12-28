@@ -1,0 +1,121 @@
+# Parallel renderer front end
+
+The front end turns a game view into draw lists: it finds the visible areas,
+entities and lights, animates models, builds the triangles each light reaches,
+builds stencil shadow volumes, evaluates materials, deforms surfaces and
+projects decals. Several of these steps run on the foreground lane of the
+[job system](parallel-job-system.md). This document describes the rules they
+follow, the stages added last (light interactions, material deforms and decals,
+small effects) and how the result is checked.
+
+## Rules
+
+- The serial walk over a view's entities is the only code that decides, links,
+  counts, allocates zone memory or touches the vertex cache. Workers only
+  compute geometry.
+- A worker writes to its own frame slab (`idScopedFrameAllocWorker`,
+  `src/renderer/FrameMemoryArena.h`). The slabs are emptied with the rest of the
+  frame memory, so nothing built by a worker outlives its frame; what must live
+  longer is copied by the main thread when it publishes the result.
+- The main thread publishes in the serial order. Draw surface order, vertex
+  cache order and every performance counter are the same with and without
+  workers.
+- A wave runs only when its estimated cost is worth waking workers. Work below
+  that stays on the main thread, through the same code.
+
+## Light interactions
+
+`R_PrepareViewInteractions` runs before the walk. It goes over the interactions
+the walk will visit and records, for each one that has something to compute,
+what that is: the view test and scissor of its shadow frustum, the light
+triangles of its surfaces, and the stencil volumes of its shadow casters.
+Workers fill in the results (`idInteraction::RunPreparation`).
+
+The walk then asks for a result where it would have computed one. A result
+carries the inputs it was computed from (triangles, material, tangent state,
+entity transform, bounds and shadow flags), and the walk computes the value
+itself when any of them has changed, for example because an entity callback ran.
+A wrong guess about what the walk needs therefore costs a worker's time and
+nothing else.
+
+Not prepared, and computed by the walk as before:
+
+- models whose geometry is not settled when the wave starts (an entity callback
+  or an animated model that has not been instantiated yet);
+- static, exactly clipped shadow volumes (models over 3000 units), overlays and
+  volumes of a light that may draw shadow maps in this view;
+- packed MD5R geometry.
+
+Shared inputs that are created on first use, such as face planes, are derived by
+the main thread while it gathers. A surface removed by occlusion culling
+(`occludedSurfaceMask`) is not prepared for light.
+
+The loops themselves are in `src/renderer/InteractionPrepCore.h`. They take
+plain arrays, allocate nothing, and select triangles without a branch each,
+since which triangles of a character face a light is close to random.
+
+## Material deforms and decals
+
+A deform or decal surface is added to the draw list at its place in the walk
+with its geometry pending. After the walk, workers build the pending geometry
+(`R_BuildDeformGeo`, `idRenderModelDecal::BuildDrawPayload`) and the main thread
+publishes it in the order the surfaces were added (`R_PublishDeformGeo`,
+`PublishDrawPayload`). The serial front end runs the same two steps on one
+thread. A decal that turns out to have nothing to draw is taken back out of the
+list.
+
+Deforms that need the main thread report `DEFORM_SERIAL` from the build step and
+are built there.
+
+## Effects
+
+The effects system used to hand every effect to a job of its own. Most effects
+are a few particles, and a wake costs more than they do. Consecutive effects now
+share a job of similar estimated cost, and a view whose effects cost less than
+`bse_parallelMinCost` in total is built on the main thread.
+
+## Batches
+
+`src/framework/ParallelBatchPlan.h` cuts an ordered list of items into
+consecutive batches of similar estimated cost, none smaller than what is worth a
+wake, and no more than three for each thread of the wave. The cut depends only
+on the costs, never on timing.
+
+## Controls
+
+| Name | Default | Meaning |
+| --- | --- | --- |
+| `r_parallelFrontEnd` | 1 | every parallel stage of the front end |
+| `r_parallelFrontEndStages` | 3 | 1 = light interactions, 2 = deforms and decals |
+| `r_parallelFrontEndMinCost` | 120 | estimated microseconds of a wave below which the main thread runs it alone; 0 = always share |
+| `r_parallelFrontEndVerify` | 0 | the main thread computes every used light-interaction result again and compares |
+| `bse_parallelMinCost` | 120 | the same limit for effect geometry |
+| `r_showFrontEndDigest` | 0 | prints hashes of each view's draw lists and counters; 2 = also one line for every surface |
+| `r_stableViewOrder` | 0 | groups a view's entities by model name instead of model address, so two processes draw in the same order |
+
+`rendererFrontEndPrepStatus [reset]` prints, for each stage, the waves, batches
+and items run, the results used, the waves kept serial, the results checked and
+found different, and the estimated, worker, wall and gathering time.
+
+## Checking it
+
+`openq4-front-end-prep` tests the batch planner and the interaction loops
+against plain reference versions, and runs them from many threads. It is part of
+the ThreadSanitizer lane. `--bench` prints what a wave and the loops cost on the
+machine at hand.
+
+`tools/tests/renderer_parallel_frontend.py` runs the game:
+
+- `--mode toggle` draws a stopped scene serially, in parallel and serially
+  again, with every interaction made anew. The captures, the draw lists and the
+  counters must be the same.
+- `--mode jobs` plays the same fixed-step game with `jobs_enable` 0 and 1 and
+  compares the draw lists and captures at stopped moments.
+- `--mode horde` runs a client in a Horde game with every result checked.
+- `--mode soak` goes through several maps and `vid_restart`s.
+- `--mode perf` times the front end against another build.
+
+A view's entities are grouped by the address of their model, as Quake 4 did, so
+two processes draw surfaces of equal sort in different orders unless
+`r_stableViewOrder` is set. Effects draw their random seeds from the wall clock
+and never match between processes.
