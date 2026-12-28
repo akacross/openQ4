@@ -20,8 +20,9 @@ class idCmdArgs;
 typedef struct autoPBRResult_s {
 	openq4::autopbr::Decision	decision;
 	unsigned int				sidecars;		// openq4::autopbr::SidecarBit
+	bool						sidecarNamesTooLong;	// maps were found but do not fit one image name, and count as absent
 	unsigned long long			signature;
-	char						ormProgram[1024];	// image program of the sidecar data, "" without
+	char						ormProgram[openq4::autopbr::MAX_IMAGE_PROGRAM_LENGTH + 1];	// image program of the sidecar data, "" without
 } autoPBRResult_t;
 
 // True while a parse should look for automatic PBR.

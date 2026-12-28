@@ -396,12 +396,6 @@ static void R_ForgetParsedMaterial( idMaterial *material ) {
 	registry.materials.erase( material );
 }
 
-static bool R_MaterialWasParsed( idMaterial *material ) {
-	parsedMaterials_t &registry = R_ParsedMaterials();
-	const std::lock_guard<std::mutex> lock( registry.mutex );
-	return registry.materials.find( material ) != registry.materials.end();
-}
-
 // R_ReparseMaterials is parsing materials again itself.
 static bool materialsReparsing = false;
 
@@ -416,6 +410,7 @@ idMaterial::idMaterial() : imagePolicyIdentity(R_ImagePolicyNewResourceIdentity(
 	// we put this here instead of in CommonInit, because
 	// we don't want it cleared when a material is purged
 	surfaceArea = 0;
+	parsedOwnText = false;
 }
 
 /*
@@ -4663,7 +4658,9 @@ void idMaterial::ResolveAutoPBR( void ) {
 		return;
 	}
 	const char *diffuseName = diffuse != NULL && diffuse->texture.image != NULL ? diffuse->texture.image->GetName() : "";
-	if ( !globalImages->insideLevelLoad && !materialsReparsing && R_MaterialWasParsed( this ) ) {
+	// A level load purges every declaration to its default definition, so the
+	// first use of a material during play is not a reload.
+	if ( !globalImages->insideLevelLoad && !materialsReparsing && parsedOwnText && GetState() == DS_PARSED ) {
 		R_AutoPBR_LiveReload( diffuseName );
 	}
 	if ( eligible != autopbr::DECLINE_NONE ) {
@@ -4671,6 +4668,9 @@ void idMaterial::ResolveAutoPBR( void ) {
 	}
 	autoPBRResult_t result;
 	R_AutoPBR_Decide( *this, eligible, autoPBRStageProperties, diffuseName, result );
+	if ( result.sidecarNamesTooLong ) {
+		common->Warning( "material '%s': the maps beside %s are ignored, their names do not fit one image name", GetName(), diffuseName );
+	}
 	if ( !result.decision.enabled ) {
 		return;
 	}
@@ -5078,6 +5078,7 @@ bool idMaterial::Parse( const char *text, const int textLength ) {
 	// materials whose images depended on the answer, and only when it differs
 	readsHighQualityHint = pd->readsHighQualityHint;
 	parsedIgnoringHighQuality = qualityInputs.ignoreHighQuality;
+	parsedOwnText = GetState() == DS_PARSED;
 	{
 		parsedMaterials_t &registry = R_ParsedMaterials();
 		const std::lock_guard<std::mutex> lock( registry.mutex );

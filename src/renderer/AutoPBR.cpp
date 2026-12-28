@@ -38,10 +38,17 @@ typedef struct autoPBRState_s {
 	bool	locked;		// a pure server or fs_restrict decides which files may be read
 } autoPBRState_t;
 
+static_assert( autopbr::MAX_IMAGE_PROGRAM_LENGTH == MAX_IMAGE_NAME - 1, "a sidecar image program must fit an image name" );
+
 static bool operator!=( const autoPBRState_t &a, const autoPBRState_t &b ) {
 	return a.active != b.active || a.classify != b.classify || a.sidecars != b.sidecars || a.locked != b.locked;
 }
 
+// Everything but the sidecar cache changes on the main thread only.
+//
+// Nothing under the mutex reads a file or prints. Either can redraw the
+// loading screen, whose frame comes back to R_CheckAutoPBR and parses the
+// materials that screen uses, on the thread that would already hold it.
 struct autoPBRRuntime_t {
 	std::mutex				mutex;			// materials may be parsed off the main thread
 	autopbr::Table			layers[AUTO_PBR_NUM_LAYERS];
@@ -125,41 +132,59 @@ static void R_AutoPBR_ClearSidecarsLocked( autoPBRRuntime_t &runtime ) {
 R_AutoPBR_LoadRulesFile
 
 The file's rules come before the built-in ones, or replace them. A file with
-an error is refused as a whole, and what was in force before stays. The file
-system answers for a pure server: a loose file is then not there to be read.
+an error is refused as a whole. On the console's request what was in force
+before stays, so an author can correct a slip; otherwise nothing does, since it
+may come from a search path that is no longer allowed. The file system answers
+for a pure server: a loose file is then not there to be read.
 ================
 */
-static void R_AutoPBR_LoadRulesFile( autoPBRRuntime_t &runtime, bool verbose ) {
-	const std::lock_guard<std::mutex> lock( runtime.mutex );
+static void R_AutoPBR_LoadRulesFile( autoPBRRuntime_t &runtime, bool console ) {
 	autopbr::ParseError error;
 	if ( !runtime.builtinParsed ) {
-		runtime.builtinParsed = true;
-		if ( !autopbr::ParseTable( OPENQ4_AUTO_PBR_DEFAULT_TABLE, sizeof( OPENQ4_AUTO_PBR_DEFAULT_TABLE ) - 1,
-				runtime.layers[AUTO_PBR_LAYER_BUILTIN], error ) ) {
+		autopbr::Table builtin;
+		const bool parsed = autopbr::ParseTable( OPENQ4_AUTO_PBR_DEFAULT_TABLE, sizeof( OPENQ4_AUTO_PBR_DEFAULT_TABLE ) - 1, builtin, error );
+		{
+			const std::lock_guard<std::mutex> lock( runtime.mutex );
+			runtime.builtinParsed = true;
+			runtime.layers[AUTO_PBR_LAYER_BUILTIN] = builtin;
+		}
+		if ( !parsed ) {
 			common->Warning( "built-in PBR rules, line %d: %s", error.line, error.message );
 		}
 	}
-	runtime.refresh = true;
 
-	void *buffer = NULL;
-	const int length = fileSystem->ReadFile( AUTO_PBR_RULES_FILE, &buffer, NULL );
-	if ( length < 0 || buffer == NULL ) {
-		runtime.layers[AUTO_PBR_LAYER_FILE] = autopbr::Table();
-		if ( verbose ) {
-			common->Printf( "no %s; %d built-in rules apply\n", AUTO_PBR_RULES_FILE,
-				static_cast<int>( runtime.layers[AUTO_PBR_LAYER_BUILTIN].rules.size() ) );
+	autopbr::Table rules;
+	bool accepted = false;
+	const int length = fileSystem->ReadFile( AUTO_PBR_RULES_FILE, NULL, NULL );
+	if ( length > static_cast<int>( autopbr::MAX_TABLE_BYTES ) ) {
+		error.line = 1;
+		idStr::snPrintf( error.message, sizeof( error.message ), "file is larger than %d KiB", static_cast<int>( autopbr::MAX_TABLE_BYTES / 1024 ) );
+	} else if ( length >= 0 ) {
+		void *buffer = NULL;
+		const int bytes = fileSystem->ReadFile( AUTO_PBR_RULES_FILE, &buffer, NULL );
+		accepted = bytes >= 0 && buffer != NULL
+			&& autopbr::ParseTable( static_cast<const char *>( buffer ), static_cast<size_t>( bytes ), rules, error );
+		if ( buffer != NULL ) {
+			fileSystem->FreeFile( buffer );
 		}
-		return;
 	}
-	if ( autopbr::ParseTable( static_cast<const char *>( buffer ), static_cast<size_t>( length ),
-			runtime.layers[AUTO_PBR_LAYER_FILE], error ) ) {
-		common->Printf( "%s: %d rules%s\n", AUTO_PBR_RULES_FILE,
-			static_cast<int>( runtime.layers[AUTO_PBR_LAYER_FILE].rules.size() ),
-			runtime.layers[AUTO_PBR_LAYER_FILE].replaceDefaults ? " in place of the built-in ones" : "" );
-	} else {
+	const int count = static_cast<int>( rules.rules.size() );
+	const bool replace = rules.replaceDefaults;
+	{
+		const std::lock_guard<std::mutex> lock( runtime.mutex );
+		if ( accepted || length < 0 || !console ) {
+			runtime.layers[AUTO_PBR_LAYER_FILE] = accepted ? rules : autopbr::Table();
+		}
+		runtime.refresh = true;
+	}
+	if ( accepted ) {
+		common->Printf( "%s: %d rules%s\n", AUTO_PBR_RULES_FILE, count, replace ? " in place of the built-in ones" : "" );
+	} else if ( length >= 0 ) {
 		common->Warning( "%s, line %d: %s; the file is ignored", AUTO_PBR_RULES_FILE, error.line, error.message );
+	} else if ( console ) {
+		common->Printf( "no %s; %d built-in rules apply\n", AUTO_PBR_RULES_FILE,
+			static_cast<int>( runtime.layers[AUTO_PBR_LAYER_BUILTIN].rules.size() ) );
 	}
-	fileSystem->FreeFile( buffer );
 }
 
 static void R_AutoPBR_ApplyState( const autoPBRState_t &wanted, bool readFiles ) {
@@ -167,11 +192,13 @@ static void R_AutoPBR_ApplyState( const autoPBRState_t &wanted, bool readFiles )
 	{
 		const std::lock_guard<std::mutex> lock( runtime.mutex );
 		readFiles = readFiles || ( wanted.active && !runtime.state.active ) || wanted.locked != runtime.state.locked;
+		// a map placed while the sidecars were off counts once they are on
+		const bool lookAgain = readFiles || ( wanted.sidecars && !runtime.state.sidecars );
 		if ( wanted != runtime.state ) {
 			runtime.state = wanted;
 			runtime.refresh = true;
 		}
-		if ( readFiles ) {
+		if ( lookAgain ) {
 			R_AutoPBR_ClearSidecarsLocked( runtime );
 		}
 	}
@@ -244,34 +271,40 @@ static autopbr::Resolution R_AutoPBR_ResolveLocked( const autoPBRRuntime_t &runt
 
 /*
 ================
-R_AutoPBR_FindSidecarsLocked
+R_AutoPBR_FindSidecars
 
 Asks the image loader itself whether it would find each file, so a dds/
 replacement, every image format and the rules of a pure server count exactly as
 they do when the image loads. The answer is kept, found or not.
 ================
 */
-static unsigned int R_AutoPBR_FindSidecarsLocked( autoPBRRuntime_t &runtime, const char *stem ) {
-	const auto known = runtime.sidecars.find( stem );
-	if ( known != runtime.sidecars.end() ) {
-		runtime.cacheHits++;
-		return known->second;
+static unsigned int R_AutoPBR_FindSidecars( autoPBRRuntime_t &runtime, const char *stem ) {
+	{
+		const std::lock_guard<std::mutex> lock( runtime.mutex );
+		const auto known = runtime.sidecars.find( stem );
+		if ( known != runtime.sidecars.end() ) {
+			runtime.cacheHits++;
+			return known->second;
+		}
 	}
 	const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
 	unsigned int found = 0;
+	int files = 0;
 	for ( int i = 0; i < autopbr::NUM_SIDECARS; i++ ) {
 		idStr name = stem;
 		name += autopbr::SidecarSuffix( i );
 		ID_TIME_T timestamp = FILE_NOT_FOUND_TIMESTAMP;
 		if ( R_LoadImageProgram( name.c_str(), NULL, NULL, NULL, &timestamp ) && timestamp != FILE_NOT_FOUND_TIMESTAMP ) {
 			found |= 1u << i;
-			runtime.filesFound++;
+			files++;
 		}
 	}
+	const std::lock_guard<std::mutex> lock( runtime.mutex );
 	if ( runtime.sidecars.size() >= AUTO_PBR_MAX_CACHED_STEMS ) {
 		runtime.sidecars.clear();
 	}
 	runtime.sidecars[stem] = static_cast<unsigned char>( found );
+	runtime.filesFound += files;
 	runtime.probedStems++;
 	runtime.probeMsec += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - start ).count();
 	return found;
@@ -282,19 +315,24 @@ void R_AutoPBR_Decide( const idMaterial &material, autopbr::Decline eligible, un
 	out.decision = autopbr::Decision();
 	out.decision.reason = eligible;
 	out.sidecars = 0;
+	out.sidecarNamesTooLong = false;
 	out.signature = 0;
 	out.ormProgram[0] = '\0';
 	autoPBRRuntime_t &runtime = R_AutoPBR_Runtime();
 	if ( !runtime.state.active || eligible != autopbr::DECLINE_NONE ) {
 		return;
 	}
-	const std::lock_guard<std::mutex> lock( runtime.mutex );
-	const autopbr::Resolution resolution = R_AutoPBR_ResolveLocked( runtime, material, stageProperties );
+	autopbr::Resolution resolution;
+	{
+		const std::lock_guard<std::mutex> lock( runtime.mutex );
+		resolution = R_AutoPBR_ResolveLocked( runtime, material, stageProperties );
+	}
 	char stem[autopbr::MAX_STEM_LENGTH + 1];
 	if ( runtime.state.sidecars && !resolution.off && autopbr::SidecarStem( diffuseName, stem, sizeof( stem ) ) ) {
-		out.sidecars = R_AutoPBR_FindSidecarsLocked( runtime, stem );
+		out.sidecars = R_AutoPBR_FindSidecars( runtime, stem );
 		if ( out.sidecars != 0 && !autopbr::SidecarProgram( stem, out.sidecars, out.ormProgram, sizeof( out.ormProgram ) ) ) {
 			out.sidecars = 0;
+			out.sidecarNamesTooLong = true;
 		}
 	}
 	out.decision = autopbr::Decide( eligible, resolution, runtime.state.classify, out.sidecars );
@@ -495,12 +533,14 @@ static void R_AutoPBR_Show( const char *name ) {
 		material->AutoPBRStageProperties(), material->AutoPBRDiffuseName(), result );
 	const autopbr::Decision &decision = result.decision;
 	if ( decision.layer >= 0 ) {
-		const std::lock_guard<std::mutex> lock( runtime.mutex );
 		const std::vector<autopbr::Rule> &rules = runtime.layers[decision.layer].rules;
 		if ( decision.rule >= 0 && decision.rule < static_cast<int>( rules.size() ) ) {
 			common->Printf( "  first rule: %s, line %d: %s\n", autoPBRLayerNames[decision.layer],
 				rules[decision.rule].line, autopbr::FormatRule( rules[decision.rule] ).c_str() );
 		}
+	}
+	if ( result.sidecarNamesTooLong ) {
+		common->Printf( "  sidecar maps ignored: their names do not fit the %d characters of an image name\n", autopbr::MAX_IMAGE_PROGRAM_LENGTH );
 	}
 	if ( !decision.enabled ) {
 		common->Printf( "  stays classic: %s\n", autopbr::DeclineName( decision.reason ) );
@@ -557,20 +597,26 @@ static void R_AutoPBR_Set( const idCmdArgs &args ) {
 		return;
 	}
 	autoPBRRuntime_t &runtime = R_AutoPBR_Runtime();
-	const std::lock_guard<std::mutex> lock( runtime.mutex );
-	std::vector<autopbr::Rule> &live = runtime.layers[AUTO_PBR_LAYER_LIVE].rules;
-	for ( size_t i = 0; i < live.size(); i++ ) {
-		if ( autopbr::SameSelector( live[i], rule ) ) {
-			live.erase( live.begin() + i );
-			break;
+	bool full;
+	{
+		const std::lock_guard<std::mutex> lock( runtime.mutex );
+		std::vector<autopbr::Rule> &live = runtime.layers[AUTO_PBR_LAYER_LIVE].rules;
+		for ( size_t i = 0; i < live.size(); i++ ) {
+			if ( autopbr::SameSelector( live[i], rule ) ) {
+				live.erase( live.begin() + i );
+				break;
+			}
+		}
+		full = live.size() >= static_cast<size_t>( autopbr::MAX_LIVE_RULES );
+		if ( !full ) {
+			live.insert( live.begin(), rule );
+			runtime.refresh = true;
 		}
 	}
-	if ( live.size() >= static_cast<size_t>( autopbr::MAX_LIVE_RULES ) ) {
+	if ( full ) {
 		common->Printf( "%d live rules are the most; reset some, or write them to %s\n", autopbr::MAX_LIVE_RULES, AUTO_PBR_RULES_FILE );
 		return;
 	}
-	live.insert( live.begin(), rule );
-	runtime.refresh = true;
 	common->Printf( "live rule: %s\n", autopbr::FormatRule( rule ).c_str() );
 	if ( !runtime.state.active ) {
 		common->Printf( "it applies once r_pbrInferFromLegacyMaterials or r_pbrSidecarMaps is set\n" );
@@ -583,18 +629,20 @@ static void R_AutoPBR_Reset( const idCmdArgs &args ) {
 	if ( args.Argc() > 2 && !R_AutoPBR_ParseWords( R_AutoPBR_Words( args, 2 ), true, selector ) ) {
 		return;
 	}
-	const std::lock_guard<std::mutex> lock( runtime.mutex );
-	std::vector<autopbr::Rule> &live = runtime.layers[AUTO_PBR_LAYER_LIVE].rules;
 	int removed = 0;
-	for ( size_t i = 0; i < live.size(); ) {
-		if ( args.Argc() == 2 || autopbr::SameSelector( live[i], selector ) ) {
-			live.erase( live.begin() + i );
-			removed++;
-		} else {
-			i++;
+	{
+		const std::lock_guard<std::mutex> lock( runtime.mutex );
+		std::vector<autopbr::Rule> &live = runtime.layers[AUTO_PBR_LAYER_LIVE].rules;
+		for ( size_t i = 0; i < live.size(); ) {
+			if ( args.Argc() == 2 || autopbr::SameSelector( live[i], selector ) ) {
+				live.erase( live.begin() + i );
+				removed++;
+			} else {
+				i++;
+			}
 		}
+		runtime.refresh = runtime.refresh || removed > 0;
 	}
-	runtime.refresh = runtime.refresh || removed > 0;
 	common->Printf( "%d live rule%s removed\n", removed, removed == 1 ? "" : "s" );
 }
 
@@ -603,7 +651,6 @@ static void R_AutoPBR_List( const char *filter ) {
 	if ( !runtime.builtinParsed ) {
 		R_AutoPBR_LoadRulesFile( runtime, false );
 	}
-	const std::lock_guard<std::mutex> lock( runtime.mutex );
 	int shown = 0;
 	for ( int layer = 0; layer < AUTO_PBR_NUM_LAYERS; layer++ ) {
 		if ( layer == AUTO_PBR_LAYER_BUILTIN && runtime.layers[AUTO_PBR_LAYER_FILE].replaceDefaults ) {

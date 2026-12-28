@@ -14,10 +14,12 @@ checks what the player and a map author would see:
              give the same picture on both backends, _rmao equals the same data
              packed as _orm, authored PBR and excluded materials ignore them
   reload     a map added, changed or removed while the game runs is picked up
-             by pbrAuto reload, reloadImages, reloadDecls and a map change, and
-             a renderer restart and each r_vkRenderThread value draw the same
+             by pbrAuto reload, reloadImages, reloadDecls and a map change; a
+             material first used during play is not taken for a reload; a
+             resize, a renderer restart and each r_vkRenderThread value draw
+             the same; maps whose names are too long for one image are refused
   rules      pbrAuto set, reset, list, show and reload, and a rules file that
-             extends, replaces or is refused
+             extends, replaces or is refused, live and at the start
   pure       a client on a pure server never reads a loose map, a map from a
              pack the server does not have, or a loose rules file
 
@@ -616,6 +618,19 @@ def front(name: str) -> list[str]:
     return [f"setviewpos {CAMERAS['front']}", "wait 12", *shot(name)]
 
 
+def looked_up(text: str) -> list[int]:
+    return [int(count) for count in re.findall(r"sidecar files: (\d+) diffuse maps looked up", text)]
+
+
+def resize(args: argparse.Namespace, width: int, height: int) -> list[str]:
+    return [f"set r_customWidth {width}", f"set r_customHeight {height}", f"set r_windowWidth {width}", f"set r_windowHeight {height}",
+            "vid_restart partial", "wait 40"]
+
+
+# A folder this deep fits one image name, but not the two that a pair of maps needs.
+DEEP = f"{PREFIX}/" + "a_folder_with_a_long_name/" * 4 + "plain"
+
+
 def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report: dict) -> None:
     compiled = compile_fixture(args, out, failures)
     if compiled is None:
@@ -640,27 +655,50 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
                 (folder / f"{name}.tga").unlink()
 
         save = room_save(out, compiled, f"{label}/live", {})
-        lines = [*ROOM_START, "pbrAuto status", *front("empty"),
+        # a material the map does not use, with the diffuse map of one it does
+        with (save / "baseoq4/materials/openq4_autopbr_fixture.mtr").open("a", encoding="utf-8", newline="") as decls:
+            decls.write(fixture_material("plain").replace(f"{PREFIX}/plain\n", f"{PREFIX}/spare\n", 1))
+        lines = [*ROOM_START, "pbrAuto status", f"pbrAuto show {PREFIX}/spare", "wait 5", "pbrAuto status", *front("empty"),
                  # a file added under a running game changes nothing until something asks again
                  "echo AUTOPBR_ADD", hold, *front("unasked"), "pbrAuto reload", "wait 8", "pbrAuto status", *front("added"),
                  "echo AUTOPBR_SMOOTH", hold, "reloadImages", "wait 12", *front("smooth"),
                  "echo AUTOPBR_REMOVE", hold, "reloadImages", "wait 12", "pbrAuto status", *front("removed"),
                  "echo AUTOPBR_AGAIN", hold, "reloadDecls all", "wait 12", "pbrAuto status", *front("decls"),
-                 "vid_restart", "wait 30", "pbrAuto status", *front("restarted"), "quit"]
+                 "vid_restart", "wait 30", "pbrAuto status", *front("restarted"),
+                 *resize(args, 800, 600), *front("small"), *resize(args, args.width, args.height), *front("resized"), "quit"]
         code, text = run_client(args, save, api, fixture_name, lines, cvars=both_on, helper=step_helper(
             {"AUTOPBR_ADD": add, "AUTOPBR_SMOOTH": smooth, "AUTOPBR_REMOVE": remove, "AUTOPBR_AGAIN": add}))
         clean(failures, label, code, text)
         counts = [(c["packedMaps"], c["aoMaps"]) for c in statuses(text)]
-        failures.check(counts == [(0, 0), (2, 1), (0, 0), (2, 1), (2, 1)], f"{label}: maps come and go when asked", counts)
+        failures.check(counts == [(0, 0), (0, 0), (2, 1), (0, 0), (2, 1), (2, 1)], f"{label}: maps come and go when asked", counts)
         shots = {name: digest(picture(save, name)) for name in
-                 ("empty", "unasked", "added", "smooth", "removed", "decls", "restarted")}
-        report[label] = {"status": statuses(text), "shots": shots}
+                 ("empty", "unasked", "added", "smooth", "removed", "decls", "restarted", "resized")}
+        report[label] = {"status": statuses(text), "shots": shots, "lookedUp": looked_up(text)}
+        lookups = looked_up(text)
+        failures.check(len(lookups) == 6 and lookups[0] == lookups[1] > 0,
+                       f"{label}: a material first used during play is not taken for a reload", lookups)
         failures.check(shots["unasked"] == shots["empty"] != "missing", f"{label}: a new file waits for a reload")
         failures.check(shots["added"] not in (shots["empty"], "missing"), f"{label}: pbrAuto reload finds it")
         failures.check(shots["smooth"] not in (shots["added"], shots["empty"], "missing"), f"{label}: reloadImages reads the new contents")
         failures.check(shots["removed"] == shots["empty"], f"{label}: a removed file is forgotten")
         failures.check(shots["decls"] == shots["added"], f"{label}: reloadDecls finds the maps again")
         failures.check(shots["restarted"] == shots["added"], f"{label}: a renderer restart draws the same")
+        small = picture(save, "small")
+        failures.check(small.is_file() and rgb(small).shape[:2] == (600, 800) and shots["resized"] == shots["added"],
+                       f"{label}: a window made smaller and larger again draws the same", rgb(small).shape if small.is_file() else "missing")
+
+        # Names that do not fit one image together: the maps are refused, and the material is drawn by rule.
+        save = room_save(out, compiled, f"{label}/names", {f"{DEEP.removeprefix(PREFIX + '/')}_{kind}": data
+                         for kind, data in (("d", tga(SIZE, diffuse)), ("rmao", tga(SIZE, rmao)), ("ao", tga(SIZE, occlusion)))})
+        decls = save / "baseoq4/materials/openq4_autopbr_fixture.mtr"
+        write(decls, decls.read_text(encoding="utf-8").replace(f"{PREFIX}/plain_d", f"{DEEP}_d"))
+        lines = [*ROOM_START, "pbrAuto status", f"pbrAuto show {PREFIX}/plain", *front("names"), "quit"]
+        code, text = run_client(args, save, api, fixture_name, lines, cvars=both_on)
+        clean(failures, f"{label} long names", code, text)
+        failures.check("their names do not fit one image name" in text and "sidecar maps ignored" in text
+                       and [(c["packedMaps"], c["aoMaps"]) for c in statuses(text)] == [(0, 0)]
+                       and digest(picture(save, "names")) == shots["empty"],
+                       f"{label}: maps with names too long for one image are refused by name and the rules still apply")
 
         # Another map looks again, without a command. (Restarting the same map keeps its world and images as they are.)
         save = room_save(out, compiled, f"{label}/maps", {})
@@ -729,6 +767,31 @@ def case_rules(args: argparse.Namespace, out: Path, failures: Failures, report: 
         failures.check(shots["kept"] == shots["file"] and "the file is ignored" in text,
                        f"{label}: a file with an error is refused and the last good one stays")
         failures.check(shots["replaced"] not in (shots["file"], shots["default"]), f"{label}: replaceDefaults drops the built-in rules")
+
+        # What the file does to a session that starts with it, and over a map change to another state of it.
+        save = room_save(out, compiled, f"{label}-start", {})
+        rules = save / f"baseoq4/{RULES_FILE}"
+        write(rules, extend)
+        for built in list((save / "baseoq4/maps/tools").glob("openq4_autopbr.*")):
+            for name in "bc":
+                shutil.copyfile(built, built.with_name(f"openq4_autopbr_{name}{built.suffix}"))
+        fixture_name = FIXTURE_MAP.removeprefix("maps/")
+        write(save / "baseoq4/autopbr_b.cfg", "\n".join([
+            *ROOM_START, "pbrAuto status", *front("broken"), "echo AUTOPBR_HUGE", hold,
+            "set g_autoExecAfterMapLoad autopbr_c.cfg", "g_stopTime 0", f"map {fixture_name}_c"]) + "\n")
+        write(save / "baseoq4/autopbr_c.cfg", "\n".join([*ROOM_START, "pbrAuto status", *front("huge"), "quit"]) + "\n")
+        lines = [*ROOM_START, "pbrAuto status", *front("start"), "echo AUTOPBR_BROKEN", hold,
+                 "set g_autoExecAfterMapLoad autopbr_b.cfg", "g_stopTime 0", f"map {fixture_name}_b"]
+        code, text = run_client(args, save, api, fixture_name, lines, cvars={CLASSIFY: 1}, helper=step_helper({
+            "AUTOPBR_BROKEN": lambda: write(rules, broken),
+            "AUTOPBR_HUGE": lambda: write(rules, extend + "// " + "x" * 65536 + "\n")}))
+        clean(failures, f"{label} from the start", code, text)
+        started = {name: digest(picture(save, name)) for name in ("start", "broken", "huge")}
+        report[f"{label}/start"] = {"shots": started, "status": statuses(text)}
+        failures.check([c["fileRules"] for c in statuses(text)] == [1, 0, 0] and started["start"] == shots["file"],
+                       f"{label}: a session that starts with the file draws by it", statuses(text))
+        failures.check(started["broken"] == started["huge"] == shots["default"] and "file is larger than 64 KiB" in text,
+                       f"{label}: a level that loads with a refused file has the built-in rules only")
 
 
 # ---------------------------------------------------------------------------

@@ -1489,9 +1489,6 @@ def test_vulkan_production_baked_contract() -> None:
     require(interactions, "const int grids = VK_LightGrid_PrepareReceiver( viewDef, surf, images, params );",
             "the production receiver takes the view weapon and both sides of a portal")
     scene_effects = read(ROOT / "src/renderer/Vulkan/vk_SceneEffects.cpp")
-    require(function_body(read(ROOT / "src/renderer/AutoPBR.cpp"), "static bool R_AutoPBR_FilesLocked("),
-            "fileSystem->GetPureServerChecksums( checksums, -1, NULL );",
-            "sidecars found outside a pure session must be forgotten inside one")
     receiver = function_body(scene_effects, "int VK_LightGrid_PrepareReceiver(")
     for token in ("!VK_LightGrid_SurfaceHasViewWeaponGrid( view, surf, grid )",
                   "blend.neighborLightGrid == grid",
@@ -1511,6 +1508,42 @@ def test_vulkan_production_baked_contract() -> None:
             "display-referred targets use the single-attachment baked shaders")
     require(executor, "&& VK_PBR_EnvironmentVisit( viewDef, drawSurf ) ) ) || shader->IsPortalSky() ) {",
             "the ambient walk visits a grid receiver without environment light")
+
+
+def locked_scopes(source: str) -> list[str]:
+    """The rest of the enclosing block after every std::lock_guard."""
+    scopes = []
+    start = source.find("std::lock_guard")
+    while start >= 0:
+        depth = 0
+        end = start
+        while end < len(source) and depth >= 0:
+            depth += (source[end] == "{") - (source[end] == "}")
+            end += 1
+        scopes.append(source[start:end])
+        start = source.find("std::lock_guard", start + 1)
+    return scopes
+
+
+def test_automatic_pbr_runtime_contract() -> None:
+    auto = read(ROOT / "src/renderer/AutoPBR.cpp")
+    require(function_body(auto, "static bool R_AutoPBR_FilesLocked("),
+            "fileSystem->GetPureServerChecksums( checksums, -1, NULL );",
+            "sidecars found outside a pure session must be forgotten inside one")
+    # A read or a print can redraw the loading screen. That frame runs
+    # R_CheckAutoPBR and parses materials, which take the same mutex.
+    scopes = locked_scopes(auto)
+    if len(scopes) < 6:
+        raise AssertionError("the automatic PBR mutex is no longer taken where this test looks")
+    for scope in scopes:
+        for call in ("common->", "fileSystem->", "session->", "R_LoadImageProgram(", "R_ReparseMaterialsWhere(", "R_AutoPBR_LoadRulesFile("):
+            if call in scope:
+                raise AssertionError(f"{call} runs under the automatic PBR mutex and can come back to it:\n{scope[:400]}")
+    require(auto, "static_assert( autopbr::MAX_IMAGE_PROGRAM_LENGTH == MAX_IMAGE_NAME - 1,",
+            "a sidecar program longer than an image name ends the game")
+    resolve = function_body(read(ROOT / "src/renderer/Material.cpp"), "void idMaterial::ResolveAutoPBR( void ) {")
+    require(resolve, "parsedOwnText && GetState() == DS_PARSED",
+            "the first use of a purged material is no reload and must not drop the world's interactions")
 
 
 def test_gl_ssao_depth_copies_contract() -> None:

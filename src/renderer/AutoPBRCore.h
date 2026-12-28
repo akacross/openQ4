@@ -30,6 +30,7 @@ static const int	MAX_LIVE_RULES = 128;		// set from the console
 static const int	MAX_PATTERNS = 16;			// of one kind in one rule
 static const int	MAX_PATTERN_LENGTH = 127;
 static const int	MAX_STEM_LENGTH = 200;
+static const int	MAX_IMAGE_PROGRAM_LENGTH = 255;	// what the image manager takes as a name; longer is a fatal error there
 static const int	TABLE_VERSION = 1;
 
 /*
@@ -709,8 +710,8 @@ static inline bool SidecarStem( const char *imageName, char *stem, size_t stemSi
 }
 
 // The image program that yields the ORM layout every native owner binds, or
-// false without a sidecar. _orm wins over _rmao, and _ao replaces the AO
-// channel of either.
+// false without a sidecar or when the names together are too long for one
+// image. _orm wins over _rmao, and _ao replaces the AO channel of either.
 static inline bool SidecarProgram( const char *stem, unsigned int found, char *program, size_t programSize ) {
 	if ( program == NULL || programSize == 0 ) { return false; }
 	program[0] = '\0';
@@ -728,7 +729,7 @@ static inline bool SidecarProgram( const char *stem, unsigned int found, char *p
 	} else {
 		return false;
 	}
-	if ( written <= 0 || (size_t)written >= programSize ) {
+	if ( written <= 0 || (size_t)written >= programSize || written > MAX_IMAGE_PROGRAM_LENGTH ) {
 		program[0] = '\0';
 		return false;
 	}

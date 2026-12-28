@@ -55,8 +55,11 @@ entity and not per material.
 the material takes part and later matches fill only the values it left open. The
 parser takes at most 64 KiB, 512 rules, 16 patterns of 127 characters per
 selector kind and 128 live rules, rejects a value outside 0 to 1, a repeated
-key, an unknown word and a non-text byte, and refuses a file as a whole: the
-rules in force stay. Matching is linear in pattern length times name length.
+key, an unknown word and a non-text byte, and refuses a file as a whole. The
+size is checked before the file is read. After `pbrAuto reload` the rules in
+force stay; a start, a level load or a change of the lock state keeps nothing
+from before, which may have come from a search path that is no longer allowed.
+Matching is linear in pattern length times name length.
 
 **Sidecars.** The stem is the diffuse image's name without extension and `_d`;
 an image program (`addnormals( ... )`) and an intrinsic image have none. Whether
@@ -64,10 +67,20 @@ a file exists is asked of the image loader itself, so `dds/` replacements,
 every image format and the file system's own rules count as they do when the
 image loads. The answer is kept per stem, found or not. It is forgotten at the
 start of a level load, by `reloadImages`, `pbrAuto reload`, a change of the
-file system's lock state, and for one material by `reloadDecls` and
-`reloadSurface`. `_orm` is used as it is, `_rmao` through the image program
+file system's lock state, when `r_pbrSidecarMaps` is switched on, and for one
+material by `reloadDecls` and `reloadSurface`. A level load purges every
+declaration to its default definition, so a material first used during play
+parses then; `idMaterial::parsedOwnText` tells that from a reload, which also
+drops the world's interactions. `_orm` is used as it is, `_rmao` through the image program
 `packRMAO`, and `_ao` alone or with one of them through `packAO`, so the shaders
-only ever see the ORM layout.
+only ever see the ORM layout. A program longer than an image name (255
+characters) is refused with a warning, because the image manager answers one
+with a fatal error.
+
+**Lock.** Materials may be parsed off the main thread, so the rules and the
+cache have a mutex. Nothing under it reads a file or prints: during a level load
+either can redraw the loading screen, and that frame runs `R_CheckAutoPBR` and
+parses materials on the same thread.
 
 **Pure servers.** The lookup goes through the file system, which on a pure
 server answers only from packs on the server's list, for sidecars and the rules

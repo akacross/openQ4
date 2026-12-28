@@ -299,6 +299,9 @@ format the game reads works.
 - `_ao` can go with either of them, and then provides the occlusion. It also
   shades direct light: light that skims the surface no longer reaches into the
   crevices the map darkens, while light from straight ahead still does.
+- Names may use letters, digits, `_` and `/`. Two maps for one surface must fit
+  one image name together, so keep the path under about 100 characters; the
+  console names a material whose maps do not.
 - Missing files cost one lookup each, once per level.
 - **Multiplayer:** on a pure server only maps from packs the server accepts are
   used. Loose files and packs of your own are ignored there, as for every other
@@ -355,8 +358,10 @@ rule { name "textures/hub/sign*" off }
   open, so a rule can change just one of them.
 - Your rules are tried before the built-in ones. Add a `replaceDefaults` line to
   drop the built-in table altogether.
-- If the file has a mistake, the console says which line, and the previous rules
-  stay in force. A file can hold up to 512 rules and 64 KB.
+- If the file has a mistake, the console says which line and the file is not
+  used. After `pbrAuto reload` the previous rules stay in force while you correct
+  it; a level that loads with the mistake has the built-in rules only. A file can
+  hold up to 512 rules and 64 KB.
 
 ## Reflection probes
 

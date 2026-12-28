@@ -454,6 +454,23 @@ static void TestSidecars() {
 		&& std::strcmp( program, "packAO( packRMAO( x/w_rmao ), x/w_ao )" ) == 0, "ao over rmao" );
 	CHECK( !SidecarProgram( "x/w", 0, program, sizeof( program ) ) && program[0] == '\0', "no sidecar, no program" );
 	CHECK( !SidecarProgram( "x/w", SIDECAR_AO, small, sizeof( small ) ) && small[0] == '\0', "a cut program is refused" );
+	// The image manager ends the game over a name it cannot hold, so every
+	// program of every stem either fits one or is refused.
+	int refused = 0;
+	for ( int length = 1; length <= MAX_STEM_LENGTH; ++length ) {
+		const std::string deep( (size_t)length, 'n' );
+		for ( unsigned int found = 1; found < 8; ++found ) {
+			const bool ok = SidecarProgram( deep.c_str(), found, program, sizeof( program ) );
+			CHECK( ok ? std::strlen( program ) <= (size_t)MAX_IMAGE_PROGRAM_LENGTH : program[0] == '\0', "a program fits an image name" );
+			CHECK( ok || length > 100, "names of a usual length are never refused" );
+			refused += ok ? 0 : 1;
+		}
+		CHECK( SidecarProgram( deep.c_str(), SIDECAR_ORM, program, sizeof( program ) ), "a single map always fits" );
+	}
+	CHECK( refused > 0, "the length limit is reached" );
+	const std::string limit( ( MAX_IMAGE_PROGRAM_LENGTH - std::strlen( "packAO( _orm, _ao )" ) ) / 2, 'n' );
+	CHECK( SidecarProgram( limit.c_str(), SIDECAR_ORM | SIDECAR_AO, program, sizeof( program ) )
+		&& !SidecarProgram( ( limit + "n" ).c_str(), SIDECAR_ORM | SIDECAR_AO, program, sizeof( program ) ), "the longest pair" );
 }
 
 static void TestShading() {
