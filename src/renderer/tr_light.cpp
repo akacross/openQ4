@@ -111,10 +111,14 @@ static unsigned int R_SortViewEntities( viewEntity_t ***array ) {
 		*nextSortedEntity++ = vEntity;
 	}
 
+	if ( r_stableViewOrder.GetBool() ) {
+		qsort( sortedEntities, count, sizeof( sortedEntities[0] ), R_QsortViewEntitiesByModelName );
+		return count;
+	}
+
 	// Retail Quake 4 clusters view entities by source model before ambient/light
 	// submission so repeated dynamic-model work stays hot in cache.
-	qsort( sortedEntities, count, sizeof( sortedEntities[0] ),
-		r_stableViewOrder.GetBool() ? R_QsortViewEntitiesByModelName : R_QsortViewEntitiesByModel );
+	qsort( sortedEntities, count, sizeof( sortedEntities[0] ), R_QsortViewEntitiesByModel );
 	return count;
 }
 
