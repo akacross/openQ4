@@ -93,6 +93,11 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		  false, NULL, NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
 
 		// --- hangar1: Strogg Gunner reveal ---
+		// Follow Kane through the door, then rack past him to the Gunner down the tunnel.
+		{ "hangar1_gunner_kane", "hangar1", "cin_gunner_intro_cam", 0, 0, 17,
+		  false, "cinematicPlayerA", NULL, 0.0f, 0.0f, 1.8f, 48.0f, 16.0f, 14.0f, 10.0f },
+		{ "hangar1_gunner_rack", "hangar1", "cin_gunner_intro_cam", 0, 18, 54,
+		  false, "cinematicPlayerA", "first_gunner", 0.0f, 0.0f, 1.8f, 48.0f, 16.0f, 16.0f, 14.0f },
 		{ "hangar1_gunner_intro", "hangar1", "cin_gunner_intro_cam", -1, -1, -1,
 		  false, "first_gunner", NULL, 0.0f, 0.0f, 1.8f, 48.0f, 16.0f, 18.0f, 10.0f },
 
@@ -111,6 +116,12 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		  false, NULL, NULL, 0.0f, 0.0f, 1.8f, 0.0f, -1.0f, 17.0f, 6.0f },
 		{ "medlabs_anderson", "medlabs", "cin_med_anderson", -1, -1, -1,
 		  false, "adeath_anderson_1", NULL, 0.0f, 0.0f, 1.8f, 42.0f, 12.0f, 16.0f, 7.0f },
+		// The pan past the pillars finds the scientist lying in wait before it finds Anderson.
+		{ "medlabs_anderson_lurker", "medlabs", "cin_med_anderson", 1, 205, 252,
+		  false, "adeath_sci", NULL, 0.0f, 0.0f, 1.8f, 42.0f, 12.0f, 14.0f, 7.0f },
+		// The map swaps in a second Anderson for the table, the glass and the end.
+		{ "medlabs_anderson_death", "medlabs", "cin_med_anderson", -1, 394, 1114,
+		  false, "adeath_anderson_2", NULL, 0.0f, 0.0f, 1.8f, 42.0f, 14.0f, 14.0f, 7.0f },
 
 		// --- dispersal: Tactical Strogg intro (rack from Kane to Tactical Transfer) ---
 		{ "dispersal_tactical_rack", "dispersal", "cin_camera_tactical_intro_1", 0, 120, 260,
@@ -129,10 +140,20 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		  false, NULL, NULL, 0.0f, 0.0f, 2.8f, 0.0f, 28.0f, 11.0f, 8.0f },
 
 		// --- waste: Stroggified Voss (Boss Buddy) reveal ---
+		// He stands behind a closed door: keep that sharp until it opens, then find him.
+		{ "waste_bossbuddy_door", "waste", "cin_waste_bb_cam_1", 0, 0, 24,
+		  false, NULL, NULL, 0.0f, 0.0f, 1.8f, 0.0f, 22.0f, 12.0f, 0.0f },
+		{ "waste_bossbuddy_entry", "waste", "cin_waste_bb_cam_1", 0, 25, 84,
+		  false, "monster_bossbuddy_1", NULL, 0.0f, 0.0f, 1.8f, 0.0f, 22.0f, 12.0f, 3.5f },
 		{ "waste_bossbuddy", "waste", "cin_waste_bb_cam_1", -1, -1, -1,
 		  false, "monster_bossbuddy_1", NULL, 0.0f, 0.0f, 1.8f, 46.0f, 22.0f, 18.0f, 10.0f },
 
 		// --- storage2: Iron Maiden casket reveal ---
+		// Hold Kane as he walks in, and rack to the casket when he turns to it.
+		{ "storage2_kane", "storage2", "cin_camera_iron_maiden_1", 0, 0, 89,
+		  false, "storage_stroggified_kane_1", NULL, 0.0f, 0.0f, 1.8f, 46.0f, 16.0f, 14.0f, 9.0f },
+		{ "storage2_casket_rack", "storage2", "cin_camera_iron_maiden_1", 0, 90, 120,
+		  false, "storage_stroggified_kane_1", "tsd_maiden", 0.0f, 0.0f, 1.8f, 46.0f, 16.0f, 14.0f, 14.0f },
 		{ "storage2_iron_maiden", "storage2", "cin_camera_iron_maiden_1", -1, -1, -1,
 		  false, "tsd_maiden", NULL, 0.0f, 0.0f, 1.8f, 46.0f, 16.0f, 18.0f, 9.0f },
 
@@ -140,8 +161,6 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		{ "core2_outro_1", "core2", "cam_gameEnd_1", -1, -1, -1,
 		  false, NULL, NULL, 0.0f, 0.0f, 2.2f, 0.0f, -1.0f, 14.0f, 0.0f },
 		{ "core2_outro_2", "core2", "cam_gameEnd_2", -1, -1, -1,
-		  false, NULL, NULL, 0.0f, 0.0f, 2.4f, 0.0f, -1.0f, 12.0f, 0.0f },
-		{ "core2_outro_alt", "core2", "cin_camera2_outro_cin_1", -1, -1, -1,
 		  false, NULL, NULL, 0.0f, 0.0f, 2.4f, 0.0f, -1.0f, 12.0f, 0.0f },
 
 		// --- Awakening M01: Dropship cabin sequence ---

@@ -34,6 +34,8 @@ struct cinematicDofDiagnostics_t {
 	int						cutCount = 0;
 	int						evalCount = 0;
 	bool					lastScriptOverride = false;
+	float					lastScreenX = 0.0f;		// the subject in the picture, -1 to 1 right and up
+	float					lastScreenY = 0.0f;
 };
 
 cinematicDofDiagnostics_t cinDofDiag;
@@ -314,8 +316,9 @@ bool CinematicDof_IsCharacterAnimated( idAnimated *anim ) {
 	return false;
 }
 
-// Solid world occlusion check so actors standing behind a wall in another room
-// are never chosen as the shot's focus subject.
+// Occlusion check so actors standing behind a wall in another room are never
+// chosen as the shot's focus subject. Only opaque surfaces hide them: the camera
+// sees through glass, force fields and the clip brushes that block AI sight.
 bool CinematicDof_IsPointVisible( const idVec3 &viewOrg, const idVec3 &targetPos, const idEntity *targetEnt, const idEntity *cameraEnt ) {
 	const idVec3 delta = targetPos - viewOrg;
 	const float dist = delta.Length();
@@ -327,7 +330,7 @@ bool CinematicDof_IsPointVisible( const idVec3 &viewOrg, const idVec3 &targetPos
 	const float stopDist = Max( 8.0f, dist - 14.0f );
 	const idVec3 endPos = viewOrg + delta * ( stopDist / dist );
 	trace_t tr;
-	if ( !gameLocal.TracePoint( cameraEnt, tr, viewOrg, endPos, MASK_SOLID, cameraEnt ) ) {
+	if ( !gameLocal.TracePoint( cameraEnt, tr, viewOrg, endPos, CONTENTS_OPAQUE, cameraEnt ) ) {
 		return true;
 	}
 	if ( tr.fraction >= 0.96f ) {
@@ -363,7 +366,7 @@ float CinematicDof_FallbackCenterDepth( const renderView_t &view, const idEntity
 		dir.Normalize();
 		trace_t tr;
 		const idVec3 endPos = view.vieworg + dir * 2048.0f;
-		if ( gameLocal.TracePoint( cameraEnt, tr, view.vieworg, endPos, MASK_OPAQUE, cameraEnt ) && tr.fraction < 1.0f ) {
+		if ( gameLocal.TracePoint( cameraEnt, tr, view.vieworg, endPos, CONTENTS_OPAQUE, cameraEnt ) && tr.fraction < 1.0f ) {
 			const float d = ( tr.endpos - view.vieworg ) * view.viewaxis[ 0 ];
 			if ( d >= 12.0f ) {
 				depths[ hits++ ] = d;
@@ -435,7 +438,7 @@ void Cmd_CinematicDofStatus_f( const idCmdArgs &args ) {
 	gameLocal.Printf(
 		"cinematicDof: enabled=%d table=%d r_depthOfField=%d activeCamera=%s def=%s map=%s frame=%d cut=%d "
 		"mode=%s rule=%s scripted=%d amount=%.2f focus=%.1f fStop=%.2f focal=%.1f range=%.1f maxBlur=%.1f "
-		"subject=%s(%d) speaking=%d score=%.3f candidates=%d cuts=%d evals=%d\n",
+		"subject=%s(%d) screen=%.2f,%.2f speaking=%d score=%.3f candidates=%d cuts=%d evals=%d\n",
 		g_cinematicDof.GetBool() ? 1 : 0,
 		g_cinematicDofTable.GetBool() ? 1 : 0,
 		rDofEnabled ? 1 : 0,
@@ -455,6 +458,8 @@ void Cmd_CinematicDofStatus_f( const idCmdArgs &args ) {
 		r.maxBlur,
 		cinDofDiag.lastSelectedName.Length() > 0 ? cinDofDiag.lastSelectedName.c_str() : "none",
 		r.selectedEntityId,
+		cinDofDiag.lastScreenX,
+		cinDofDiag.lastScreenY,
 		r.selectedSpeaking ? 1 : 0,
 		r.selectedScore,
 		r.candidateCount,
@@ -664,7 +669,11 @@ renderViewDepthOfField_t CinematicDepthOfField::Evaluate( const renderView_t &vi
 		float ruleRackDist = 0.0f;
 		idVec3 rulePos = vec3_origin;
 		if ( rule->focusEntity != NULL ) {
-			if ( CinematicDof_ResolveNamedEntity( rule->focusEntity, view, ruleEntId, rulePrimaryDist, rulePos ) ) {
+			if ( CinematicDof_ResolveNamedEntity( rule->focusEntity, view, ruleEntId, rulePrimaryDist, rulePos ) &&
+				!CinematicDofCore_IsFramed( camData, CinematicDof_ToVec3( rulePos ) ) ) {
+				ruleEntId = CIN_DOF_NO_ENTITY;
+			}
+			if ( ruleEntId != CIN_DOF_NO_ENTITY ) {
 				// Ensure the directed subject is present in finalCands so Core_Step can lock onto it.
 				bool alreadyListed = false;
 				for ( int i = 0; i < finalCount; ++i ) {
@@ -716,6 +725,15 @@ renderViewDepthOfField_t CinematicDepthOfField::Evaluate( const renderView_t &vi
 	cinDofDiag.lastAnimFrame = animFrame;
 	cinDofDiag.lastAnimCut = animCut;
 	cinDofDiag.lastScriptOverride = false;
+	cinDofDiag.lastScreenX = 0.0f;
+	cinDofDiag.lastScreenY = 0.0f;
+	for ( int i = 0; i < finalCount; ++i ) {
+		if ( finalCands[ i ].entityId == res.selectedEntityId ) {
+			float depth;
+			CinematicDofCore_Project( camData, finalCands[ i ].focusPoint, cinDofDiag.lastScreenX, cinDofDiag.lastScreenY, depth );
+			break;
+		}
+	}
 	if ( res.selectedEntityId >= 0 && res.selectedEntityId < MAX_GENTITIES && gameLocal.entities[ res.selectedEntityId ] != NULL ) {
 		cinDofDiag.lastSelectedName = gameLocal.entities[ res.selectedEntityId ]->GetName();
 	} else {

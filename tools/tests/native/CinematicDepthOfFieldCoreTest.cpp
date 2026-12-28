@@ -314,6 +314,75 @@ int main() {
 			"unlisted map/camera returns NULL (pure automatic mode)" );
 	}
 
+	// 11. A cut opens in focus and follows its subject at the cut's pace for a
+	// moment, even under a rule with a slow pull, which then governs the shot.
+	{
+		const float slowPull = 5.5f;
+		cinematicDofOverride_t ov;
+		ov.active = true;
+		ov.pullRate = slowPull;
+		cinematicDofState_t cutSt;
+		cinematicDofCandidate_t nearActor = MakeActor( 1, 60.0f, 0.0f, 0.0f );
+		cinematicDofCandidate_t farActor = MakeActor( 2, 240.0f, 0.0f, 0.0f );
+		cinematicDofCandidate_t lateActor = MakeActor( 2, 120.0f, 0.0f, 0.0f );
+		int time = 1000;
+		CinematicDofCore_Step( cutSt, true, MakeCamera( 0, 0, 0, 70.0f, time ), &nearActor, 1, 0.0f, &ov, cfg );
+		time += 16;
+		cinematicDofResult_t r = CinematicDofCore_Step( cutSt, true, MakeCamera( 0, 0, 0, 70.0f, time, 10, 1 ), &lateActor, 1, 0.0f, &ov, cfg );
+		Check( r.cutDetected && Near( r.focusDistance, 120.0f, 0.01f ), "the first frame of a new shot is in focus" );
+		for ( int i = 0; i < 20; ++i ) {
+			time += 16;
+			r = CinematicDofCore_Step( cutSt, true, MakeCamera( 0, 0, 0, 70.0f, time, 10, 1 ), &farActor, 1, 0.0f, &ov, cfg );
+		}
+		Check( Near( r.focusDistance, 240.0f, 12.0f ), "a subject that reaches its mark just after the cut is soon in focus" );
+		for ( int i = 0; i < 20; ++i ) {
+			time += 16;
+			r = CinematicDofCore_Step( cutSt, true, MakeCamera( 0, 0, 0, 70.0f, time, 10, 1 ), &farActor, 1, 0.0f, &ov, cfg );
+		}
+		const float settled = r.focusDistance;
+		const int pullStart = time;
+		for ( int i = 0; i < 6; ++i ) {
+			time += 16;
+			r = CinematicDofCore_Step( cutSt, true, MakeCamera( 0, 0, 0, 70.0f, time, 10, 1 ), &nearActor, 1, 0.0f, &ov, cfg );
+		}
+		const float expected = 60.0f * std::pow( settled / 60.0f, std::exp( -slowPull * 0.001f * static_cast<float>( time - pullStart ) ) );
+		Check( Near( r.focusDistance, expected, 2.0f ), "within the shot the rule's own pull rate moves the focus" );
+	}
+
+	// 12. A directed subject counts as framed only while it is in the picture.
+	{
+		const cinematicDofCamera_t cam = MakeCamera( 0, 0, 0, 90.0f, 1000 );
+		float x, y, depth;
+		Check( CinematicDofCore_Project( cam, { 100.0f, -50.0f, 0.0f }, x, y, depth ) &&
+			Near( x, 0.5f ) && Near( y, 0.0f ) && Near( depth, 100.0f ), "a point to the right projects to the right half" );
+		Check( CinematicDofCore_IsFramed( cam, { 100.0f, 0.0f, 0.0f } ), "a centred point is framed" );
+		Check( CinematicDofCore_IsFramed( cam, { 100.0f, 105.0f, 0.0f } ), "a point just past the edge is still framed" );
+		Check( !CinematicDofCore_IsFramed( cam, { 100.0f, 140.0f, 0.0f } ), "a point well outside is not framed" );
+		Check( !CinematicDofCore_IsFramed( cam, { -100.0f, 0.0f, 0.0f } ), "a point behind the camera is not framed" );
+	}
+
+	// 13. Every rule can match: its labels are unique, its bounds are ordered and
+	// it is the one chosen somewhere inside its own window.
+	{
+		int count = 0;
+		const cinematicDofRule_t *rules = CinematicDofTable_Entries( count );
+		for ( int i = 0; i < count; ++i ) {
+			const cinematicDofRule_t &r = rules[ i ];
+			for ( int j = 0; j < i; ++j ) {
+				Check( !CinematicDofTable_StrEqI( r.label, rules[ j ].label ), r.label );
+			}
+			Check( r.frameMin < 0 || r.frameMax < 0 || r.frameMin <= r.frameMax, r.label );
+			const int cut = r.cutIndex >= 0 ? r.cutIndex : 99;
+			const int first = r.frameMin >= 0 ? r.frameMin : ( r.frameMax >= 0 ? r.frameMax : 100000 );
+			const int last = r.frameMax >= 0 ? r.frameMax : first;
+			bool chosen = false;
+			for ( int frame = first; frame <= last && !chosen; ++frame ) {
+				chosen = CinematicDofTable_FindRule( r.mapName, r.cameraName, cut, frame ) == &r;
+			}
+			Check( chosen, r.label );
+		}
+	}
+
 	if ( gFailures > 0 ) {
 		std::fprintf( stderr, "CinematicDepthOfFieldCoreTest: %d failure(s)\n", gFailures );
 		return 1;
