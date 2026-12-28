@@ -79,7 +79,12 @@ class Scene:
 SCENES: dict[str, Scene] = {
     "dispersal": Scene(
         map="game/dispersal", camera="cin_camera_tactical_intro_1", frames=512, cuts=(242, 302, 366, 401, 450),
-        start=(), lead=0, settle=0, scripted=True, shots=()),
+        start=(), lead=0, settle=0, scripted=True,
+        shots=(
+            Shot("kane", 99, "dispersal_tactical_intro", "dispersal_stroggified_kane_1"),
+            Shot("rack", 190, "dispersal_tactical_rack", near=110, far=300),
+            Shot("end", 480, "dispersal_tactical_intro", "dispersal_stroggified_kane_1"),
+        )),
     "airdefense1": Scene(
         map="game/airdefense1", camera="cin_camera_intro_cin_1", frames=3452,
         cuts=(1570, 1663, 1697, 1785, 1821, 1886, 1926, 2014, 2052, 2130, 2310, 2472, 2499, 2546, 2605, 2629, 2672,
@@ -109,7 +114,8 @@ SCENES: dict[str, Scene] = {
         shots=(
             Shot("kane", 143, "mcc1_briefing", "cin_mcc1_player"),
             Shot("rhodes", 420, "mcc1_briefing", "cin_mcc1_rhodes"),
-            Shot("hologram", 840, "mcc1_hologram", "cin_mcc1_strassa"),
+            Shot("hologram", 840, "mcc1_hologram", effect=False),
+            Shot("wide", 1116, "mcc1_voss_wide", "cin_mcc1_voss"),
             Shot("voss", 1272, "mcc1_briefing", "cin_mcc1_voss"),
             Shot("map", 1657, "mcc1_screen_map", effect=False),
             Shot("end", 2560, "mcc1_briefing", "cin_mcc1_voss"),
@@ -118,8 +124,16 @@ SCENES: dict[str, Scene] = {
         map="game/mcc_2", camera="cin_camera_mcc2_briefing", frames=3064,
         cuts=(320, 404, 473, 537, 579, 664, 824, 891, 956, 1160, 1283, 1387, 1511, 1751, 1817, 1986, 2206, 2305,
               2460, 2540, 2679, 2745, 2838, 2963),
-        # the player wakes from surgery first, behind three fades of the whole screen
-        start=("trigger trigger_once_76",), lead=0, settle=1900, shots=()),
+        # The player wakes from surgery first, behind three fades of the whole
+        # screen, and his sight takes another six seconds to clear.
+        start=("trigger trigger_once_76",), lead=0, settle=1900,
+        shots=(
+            Shot("door", 12, "mcc2_door", near=80, far=95),
+            Shot("boots", 108, "mcc2_kane_enters", "cin_mcc2_player_1"),
+            Shot("harper", 756, "mcc2_briefing", "cin_mcc2_harper"),
+            Shot("screen", 1333, "mcc2_screen", effect=False),
+            Shot("morris", 2988, "mcc2_briefing", "cin_mcc2_morris"),
+        )),
     "hangar1": Scene(
         map="game/hangar1", camera="cin_gunner_intro_cam", frames=210, cuts=(80, 154),
         start=("trigger trigger_once_corey_2_corey_new",), lead=16,
@@ -218,10 +232,26 @@ SCENES: dict[str, Scene] = {
         )),
     "core2_squad": Scene(
         map="game/core2", camera="cam_gameEnd_2", frames=1805, cuts=(190, 717, 1050, 1256, 1532),
-        start=("script map_core::playEndingCinematic()",), lead=1690, shots=()),
+        start=("script map_core::playEndingCinematic()",), lead=1690,
+        shots=(
+            Shot("landing", 289, "core2_outro_landing", "outro_dropship"),
+            Shot("strauss", 826, "core2_outro_2", "npc_strauss"),
+            Shot("rack", 1470, "core2_outro_harper_rack", near=30, far=100),
+            Shot("kane", 1614, "core2_outro_2", "npc_kane"),
+        )),
     "awakening_m01": Scene(
         map="game/m01_stranarus_trench1", camera="intro_unit1_seq_6_cam_1", frames=330 * CAMERA_FPS, cuts=(),
-        start=(), lead=0, settle=0, game="q4xbase", needs="The Awakening", animated=False, shots=()),
+        start=(), lead=0, settle=0, game="q4xbase", needs="The Awakening", animated=False,
+        shots=(
+            Shot("darnell", 72 * CAMERA_FPS, "none", "intro_unit1_seq_2_m01_darnell", camera="intro_cam_2"),
+            Shot("markswell", 170 * CAMERA_FPS, "awakening_m01_markswell", "intro_unit1_seq_6_markswell",
+                 camera="intro_unit1_seq_6_cam_2"),
+            Shot("atkins", 186 * CAMERA_FPS, "awakening_m01_atkins", "intro_unit1_seq_6_atkins",
+                 camera="intro_unit1_seq_6_cam_3"),
+            Shot("orders", 208 * CAMERA_FPS, "none", "intro_unit1_seq_6_markswell_sitting",
+                 camera="intro_unit1_seq_6_cam_11"),
+            Shot("repair", 251 * CAMERA_FPS, "none", "m04_trench_unit1_seq_1_tak", camera="m04_trench_unit1_seq_1_cam_3"),
+        )),
 }
 
 
@@ -346,6 +376,9 @@ def run_scene(args: argparse.Namespace, backend: str, name: str, scene: Scene) -
         # A hidden window never has the focus. Muting it would stop the sound
         # world, and an actor's line would never end for the speaker detection.
         "+set", "s_muteUnfocused", "0",
+        # Sounds play on while the game is frozen for a capture. Lamps that follow
+        # one's loudness must not flicker between the pictures being compared.
+        "+set", "s_constantAmplitude", "0.5",
         "+set", "com_fixedTic", "1",
         "+set", "com_maxfps", "0",
         "+set", "com_hiddenWindowCap", "0",

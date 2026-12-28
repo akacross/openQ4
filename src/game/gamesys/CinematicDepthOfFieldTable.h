@@ -99,10 +99,10 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		{ "mcc1_door", "mcc_1", "cin_camera_mcc1_briefing_1", 0, 0, 44,
 		  false, "func_door_240", NULL, 0.0f, 0.0f, 2.0f, 0.0f, 20.0f, 15.0f, 5.5f },
 		// The table's hologram and the tactical screen are translucent and take the
-		// blur of the wall behind them, so the sharp band has to reach that wall. The
-		// hologram's audience sits between the two.
+		// blur of the wall behind them. The hologram's shots go without a lens; the
+		// screen's have a sharp band that reaches the wall.
 		{ "mcc1_hologram", "mcc_1", "cin_camera_mcc1_briefing_1", 6, -1, -1,
-		  false, "cin_mcc1_strassa", NULL, 0.0f, 0.0f, 2.8f, 0.0f, 150.0f, 12.0f, 5.5f },
+		  true, NULL, NULL, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
 		{ "mcc1_hologram_close", "mcc_1", "cin_camera_mcc1_briefing_1", 7, -1, -1,
 		  true, NULL, NULL, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
 		{ "mcc1_screen_on", "mcc_1", "cin_camera_mcc1_briefing_1", 13, -1, -1,
