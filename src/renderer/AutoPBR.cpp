@@ -82,8 +82,11 @@ static const char *R_AutoPBR_UnsupportedReason( void ) {
 #endif
 }
 
+// The list of paks a pure session may read from is empty outside one.
 static bool R_AutoPBR_FilesLocked( void ) {
-	return fileSystem->GetOSMask() != -1 || cvarSystem->GetCVarBool( "fs_restrict" );
+	int checksums[ MAX_PURE_PAKS + 1 ];
+	fileSystem->GetPureServerChecksums( checksums, -1, NULL );
+	return checksums[ 0 ] != 0 || cvarSystem->GetCVarBool( "fs_restrict" );
 }
 
 static autoPBRState_t R_AutoPBR_WantedState( void ) {

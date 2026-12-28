@@ -1489,6 +1489,9 @@ def test_vulkan_production_baked_contract() -> None:
     require(interactions, "const int grids = VK_LightGrid_PrepareReceiver( viewDef, surf, images, params );",
             "the production receiver takes the view weapon and both sides of a portal")
     scene_effects = read(ROOT / "src/renderer/Vulkan/vk_SceneEffects.cpp")
+    require(function_body(read(ROOT / "src/renderer/AutoPBR.cpp"), "static bool R_AutoPBR_FilesLocked("),
+            "fileSystem->GetPureServerChecksums( checksums, -1, NULL );",
+            "sidecars found outside a pure session must be forgotten inside one")
     receiver = function_body(scene_effects, "int VK_LightGrid_PrepareReceiver(")
     for token in ("!VK_LightGrid_SurfaceHasViewWeaponGrid( view, surf, grid )",
                   "blend.neighborLightGrid == grid",
