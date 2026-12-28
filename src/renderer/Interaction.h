@@ -192,7 +192,6 @@ public:
 	bool					GatherPreparation( const struct interactionPrepEntity_s &entity, struct interactionPrep_s &prep ) const;
 	void					RunPreparation( struct interactionPrep_s &prep, struct interactionScratch_s &scratch ) const;
 	void					SetPreparation( int wave, int index ) { preparedWave = wave; preparedIndex = index; }
-	bool					HasDeferredLightTris( void ) const { return numDeferredLightTris > 0; }
 	bool					ModelReplaced( void ) const { return entityDef->dynamicModelFrameCount != dynamicModelFrameCount; }
 
 	// the geometry the preparation was made from has been replaced

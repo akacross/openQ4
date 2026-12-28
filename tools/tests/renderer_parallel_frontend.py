@@ -27,6 +27,11 @@ writable files under .tmp/, and checks in each mode:
           turning view of the scene, taking turns between --baseline, this
           build, and this build with the stages off. Run it on a quiet machine.
 
+  pair    Times two settings (--pair) against each other in one process, each
+          on every other frame of the same turning view, and prints the
+          median and mean of the differences between neighbouring frames.
+          What else the machine does falls on both sides alike.
+
 r_parallelFrontEndVerify repeats each shared light-interaction result on the
 main thread in all of them; any difference fails the run, as do Vulkan
 validation messages, OpenGL errors and a forced stage that never ran.
@@ -422,7 +427,61 @@ def mode_perf(options: argparse.Namespace) -> tuple[dict, list[str]]:
     return {"front_end" if not options.whole_frame else "draw": summary}, failures
 
 
-MODES = {"perf": mode_perf, "toggle": mode_toggle, "jobs": mode_jobs, "soak": mode_soak, "horde": mode_horde}
+def mode_pair(options: argparse.Namespace) -> tuple[dict, list[str]]:
+    first, _, second = options.pair.partition("|")
+    if not second:
+        return {}, ["--pair needs two console lines separated by |"]
+    map_name, script, views = scene_script(options)
+    script += [views[0]] if views[0] else []
+    pairs = options.frames // 2
+    settings: dict[str, object] = {"r_skipBackEnd": 0 if options.whole_frame else 1, "r_vkValidation": 0, "r_ignoreGLErrors": 1}
+    failures: list[str] = []
+
+    def run(name: str, a: str, b: str) -> list[float]:
+        # The buffer runs up to each wait once a frame, before the frame draws.
+        turns = [line for _ in range(pairs + 10) for line in (a, "wait 1", b, "wait 1")]
+        lines = [*script, "wait 60", f"benchmarkViewSweep 720 {options.sweep_msec}",
+                 f"profileFrameWork {pairs * 2} diagnostics/frontend.csv", *turns, "wait 5", "rendererFrontEndPrepStatus"]
+        game, text, more = run_client(options, options.binary, f"pair-{tag(options)}-{name}", map_name, lines, settings)
+        failures.extend(more)
+        path = game / "diagnostics/frontend.csv"
+        rows = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+        if len(rows) < 20:
+            failures.append(f"{name}: no frame times")
+            return []
+        column = rows[0].split(",").index("drawMs")
+        path.unlink()
+        times = [float(row.split(",")[column]) * 1000.0 for row in rows[1:]]
+        return times[: len(times) // 2 * 2]
+
+    # Which half of the frames is which: checking every result is slow.
+    probe = run("order", "r_parallelFrontEndMinCost 0;r_parallelFrontEndVerify 0", "r_parallelFrontEndVerify 1")
+    if not probe:
+        return {}, failures
+    even, odd = percentile(probe[2::2], 0.5), percentile(probe[3::2], 0.5)
+    if max(even, odd) < 1.1 * min(even, odd):
+        return {"order": [round(even), round(odd)]}, failures + ["the frames of the two settings cannot be told apart"]
+    a_first = even < odd
+    differences: list[float] = []
+    sides: tuple[list[float], list[float]] = ([], [])
+    for index in range(options.rounds):
+        times = run(f"round{index + 1}", first, second)
+        for i in range(2, len(times), 2):
+            a, b = (times[i], times[i + 1]) if a_first else (times[i + 1], times[i])
+            sides[0].append(a)
+            sides[1].append(b)
+            differences.append(b - a)
+    if not differences:
+        return {}, failures
+    middle = sorted(differences)[len(differences) // 10: -max(1, len(differences) // 10)]
+    report = {"first": first, "second": second, "pairs": len(differences), "order_us": [round(even), round(odd)],
+              "first_us": {f"p{int(q * 100)}": round(percentile(sides[0], q)) for q in (0.5, 0.95, 0.99)},
+              "second_us": {f"p{int(q * 100)}": round(percentile(sides[1], q)) for q in (0.5, 0.95, 0.99)},
+              "difference_us": {"median": round(percentile(differences, 0.5), 1), "trimmed_mean": round(sum(middle) / len(middle), 1)}}
+    return report, failures
+
+
+MODES = {"perf": mode_perf, "pair": mode_pair, "toggle": mode_toggle, "jobs": mode_jobs, "soak": mode_soak, "horde": mode_horde}
 
 
 def tag(options: argparse.Namespace) -> str:
@@ -448,7 +507,9 @@ def main() -> int:
                         help="jobs: captures of each view; hub2 opens a mission notice, on the wall clock, during a third")
     parser.add_argument("--baseline", type=Path, help="perf: the client to compare with")
     parser.add_argument("--variant", action="append", default=[], metavar="NAME:CVAR=VALUE,...", help="perf: this build with other cvars (repeatable)")
-    parser.add_argument("--rounds", type=int, default=3, help="perf: runs of each build")
+    parser.add_argument("--pair", default="r_parallelFrontEndStages 0|r_parallelFrontEndStages 3", metavar="LINE|LINE",
+                        help="pair: the two console lines to compare")
+    parser.add_argument("--rounds", type=int, default=3, help="perf, pair: runs of each build")
     parser.add_argument("--sweep-msec", type=int, default=8000, help="perf: how long two turns of the view take")
     parser.add_argument("--whole-frame", action="store_true", help="perf: time the back end too")
     parser.add_argument("--tries", type=int, default=4, help="jobs: pairs of processes to find the same moments in")

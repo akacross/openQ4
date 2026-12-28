@@ -2537,9 +2537,11 @@ void R_PrepareViewInteractions( viewEntity_t **sortedEntities, int numViewEntiti
 				entity.shadowLODPasses = R_InteractionShadowLODPasses( def );
 				entity.geometryCost = -1;
 			}
-			if ( entity.geometryCost < 0 && entity.model != NULL
-					&& ( inter->IsDeferred() || inter->HasDeferredLightTris() || inter->ModelReplaced() ) ) {
-				// The first interaction that needs the triangles of this entity.
+			if ( entity.geometryCost < 0 && entity.model != NULL && ( inter->IsDeferred() || inter->ModelReplaced() ) ) {
+				// The first interaction to be built from the triangles of this
+				// entity. One that is built and has light triangles left to
+				// make does not count: most views still leave them, and a
+				// world area has too many surfaces to go over in each.
 				int numIndexes = 0;
 				for ( int s = 0; s < entity.model->NumSurfaces(); s++ ) {
 					const modelSurface_t *surf = entity.model->Surface( s );
