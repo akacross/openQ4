@@ -10,7 +10,8 @@ each capture: a modern capture that declined is a failure, not a match.
   --baseline <client>  also draws every ARB2 capture with an unmodified client,
                        whose captures must be byte-identical.
   --timings            measures paired ARB2 / modern CPU and GPU frame times
-                       instead of comparing images.
+                       instead of comparing images; --variant adds a modern run
+                       with other CVar values to every round.
   --self-tests         runs the renderer self-tests the path relies on.
 """
 from __future__ import annotations
@@ -33,7 +34,7 @@ MODERN_CVARS = (
     "r_rendererModernDeferred", "r_rendererForwardPlus", "r_rendererModernVisible",
 )
 SHAPES_ALL = 2047
-SHAPES_WITHOUT_DEPTH_HACK = 1023
+SHAPE_DEPTH_HACK = 1024
 
 FAILURE_TOKENS = (
     "GL_INVALID_", "GL_OUT_OF_MEMORY", "GL_STACK_", "Unknown command", "self-test failed", "self-test FAILED",
@@ -51,9 +52,9 @@ BASE_CVARS: dict[str, object] = {
     "g_autoScreenshot": 0, "g_autoSkipCinematics": 1, "sv_cheats": 1, "si_pure": 0,
     "r_ignoreGLErrors": 0, "r_multiSamples": 0, "r_temporalAA": 0, "r_screenFraction": 100,
     "r_bloom": 0, "r_ssao": 0, "r_postAA": 0, "r_motionBlur": 0,
-    # A requested modern frame draws into the FP16 scene target whether or not it
-    # is owned. Tone mapping puts ARB2 in the same target, so blends clamp alike.
-    "r_hdrToneMap": 1, "r_hdrAutoExposure": 0,
+    # Without tone mapping both paths draw display-referred values straight into
+    # the window; --set r_hdrToneMap=1 puts both in the FP16 scene target.
+    "r_hdrToneMap": 0, "r_hdrAutoExposure": 0,
     # The volumetric pass declines a modern-owned view by name, so a comparison
     # with it on would measure its haze and not the lit frame.
     "r_rendererFroxelVolumetrics": 0,
@@ -123,7 +124,7 @@ SELF_TESTS = (
 )
 
 
-def path_commands(modern: bool, shapes: int = SHAPES_ALL) -> list[str]:
+def path_commands(modern: bool, shapes: int) -> list[str]:
     commands = [f"{name} {int(modern)}" for name in MODERN_CVARS]
     if modern:
         commands.append(f"r_rendererModernClassicShapes {shapes}")
@@ -246,6 +247,7 @@ def ownership(info: str) -> dict[str, object]:
         "ambientDraws": fields.get("ambientDraws", -1), "translucent": fields.get("translucent", -1),
         "deferGrid": fields.get("deferGrid", -1), "deferFog": fields.get("deferFog", -1),
         "timing": line_after("Modern GL timing(us):").strip(),
+        "gpuPasses": line_after("GL GPU pass timing(us):").strip(),
     }
 
 
@@ -257,7 +259,7 @@ def report(name: str) -> list[str]:
     return [f"echo LITFRAME {name} BEGIN", "gfxInfo", f"echo LITFRAME {name} END"]
 
 
-def capture_script(views, weapons, modern: bool) -> list[str]:
+def capture_script(views, weapons, modern: bool, shapes: int) -> list[str]:
     lines = ["wait 90", "god", "notarget", "noclip", "give all", "wait 10"]
     for view, place in views:
         for weapon in weapons:
@@ -267,17 +269,17 @@ def capture_script(views, weapons, modern: bool) -> list[str]:
             if place:
                 lines.append(place)
             lines += [f"testWeaponScope {entity}", "wait 150", *raised, *last, "g_stopTime 1", "wait 12"]
-            lines += path_commands(False) + ["wait 6"]
+            lines += path_commands(False, shapes) + ["wait 6"]
             lines += shot(f"{name}_arb2") + shot(f"{name}_arb2_again")
             if modern:
-                lines += path_commands(True) + ["wait 10"] + shot(f"{name}_modern") + report(f"{name}_modern")
-                lines += [f"r_rendererModernClassicShapes {SHAPES_WITHOUT_DEPTH_HACK}", "wait 6"]
+                lines += path_commands(True, shapes) + ["wait 10"] + shot(f"{name}_modern") + report(f"{name}_modern")
+                lines += [f"r_rendererModernClassicShapes {shapes & ~SHAPE_DEPTH_HACK}", "wait 6"]
                 lines += shot(f"{name}_rollback") + report(f"{name}_rollback")
-                lines += path_commands(False) + ["wait 6"] + shot(f"{name}_after")
+                lines += path_commands(False, shapes) + ["wait 6"] + shot(f"{name}_after")
             lines += ["ui_showGun 0", "wait 8"] + shot(f"{name}_hidden")
             if modern:
-                lines += path_commands(True) + ["wait 10"] + shot(f"{name}_hidden_modern") + report(f"{name}_hidden_modern")
-                lines += path_commands(False) + ["wait 4"]
+                lines += path_commands(True, shapes) + ["wait 10"] + shot(f"{name}_hidden_modern") + report(f"{name}_hidden_modern")
+                lines += path_commands(False, shapes) + ["wait 4"]
             lines += ["ui_showGun 1", "wait 8"]
     return lines + ["g_stopTime 0", "wait 4", "quit"]
 
@@ -297,7 +299,7 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
     cvars.update(dict(item.split("=", 1) for item in args.set))
     save = args.output / f"{map_key}-{shadow}"
     code, log = run_client(args.binary, save, args.basepath, map_name, cvars,
-                           capture_script(views, weapons, True), args.timeout)
+                           capture_script(views, weapons, True, args.shapes), args.timeout)
     failures = log_failures(log)
     if code != 0:
         failures.append(f"client exit {code}")
@@ -306,7 +308,7 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
     if args.baseline:
         base_save = args.output / f"{map_key}-{shadow}-baseline"
         base_code, _ = run_client(args.baseline, base_save, args.basepath, map_name, cvars,
-                                  capture_script(views, weapons, False), args.timeout)
+                                  capture_script(views, weapons, False, args.shapes), args.timeout)
         if base_code != 0:
             failures.append(f"baseline client exit {base_code}")
         base_shots = base_save / "baseoq4" / "screenshots"
@@ -363,7 +365,17 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
     return {"case": f"{map_key}-{shadow}", "exit": code, "failures": failures, "views": results}
 
 
-def timing_script(views, weapon: str, rounds: int, frames: int) -> list[str]:
+def parse_variant(text: str) -> tuple[str, dict[str, str]]:
+    name, _, settings = text.partition(":")
+    values = dict(item.split("=", 1) for item in settings.split(",") if item)
+    if not re.fullmatch(r"[a-z][a-z0-9]*", name) or name in ("arb2", "modern") or not values:
+        raise argparse.ArgumentTypeError("a variant is NAME:CVAR=VALUE[,CVAR=VALUE...]")
+    return name, values
+
+
+def timing_script(views, weapon: str, rounds: int, frames: int, variants, shapes: int) -> list[str]:
+    # A variant's CVars go back to the values the modern run has.
+    defaults = {name: None for _, values in variants for name in values}
     lines = ["wait 120", "god", "notarget", "noclip", "give all", "wait 10"]
     for view, place in views:
         for gun in (1, 0):
@@ -372,12 +384,15 @@ def timing_script(views, weapon: str, rounds: int, frames: int) -> list[str]:
                 lines.append(place)
             lines += [f"ui_showGun {gun}", f"testWeaponScope {WEAPONS[weapon][0]}", "waitMsec 2500", "g_stopTime 1", "wait 20"]
             for index in range(rounds):
-                for modern in (False, True):
-                    label = f"{view}_gun{gun}_{'modern' if modern else 'arb2'}_{index}"
-                    lines += path_commands(modern) + ["wait 60", "r_rendererMetrics 1", f"wait {frames}",
-                                                      f"echo LITFRAME {label} BEGIN", "rendererBenchmarkCapture",
-                                                      "gfxInfo", f"echo LITFRAME {label} END", "r_rendererMetrics 0", "wait 5"]
-    return lines + path_commands(False) + ["g_stopTime 0", "wait 4", "quit"]
+                for path, values in (("arb2", {}), ("modern", {}), *variants):
+                    label = f"{view}_gun{gun}_{path}_{index}"
+                    # gfxInfo also clears the pass totals the wait accumulated
+                    lines += [f"reset {name}" for name in defaults] + path_commands(path != "arb2", shapes)
+                    lines += [f"{name} {value}" for name, value in values.items()]
+                    lines += ["wait 60", "r_rendererMetrics 1", "wait 8", "gfxInfo", f"wait {frames}",
+                              f"echo LITFRAME {label} BEGIN", "rendererBenchmarkCapture",
+                              "gfxInfo", f"echo LITFRAME {label} END", "r_rendererMetrics 0", "wait 5"]
+    return lines + path_commands(False, shapes) + ["g_stopTime 0", "wait 4", "quit"]
 
 
 def run_timings(args, map_key: str, shadow: str) -> dict[str, object]:
@@ -390,7 +405,7 @@ def run_timings(args, map_key: str, shadow: str) -> dict[str, object]:
     cvars.update(dict(item.split("=", 1) for item in args.set))
     save = args.output / f"timing-{map_key}-{shadow}-{args.height}"
     code, log = run_client(args.binary, save, args.basepath, map_name, cvars,
-                           timing_script(views, weapon, args.rounds, args.frames), args.timeout)
+                           timing_script(views, weapon, args.rounds, args.frames, args.variant, args.shapes), args.timeout)
     failures = log_failures(log)
     if code != 0:
         failures.append(f"client exit {code}")
@@ -398,9 +413,10 @@ def run_timings(args, map_key: str, shadow: str) -> dict[str, object]:
     for view, _ in views:
         for gun in (1, 0):
             row: dict[str, object] = {"view": view, "gun": gun}
-            for path in ("arb2", "modern"):
+            for path in ("arb2", "modern", *(name for name, _ in args.variant)):
                 cpu, gpu, owned = [], [], []
                 parts: dict[str, list[int]] = {}
+                passes: dict[str, list[int]] = {}
                 for index in range(args.rounds):
                     text = section(log, f"{view}_gun{gun}_{path}_{index}")
                     marker = re.search(r"OPENQ4_FRAME_TIMING_V1 ([^\n]*)", text)
@@ -412,23 +428,25 @@ def run_timings(args, map_key: str, shadow: str) -> dict[str, object]:
                     gpu.append(int(values["gpuP50Us"]))
                     state = ownership(text)
                     owned.append(state["executed"] == 1 and state["composed"] == 1)
-                    if path == "modern":
+                    for name, value in re.findall(r"(\w+)=(\d+)", str(state["gpuPasses"])):
+                        passes.setdefault(name, []).append(int(value))
+                    if path != "arb2":
                         for name, value in re.findall(r"(\w+)=(\d+)", str(state["timing"])):
                             parts.setdefault(name, []).append(int(value))
-                        row["decline"] = state["decline"]
                 if cpu:
                     row[path] = {"cpuP50Us": round(statistics.median(cpu)), "gpuP50Us": round(statistics.median(gpu)),
-                                 "cpuRounds": cpu, "gpuRounds": gpu, "owned": all(owned) if path == "modern" else any(owned)}
-                    if parts:
-                        row["parts"] = {name: round(statistics.median(values)) for name, values in parts.items()}
+                                 "cpuRounds": cpu, "gpuRounds": gpu, "owned": any(owned) if path == "arb2" else all(owned),
+                                 "decline": state["decline"],
+                                 "gpuPasses": {name: round(statistics.median(values)) for name, values in passes.items()},
+                                 "cpuParts": {name: round(statistics.median(values)) for name, values in parts.items()}}
             if isinstance(row.get("modern"), dict) and not row["modern"]["owned"]:
-                failures.append(f"{view} gun={gun}: the modern samples were not owned: {row.get('decline')}")
+                failures.append(f"{view} gun={gun}: the modern samples were not owned: {row['modern']['decline']}")
             rows.append(row)
     return {"case": f"timing-{map_key}-{shadow}-{args.width}x{args.height}", "exit": code, "failures": failures, "rows": rows}
 
 
 def run_self_tests(args) -> dict[str, object]:
-    lines = ["wait 60", *path_commands(True), "wait 10"]
+    lines = ["wait 60", *path_commands(True, args.shapes), "wait 10"]
     for name in SELF_TESTS:
         lines += [f"echo LITFRAME {name} BEGIN", name, f"echo LITFRAME {name} END", "wait 3"]
     save = args.output / "self-tests"
@@ -457,11 +475,15 @@ def print_case(result: dict[str, object]) -> None:
               f"rollback={'same' if entry['rollbackIdentical'] else 'DIFFERS'} "
               f"after={'same' if entry['afterIdentical'] else 'DIFFERS'} baseline={entry.get('baselineIdentical', 'not run')}")
     for row in result.get("rows", ()):
-        arb2, modern = row.get("arb2"), row.get("modern")
-        if isinstance(arb2, dict) and isinstance(modern, dict):
-            print(f"  {row['view']:12s} gun={row['gun']} CPU {arb2['cpuP50Us']:6d} -> {modern['cpuP50Us']:6d} us  "
-                  f"GPU {arb2['gpuP50Us']:6d} -> {modern['gpuP50Us']:6d} us  owned={modern['owned']}")
-            print(f"     {row.get('parts')}")
+        print(f"  {row['view']} gun={row['gun']}")
+        for path, sample in row.items():
+            if isinstance(sample, dict):
+                print(f"    {path:10s} CPU {sample['cpuP50Us']:6d} us {sample['cpuRounds']}  GPU {sample['gpuP50Us']:6d} us "
+                      f"{sample['gpuRounds']}  owned={sample['owned']} {sample['decline']}")
+                for label in ("gpuPasses", "cpuParts"):
+                    spent = " ".join(f"{name}={value}" for name, value in sample[label].items() if value)
+                    if spent:
+                        print(f"      {label}: {spent}")
     results = result.get("results", {})
     if results:
         print(f"  {sum(results.values())}/{len(results)} self-tests passed")
@@ -479,12 +501,14 @@ def main() -> int:
     parser.add_argument("--shadows", action="append", choices=sorted(SHADOW_MODES), help="default: unshadowed and shadowmap")
     parser.add_argument("--view", action="append")
     parser.add_argument("--weapon", action="append", choices=sorted(WEAPONS))
+    parser.add_argument("--shapes", type=int, default=SHAPES_ALL, help="r_rendererModernClassicShapes for the modern captures")
     parser.add_argument("--set", action="append", default=[], metavar="CVAR=VALUE")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--max-mean", type=float, default=0.6, help="largest accepted mean channel difference, 0-255")
     parser.add_argument("--gl-debug", action="store_true")
     parser.add_argument("--timings", action="store_true")
+    parser.add_argument("--variant", action="append", default=[], type=parse_variant, metavar="NAME:CVAR=VALUE[,...]")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--frames", type=int, default=240)
     parser.add_argument("--self-tests", action="store_true")
