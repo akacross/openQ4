@@ -12,7 +12,9 @@ each capture: a modern capture that declined is a failure, not a match.
   --timings            measures paired ARB2 / modern CPU and GPU frame times
                        instead of comparing images; --variant adds a modern run
                        with other CVar values to every round.
-  --self-tests         runs the renderer self-tests the path relies on.
+
+The renderer self-tests the path relies on run in renderer_validation_matrix.py,
+which starts each one with the settings it is written for.
 """
 from __future__ import annotations
 
@@ -103,26 +105,6 @@ DEFAULT_WEAPONS = {
     "hub2": ("shotgun", "hyperblaster_fire", "nailgun", "lightninggun_fire"),
     "q4dm1": ("machinegun", "rocketlauncher_fire", "dmg"),
 }
-
-SELF_TESTS = (
-    "rendererTierSelfTest", "rendererTierContractSelfTest", "rendererContextLadderSelfTest",
-    "rendererCompatibilityGatesSelfTest", "rendererBenchmarkSelfTest", "rendererDefaultPromotionSelfTest",
-    "rendererDefaultSafetySelfTest", "rendererUploadSelfTest", "rendererGpuSkinningSelfTest",
-    "rendererContractsSelfTest", "rendererGpuTimerSelfTest", "rendererScenePacketSelfTest",
-    "rendererRenderGraphSelfTest", "rendererRenderGraphResourceSelfTest", "rendererMaterialResourceTableSelfTest",
-    "rendererClassicGuiDomainSelfTest", "rendererClassicCinematicPostDomainSelfTest",
-    "rendererClassicSpecialFrameDomainSelfTest", "rendererClassicWorldAmbientDomainSelfTest",
-    "rendererClassicInteractionDomainSelfTest", "rendererClassicFogBlendDomainSelfTest",
-    "rendererClassicSubviewDomainSelfTest", "rendererClassicDeformDomainSelfTest", "rendererPBRMaterialSelfTest",
-    "rendererGeometryResourceSelfTest", "rendererGLStateCacheSelfTest", "rendererModernGLExecutorSelfTest",
-    "rendererGpuDrivenSelfTest", "rendererVisiblePathSelfTest", "rendererGBufferSelfTest",
-    "rendererPBRVisibleSelfTest", "rendererClusterGridSelfTest", "rendererLightImageAtlasSelfTest",
-    "rendererShadowPlannerSelfTest", "rendererDeferredResolveSelfTest", "rendererForwardPlusSelfTest",
-    "rendererModernVisibleSelfTest", "rendererModernCompatibilitySelfTest", "rendererPassOwnershipSelfTest",
-    "rendererModernVisibilitySelfTest", "rendererLowOverheadSelfTest", "rendererShaderLibrarySelfTest",
-    "rendererModernGLShaderLibrarySelfTest", "rendererModernGLDrawPlanSelfTest", "rendererModernGLSubmitPlanSelfTest",
-)
-
 
 def path_commands(modern: bool, shapes: int) -> list[str]:
     commands = [f"{name} {int(modern)}" for name in MODERN_CVARS]
@@ -445,25 +427,6 @@ def run_timings(args, map_key: str, shadow: str) -> dict[str, object]:
     return {"case": f"timing-{map_key}-{shadow}-{args.width}x{args.height}", "exit": code, "failures": failures, "rows": rows}
 
 
-def run_self_tests(args) -> dict[str, object]:
-    lines = ["wait 60", *path_commands(True, args.shapes), "wait 10"]
-    for name in SELF_TESTS:
-        lines += [f"echo LITFRAME {name} BEGIN", name, f"echo LITFRAME {name} END", "wait 3"]
-    save = args.output / "self-tests"
-    cvars = {**SHADOW_MODES["shadowmap"], "r_customWidth": 960, "r_customHeight": 540,
-             "r_windowWidth": 960, "r_windowHeight": 540}
-    code, log = run_client(args.binary, save, args.basepath, "game/airdefense1", cvars, lines + ["quit"], args.timeout)
-    failures = log_failures(log)
-    if code != 0:
-        failures.append(f"client exit {code}")
-    results = {}
-    for name in SELF_TESTS:
-        results[name] = "passed" in section(log, name).lower()
-        if not results[name]:
-            failures.append(f"{name}: no pass line")
-    return {"case": "self-tests", "exit": code, "failures": failures, "results": results}
-
-
 def print_case(result: dict[str, object]) -> None:
     print(f"== {result['case']}: exit {result['exit']}, {len(result['failures'])} failure(s)")
     for entry in result.get("views", ()):
@@ -484,9 +447,6 @@ def print_case(result: dict[str, object]) -> None:
                     spent = " ".join(f"{name}={value}" for name, value in sample[label].items() if value)
                     if spent:
                         print(f"      {label}: {spent}")
-    results = result.get("results", {})
-    if results:
-        print(f"  {sum(results.values())}/{len(results)} self-tests passed")
     for failure in result["failures"]:
         print(f"  FAIL {failure}")
 
@@ -511,7 +471,6 @@ def main() -> int:
     parser.add_argument("--variant", action="append", default=[], type=parse_variant, metavar="NAME:CVAR=VALUE[,...]")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--frames", type=int, default=240)
-    parser.add_argument("--self-tests", action="store_true")
     parser.add_argument("--timeout", type=int, default=900)
     args = parser.parse_args()
     args.binary = args.binary.resolve()
@@ -519,15 +478,11 @@ def main() -> int:
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
-    if args.self_tests:
-        results.append(run_self_tests(args))
-        print_case(results[-1])
-    else:
-        for map_key in args.map or list(VIEWS):
-            for shadow in args.shadows or ["unshadowed", "shadowmap"]:
-                results.append((run_timings if args.timings else run_images)(args, map_key, shadow))
-                print_case(results[-1])
-                sys.stdout.flush()
+    for map_key in args.map or list(VIEWS):
+        for shadow in args.shadows or ("unshadowed", "shadowmap"):
+            results.append((run_timings if args.timings else run_images)(args, map_key, shadow))
+            print_case(results[-1])
+            sys.stdout.flush()
     (args.output / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
     failed = sum(len(result["failures"]) for result in results)
     print(f"{len(results)} case(s), {failed} failure(s); {args.output / 'results.json'}")
