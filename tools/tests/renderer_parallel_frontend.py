@@ -12,12 +12,12 @@ writable files under .tmp/, and checks in each mode:
           forced on, play the same fixed-step game and stop its time at the
           same moments, where every interaction is made anew. The draw lists of
           those views, with their geometry and order, the front end's counters
-          and the captures must be the same, bit for bit. The game itself has
-          a few inputs from the wall clock: effects draw their random seeds
-          from it and are off here, and a weapon's screen starts its pulse a
-          tic sooner or later, so two processes of one kind can already
-          differ. The pair is therefore repeated, up to --tries times, until
-          each moment has been seen the same with and without jobs.
+          and the captures must be the same, bit for bit. Effects and the
+          game's own jobs are off, so that the renderer sees one game (see
+          SAME_GAME). A weapon's screen still starts its pulse a tic sooner or
+          later, by the wall clock, so two processes of one kind can already
+          differ: the pair is repeated, up to --tries times, until each moment
+          has been seen the same with and without jobs.
   horde   A dedicated Horde server (mp_horde_smoke.py) and one client. Network
           play cannot be stopped, so the client works out every shared result
           again on the main thread and compares it.
@@ -61,6 +61,12 @@ STATUS = re.compile(r"frontEndPrep (\w+): (.*)")
 FORCED = ("r_parallelFrontEnd 1", "r_parallelFrontEndStages 3", "r_parallelFrontEndMinCost 0",
           "r_parallelFrontEndVerify 1", "bse_parallelMinCost 0")
 SERIAL = ("r_parallelFrontEnd 0", "bse_parallelMinCost 100000")
+
+# What makes one process's game differ from the next one's, apart from the
+# renderer: effects and interpolation follow the wall clock, and the game's own
+# waves (animation, perception, physics) move monsters slightly differently.
+SAME_GAME = {"bse_enabled": 0, "g_presentationInterpolation": 0, "g_parallelAnimPose": 0,
+             "g_parallelPerception": 0, "g_parallelPhysics": 0}
 
 
 def combat_wave() -> list[str]:
@@ -283,8 +289,7 @@ def mode_jobs(options: argparse.Namespace) -> tuple[dict, list[str]]:
         map_name, script, shots = jobs_script(options, FORCED if enable else SERIAL)
         name = f"jobs-{tag(options)}-{'jobs' if enable else 'serial'}{len(seen[enable]) + 1}"
         game, text, more = run_client(options, options.binary, name, map_name, script,
-                                      {"jobs_enable": enable, "bse_enabled": 0, "r_stableViewOrder": 1,
-                                       "g_presentationInterpolation": 0})
+                                      {"jobs_enable": enable, "r_stableViewOrder": 1, **SAME_GAME})
         failures += more
         if enable:
             status, more = check_status(name, text, ("interactions", "surfaces") if options.need_surfaces else ("interactions",))
