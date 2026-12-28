@@ -44,6 +44,8 @@ ROOT = Path(__file__).resolve().parents[2]
 POSES = {
     **ao.POSES,
     'airdefense1': ('game/airdefense1', None),
+    # A stock wall mirror: its subview declines the buffer by name.
+    'medlabs-mirror': ('game/medlabs', (-1792, -6600, -2136, 0, 270, 0)),
 }
 QUALITY, ULTRA = ao.QUALITY, ao.ULTRA
 OFF = {'r_surfaceBuffer': '0', 'r_gtaoTemporal': '0', 'r_gtaoDepthMips': '1', 'r_gtaoBentNormals': '1',
@@ -209,7 +211,10 @@ def digest(result: dict, name: str) -> str | None:
 def run_identity(args, backend: str, pose_name: str) -> dict:
     pose = POSES[pose_name][1]
     body = captures(IDENTITY_CASES, pose, 12)
-    result = launch(args, args.runtime_root, backend, pose_name, f'identity-{backend}-{pose_name}', body)
+    # No delay in real time: with a fixed tic every launch then stops the game
+    # in the same frame.
+    still = {'g_autoExecAfterMapLoadDelayMs': '0'}
+    result = launch(args, args.runtime_root, backend, pose_name, f'identity-{backend}-{pose_name}', body, still)
     failures = list(result['failures'])
     hashes = {name: digest(result, name) for name, _, _ in IDENTITY_CASES}
     failures += [f'missing capture {name}' for name, value in hashes.items() if value is None]
@@ -222,11 +227,16 @@ def run_identity(args, backend: str, pose_name: str) -> dict:
         # The unmodified runtime has no surface buffer: skip its capture and command.
         plain = [(name, {k: v for k, v in settings.items() if k not in OFF}, shifted)
                  for name, settings, shifted in IDENTITY_CASES if name != 'on-lit']
-        baseline = launch(args, args.baseline_root, backend, pose_name, f'identity-{backend}-{pose_name}-baseline',
-                          [line for line in captures(plain, pose, 12) if line != 'surfaceBufferInfo'])
-        failures += baseline['failures']
+        # Twice: a scene that differs between two launches of one runtime says
+        # nothing about the other runtime.
+        baseline, control = (launch(args, args.baseline_root, backend, pose_name, f'identity-{backend}-{pose_name}-{label}',
+                                    [line for line in captures(plain, pose, 12) if line != 'surfaceBufferInfo'], still)
+                             for label in ('baseline', 'control'))
+        failures += baseline['failures'] + control['failures']
         for name, _, _ in plain:
-            if digest(baseline, name) != hashes[name]:
+            if digest(baseline, name) != digest(control, name):
+                failures.append(f'{name}: the unmodified runtime differs from itself, so the scene is not still')
+            elif digest(baseline, name) != hashes[name]:
                 before, after = load(baseline, name, 'RGB'), load(result, name, 'RGB')
                 detail = 'missing' if before is None or after is None else \
                     f'{int((before != after).any(axis=2).sum())} pixels, up to {int(np.abs(before - after).max())} levels'

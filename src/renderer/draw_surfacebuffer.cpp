@@ -68,7 +68,6 @@ static const char *const rbOcclusionUniformNames[] = {
 };
 static_assert( sizeof( rbSurfaceUniformNames ) / sizeof( rbSurfaceUniformNames[0] ) * 16 == sizeof( surfaceBlock_t ), "one name per row of the surface block" );
 static_assert( sizeof( rbOcclusionUniformNames ) / sizeof( rbOcclusionUniformNames[0] ) * 16 == sizeof( occlusionBlock_t ), "one name per row of the occlusion block" );
-static const int RB_OCCLUSION_FILTER_INFO = 7;
 
 // Texture units of surface_ao.fs, by sampler.
 enum rbOcclusionUnit_t {
