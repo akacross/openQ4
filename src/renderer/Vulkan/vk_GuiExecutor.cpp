@@ -75,6 +75,7 @@
 #include "../RendererContracts.h"
 #include "../RendererMetrics.h"
 #include "../ScenePackets.h"
+#include "../VolumetricLighting.h"
 #include "vk_Image.h"
 #include "vk_ProbeSource.h"
 // vk_ShadowMap.h: VK_ShadowMap_Shutdown + the point cube pool size the
@@ -451,6 +452,7 @@ enum vkSpecialPipelineKind_t {
 	VK_SPECIAL_PBR_BLEND_INTERACTION,
 	VK_SPECIAL_PBR_BLEND_SHADOW_INTERACTION,
 	VK_SPECIAL_PBR_BLEND_POINT_SHADOW_INTERACTION,
+	VK_SPECIAL_VOLUMETRIC_POINT_SPLIT,
 	VK_SPECIAL_POINT_SPLIT_INTERACTION,
 	VK_SPECIAL_PBR_BLEND_POINT_SPLIT_INTERACTION,
 	VK_SPECIAL_PBR_BLEND_PROBE_ENVIRONMENT,
@@ -4764,10 +4766,10 @@ vertex input, additive, on the shadow interaction layout so set 7 carries
 the light's shadow map and its march block.
 ====================
 */
-VkPipeline VK_Exec_VolumetricShadowPipeline( bool pointLight, VkShaderModule vertModule,
+VkPipeline VK_Exec_VolumetricShadowPipeline( volumetricShadowKind_t shadowKind, VkShaderModule vertModule,
 		VkShaderModule fragModule ) {
-	const vkSpecialPipelineKind_t kind = pointLight
-		? VK_SPECIAL_VOLUMETRIC_POINT : VK_SPECIAL_VOLUMETRIC_PROJECTED;
+	const vkSpecialPipelineKind_t kind = shadowKind == VOLUMETRIC_SHADOW_POINT_SPLIT ? VK_SPECIAL_VOLUMETRIC_POINT_SPLIT
+		: shadowKind == VOLUMETRIC_SHADOW_POINT ? VK_SPECIAL_VOLUMETRIC_POINT : VK_SPECIAL_VOLUMETRIC_PROJECTED;
 	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
 	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target );
 	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }

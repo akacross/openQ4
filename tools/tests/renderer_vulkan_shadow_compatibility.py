@@ -22,6 +22,47 @@ def read(relative_path: str) -> str:
     return (ROOT / relative_path).read_text(encoding="utf-8")
 
 
+def read_point_receiver() -> str:
+    """The ordinary point receiver: its source with the four lookup macros
+    written out. The split variant (r_shadowMapPointSplit) defines them
+    otherwise and is compiled to modules of its own."""
+    source = read("src/renderer/Vulkan/shaders/interaction_shadow_point.frag")
+    _, _, rest = source.partition("#define POINT_SHADOW_TEXEL_BIAS gPointShadowTexelDepthBias\n#else\n")
+    definitions = rest.partition("#endif\n")[0]
+    expected = {
+        "POINT_SHADOW_COMPARE(direction, compareDepth)": "texture(shadowCompareMap, vec4(direction, compareDepth))",
+        "POINT_SHADOW_GATHER(direction)": "textureGather(shadowRawMap, direction, 0)",
+        "POINT_SHADOW_TEXEL_SCALE": "shadow.filterParams.w",
+        "POINT_SHADOW_TEXEL_BIAS": "shadow.biasParams.z",
+    }
+    if definitions != "".join(f"#define {name} {value}\n" for name, value in expected.items()):
+        raise AssertionError(f"the ordinary point receiver's lookups changed: {definitions!r}")
+    head, tail = source.replace("\r\n", "\n").split(definitions)
+
+    def arguments(text: str, start: int) -> tuple[list[str], int]:
+        depth, parts, begin = 0, [], start + 1
+        for index in range(start, len(text)):
+            if text[index] in "([":
+                depth += 1
+            elif text[index] in ")]":
+                depth -= 1
+                if depth == 0:
+                    return [*parts, text[begin:index].strip()], index + 1
+            elif text[index] == "," and depth == 1:
+                parts.append(text[begin:index].strip())
+                begin = index + 1
+        raise AssertionError("unbalanced point receiver lookup")
+
+    for name, form in (("POINT_SHADOW_COMPARE", "texture(shadowCompareMap, vec4({0}, {1}))"),
+                       ("POINT_SHADOW_GATHER", "textureGather(shadowRawMap, {0}, 0)")):
+        while (at := tail.find(name + "(")) >= 0:
+            values, end = arguments(tail, at + len(name))
+            tail = tail[:at] + form.format(*values) + tail[end:]
+    for name in ("POINT_SHADOW_TEXEL_SCALE", "POINT_SHADOW_TEXEL_BIAS"):
+        tail = tail.replace(name, expected[name])
+    return head + tail
+
+
 def compact(value: str) -> str:
     """Ignore indentation and line wrapping while retaining source semantics."""
     return " ".join(value.split())
@@ -2108,7 +2149,7 @@ def validate_shadow_descriptor_abi() -> None:
     )
 
     projected_shader = read("src/renderer/Vulkan/shaders/interaction_shadow.frag")
-    point_shader = read("src/renderer/Vulkan/shaders/interaction_shadow_point.frag")
+    point_shader = read_point_receiver()
     for shader, sampler_type, raw_type, context in (
         (projected_shader, "sampler2DShadow", "sampler2D", "projected shadow receiver"),
         (point_shader, "samplerCubeShadow", "samplerCube", "point shadow receiver"),
@@ -2711,7 +2752,7 @@ def validate_shadow_filtering_contract() -> None:
         "the derivative gates follow the count the cascade selection clamps to",
     )
 
-    point = read("src/renderer/Vulkan/shaders/interaction_shadow_point.frag")
+    point = read_point_receiver()
     point_compare = braced_body(
         point,
         "float PointShadowCompareDepth(",
@@ -7211,6 +7252,25 @@ def validate_dynamic_caster_composition_contract() -> None:
         ),
         "a composed pass samples a scratch cube and keeps its entry as the static source",
     )
+    # r_shadowMapPointSplit: a movers cube beside the resident one, and the
+    # composed copy whenever that cannot be had.
+    dynamic_claim = braced_body(
+        shadow_map,
+        "static bool VK_ShadowMap_ClaimPointDynamicTarget(",
+        "live point caster target claim",
+    )
+    require_order(
+        dynamic_claim,
+        (
+            "VK_ShadowMap_PointSplitReason( vLight );",
+            "VK_Exec_PointShadowSplitSet(",
+            "pass.splitMovers = true;",
+            "reason = POINT_SHADOW_SPLIT_RESOURCES;",
+            "vkShadow.pointSplitDeclines[ reason ]++;",
+            "return VK_ShadowMap_ClaimPointComposeTarget( pass, frameSlot, staticSize );",
+        ),
+        "a light the split does not take is composed, by a counted reason",
+    )
     allocate_point = braced_body(
         shadow_map,
         "static bool VK_ShadowMap_AllocatePointPass(",
@@ -7225,13 +7285,13 @@ def validate_dynamic_caster_composition_contract() -> None:
             "pass.cacheHit = true;",
             """if ( composeDynamic
                 && ( cache.size != cache.cube.faceSize
-                    || !VK_ShadowMap_ClaimPointComposeTarget( pass,
-                            frameSlot, cache.size ) ) ) {""",
+                    || !VK_ShadowMap_ClaimPointDynamicTarget( light.vLight,
+                            receiverPass, pass, frameSlot, cache.size ) ) ) {""",
             "VK_ShadowMap_CancelScheduledPass( schedule, true );",
             "pass.cacheUpdate = true;",
             """if ( !composeDynamic
-                || VK_ShadowMap_ClaimPointComposeTarget( pass,
-                        frameSlot, light.tileSize ) ) {""",
+                || VK_ShadowMap_ClaimPointDynamicTarget( light.vLight, receiverPass,
+                        pass, frameSlot, light.tileSize ) ) {""",
             "VK_ShadowMap_CancelScheduledPass( schedule, true );",
         ),
         "cached point passes with live casters claim a composed target or fail whole",
@@ -7274,13 +7334,21 @@ def validate_dynamic_caster_composition_contract() -> None:
             """if ( pass.cacheHit && !composePass ) {
                 continue;
             }""",
-            "const bool renderCube = !pass.cacheHit && !pass.sharesStatic;",
+            "const bool updateCube = !pass.cacheHit && !pass.sharesStatic;",
+            "const bool renderCube = updateCube && pass.keptFaces == 0;",
+            # an update that kept faces touches the others alone ...
+            "VK_ShadowMap_PointFaceBarrier( cmd, cube->image, dirtyFaces, true );",
+            "VK_ShadowMap_PointFaceBarrier( cmd, cube->image, dirtyFaces, false );",
             # the static chains alone are published ...
             """drawCubeFaces( *cube, VK_ATTACHMENT_LOAD_OP_CLEAR,
                 composePass ? VK_SHADOW_CHAINS_STATIC_ONLY
                     : VK_SHADOW_CHAINS_ALL );""",
-            "if ( composePass && pass.valid ) {",
-            # ... copied whole to the scratch cube (both pre-copy
+            # ... and, split, left where they are beside the movers cube ...
+            "if ( composePass && pass.valid && pass.splitMovers ) {",
+            """drawCubeFaces( *composeTarget, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                VK_SHADOW_CHAINS_DYNAMIC_ONLY );""",
+            "} else if ( composePass && pass.valid ) {",
+            # ... or copied whole to the scratch cube (both pre-copy
             # transitions in one batch, flushed before the copy) ...
             "const VkImageMemoryBarrier2 preCopyBarriers[ 2 ] = {",
             "VK_ShadowMap_MakeImageBarrier( cube->image, 6,",
@@ -7473,7 +7541,7 @@ def validate_shadow_debug_mode_contract() -> None:
     sampling, and every debug branch is gated behind an explicit mode test.
     """
     projected = read("src/renderer/Vulkan/shaders/interaction_shadow.frag")
-    point = read("src/renderer/Vulkan/shaders/interaction_shadow_point.frag")
+    point = read_point_receiver()
     interactions = read("src/renderer/Vulkan/vk_Interactions.cpp")
     shadow_map = read("src/renderer/Vulkan/vk_ShadowMap.cpp")
 
@@ -8955,7 +9023,7 @@ def validate_translucent_moment_contract() -> None:
     resolve = read("src/renderer/Vulkan/shaders/shadow_moment_resolve.glsl")
     require_compact(resolve, "return exp(-min(tau * max(params.x, 0.0), 16.0));", "GL moment resolve")
     projected = read("src/renderer/Vulkan/shaders/interaction_shadow.frag")
-    point = read("src/renderer/Vulkan/shaders/interaction_shadow_point.frag")
+    point = read_point_receiver()
     require(projected, "layout(set = 7, binding = 5) uniform sampler2D shadowMomentMapB;", "projected moments")
     require_order(projected, ("translucentVis = SampleTranslucentShadow();", "light *= directVis * translucentVis;"),
                   "projected classic receiver")
@@ -9091,11 +9159,25 @@ def validate_point_cache_parity_and_receiver_cost_contract() -> None:
         gl_run_pass,
         (
             "schedule.pointEntry != NULL && RB_ShadowMapPointComposeAvailable()",
-            "SHADOWMAP_RENDER_COMPOSE_DYNAMIC, schedule.pointEntry );",
+            "RB_ShadowMapDrawPointMovers( vLight, schedule.pointEntry,",
             "composePlanned ? SHADOWMAP_RENDER_STATIC_ONLY : SHADOWMAP_RENDER_FULL;",
-            "SHADOWMAP_RENDER_COMPOSE_DYNAMIC, schedule.pointEntry );",
+            "RB_ShadowMapDrawPointMovers( vLight, schedule.pointEntry,",
         ),
         "GL point compose scheduling",
+    )
+    gl_movers = braced_body(gl, "static bool RB_ShadowMapDrawPointMovers(", "GL live point casters")
+    require_order(
+        gl_movers,
+        (
+            "RB_PointShadowMapSplitReason( vLight, interactions );",
+            "SHADOWMAP_RENDER_MOVERS_ONLY, NULL, moversSize )",
+            "RB_ShadowMapSelectPointCacheEntry( entry );",
+            "reason = POINT_SHADOW_SPLIT_RESOURCES;",
+            "g_shadowMapStats.pointSplitDeclines[reason]++;",
+            "RB_ShadowMapSelectPointScratchResources( entry->size );",
+            "SHADOWMAP_RENDER_COMPOSE_DYNAMIC, entry );",
+        ),
+        "GL live point casters: a movers cube, or the composed copy by a counted reason",
     )
     gl_pass_kind = braced_body(gl, "static shadowMapPassKind_t RB_ShadowMapCachePassKind(",
         "GL cache ownership identity")
@@ -9241,7 +9323,7 @@ def validate_point_cache_parity_and_receiver_cost_contract() -> None:
     # and the default nine taps as one pass over a four-by-four texel block.
     gl_point = read("content/baseoq4/pak0/glprogs/shadow_point_interaction.fs")
     gl_projected = read("content/baseoq4/pak0/glprogs/shadow_interaction.fs")
-    vk_point = read("src/renderer/Vulkan/shaders/interaction_shadow_point.frag")
+    vk_point = read_point_receiver()
     vk_projected = read("src/renderer/Vulkan/shaders/interaction_shadow.frag")
     require_order(
         gl_point,
@@ -10065,7 +10147,7 @@ def validate_depth_only_point_cube_contract() -> None:
     require_order(
         render,
         (
-            "g_pointShadowMapRenderTexture->MakeCurrent( 0 );",
+            "g_pointShadowMapRenderTexture->MakeCurrent( firstFace );",
             "if ( g_pointShadowMapRenderTexture->IsKnownIncomplete() ) {",
             "if ( g_pointShadowMapRenderTexture->GetNumColorImages() == 0 ) {",
             "RB_PointShadowMapDisableDepthOnlyForGeneration();",
@@ -11161,7 +11243,8 @@ def validate_shared_static_cube_contract() -> None:
             "pass.cacheHit = owner.cacheHit;",
             "pass.cacheEntry = owner.cacheEntry;",
             "pass.cacheSignature = owner.cacheSignature;",
-            "if ( !VK_ShadowMap_ClaimPointComposeTarget( pass, frameSlot, light.tileSize ) ) {",
+            """if ( !VK_ShadowMap_ClaimPointDynamicTarget( light.vLight,
+                VK_SHADOW_RECEIVER_GLOBAL, pass, frameSlot, light.tileSize ) ) {""",
             "return false;",
             "return true;",
         ),
@@ -11270,7 +11353,7 @@ def validate_shared_static_cube_contract() -> None:
         "a sharing projected pass is restored before its light's in-place entry is settled",
     )
     # It renders no static face: the LOCAL pass left the cube rendered or resident.
-    require(vk, "const bool renderCube = !pass.cacheHit && !pass.sharesStatic;",
+    require(vk, "const bool updateCube = !pass.cacheHit && !pass.sharesStatic;",
             "a sharing pass does not render the resident cube again")
     invalidate = braced_body(vk, "static void VK_ShadowMap_InvalidatePassResource(", "pass invalidation")
     require_order(
@@ -12171,8 +12254,9 @@ def validate_layered_point_cube_contract() -> None:
         render,
         """const bool layered =
             pointCasterLayeredPipeline != VK_NULL_HANDLE
-            && target.layeredView != VK_NULL_HANDLE;""",
-        "a cube without a layered view is drawn face by face",
+            && target.layeredView != VK_NULL_HANDLE
+            && faceMask == POINT_SHADOW_ALL_FACES;""",
+        "a cube without a layered view, or with faces to keep, is drawn face by face",
     )
     require_order(
         render,
@@ -12296,7 +12380,7 @@ def validate_adaptive_resolution_and_vram_budget_contract() -> None:
     gl_proj = read("content/baseoq4/pak0/glprogs/shadow_interaction.fs")
     gl_point = read("content/baseoq4/pak0/glprogs/shadow_point_interaction.fs")
     vk_proj = read("src/renderer/Vulkan/shaders/interaction_shadow.frag")
-    vk_point = read("src/renderer/Vulkan/shaders/interaction_shadow_point.frag")
+    vk_point = read_point_receiver()
 
     for cvar in (
         'idCVar r_shadowMapAdaptiveResolution( "r_shadowMapAdaptiveResolution", "0"',

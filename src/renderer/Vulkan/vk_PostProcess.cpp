@@ -5670,7 +5670,7 @@ bool VK_PostProcess_DrawDebugView( const viewDef_t *viewDef, int mode ) {
 VkPipelineLayout VK_Exec_ShadowInteractionPipelineLayout( void );
 VkDescriptorSet VK_Exec_ShadowDescriptorSet( void );
 int VK_Exec_ShadowUniformAlloc( const void *data, int bytes );
-VkPipeline VK_Exec_VolumetricShadowPipeline( bool pointLight, VkShaderModule vertModule,
+VkPipeline VK_Exec_VolumetricShadowPipeline( volumetricShadowKind_t shadowKind, VkShaderModule vertModule,
 	VkShaderModule fragModule );
 
 // Shared 128-byte push constant block of the interaction/shadow layouts.
@@ -5712,7 +5712,7 @@ typedef struct vkVolumetricShadowBlock_s {
 	float	splitDepths[ 4 ];
 	float	depthBias[ 4 ];
 	float	info[ 4 ];			// cascade count, union flag, union uv offset
-	float	point[ 4 ];			// far, bias
+	float	point[ 4 ];			// far, bias, bias against the movers cube
 	float	pointOrigin[ 4 ];
 } vkVolumetricShadowBlock_t;
 
@@ -5734,6 +5734,7 @@ enum {
 	VK_VOLUMETRIC_MODULE_UNSHADOWED,
 	VK_VOLUMETRIC_MODULE_PROJECTED,
 	VK_VOLUMETRIC_MODULE_POINT,
+	VK_VOLUMETRIC_MODULE_POINT_SPLIT,
 	VK_VOLUMETRIC_MODULE_COMPOSITE,
 	VK_VOLUMETRIC_MODULE_COUNT
 };
@@ -5742,6 +5743,7 @@ static const vkPostModuleSource_t vkVolumetricModuleSources[ VK_VOLUMETRIC_MODUL
 	{ vk_volumetric_inject_frag_spv, vk_volumetric_inject_frag_spv_size, "volumetric march fragment" },
 	{ vk_volumetric_inject_projected_frag_spv, vk_volumetric_inject_projected_frag_spv_size, "volumetric projected-shadow march fragment" },
 	{ vk_volumetric_inject_point_frag_spv, vk_volumetric_inject_point_frag_spv_size, "volumetric point-shadow march fragment" },
+	{ vk_volumetric_inject_point_split_frag_spv, vk_volumetric_inject_point_split_frag_spv_size, "volumetric split point-shadow march fragment" },
 	{ vk_volumetric_composite_frag_spv, vk_volumetric_composite_frag_spv_size, "volumetric composite fragment" }
 };
 
@@ -5925,6 +5927,11 @@ static bool VK_Post_VolumetricShadow( const viewDef_t *viewDef, const viewLight_
 		block.pointOrigin[ 1 ] = lightState->pointLightOrigin[ 1 ];
 		block.pointOrigin[ 2 ] = lightState->pointLightOrigin[ 2 ];
 		block.pointOrigin[ 3 ] = 1.0f;
+		if ( pass->splitMovers ) {
+			kind = VOLUMETRIC_SHADOW_POINT_SPLIT;
+			block.point[ 2 ] = Max( Max( lightState->constantBias, 0.0f ),
+				R_ShadowMapPointReceiverSettings( lightState->pointFar, pass->moversSize ).texelBiasScale / pass->moversSize );
+		}
 		return true;
 	}
 	const vkShadowPassState_t *pass = global != NULL ? global : local;
@@ -6010,13 +6017,15 @@ static bool VK_Post_VolumetricDrawLight( const viewLight_t *vLight, const volume
 		pipeline = VK_RayTracing_VolumetricPipeline( vkPost.fullscreenVert );
 	} else {
 		const int module = kind == VOLUMETRIC_SHADOW_PROJECTED ? VK_VOLUMETRIC_MODULE_PROJECTED
-			: ( kind == VOLUMETRIC_SHADOW_POINT ? VK_VOLUMETRIC_MODULE_POINT : VK_VOLUMETRIC_MODULE_UNSHADOWED );
+			: kind == VOLUMETRIC_SHADOW_POINT ? VK_VOLUMETRIC_MODULE_POINT
+			: kind == VOLUMETRIC_SHADOW_POINT_SPLIT ? VK_VOLUMETRIC_MODULE_POINT_SPLIT
+			: VK_VOLUMETRIC_MODULE_UNSHADOWED;
 		const VkShaderModule fragModule = VK_Post_VolumetricModule( module );
 		pipeline = fragModule == VK_NULL_HANDLE ? VK_NULL_HANDLE
 			: ( kind == VOLUMETRIC_SHADOW_NONE
 				? VK_Exec_PostPipeline( VK_POST_VOLUMETRIC_INJECT, vkPost.fullscreenVert, fragModule,
 					GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE )
-				: VK_Exec_VolumetricShadowPipeline( kind == VOLUMETRIC_SHADOW_POINT, vkPost.fullscreenVert, fragModule ) );
+				: VK_Exec_VolumetricShadowPipeline( kind, vkPost.fullscreenVert, fragModule ) );
 	}
 	const VkDescriptorSet falloffSet = VK_Post_Descriptor( record.falloffImage );
 	if ( cmd == VK_NULL_HANDLE || pipeline == VK_NULL_HANDLE

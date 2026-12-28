@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""REN-20 / REN-21: two-cube point shadows and per-face cube refreshes, live.
+
+Runs the staged client on stock maps with isolated settings, a hidden window
+and engine screenshots; no input is synthesized. Cases:
+
+  split     r_shadowMapPointSplit 0/1 and tiers 0-2 against a fresh render of
+            every caster, with a door, a character, a projectile and a
+            noSelfShadow crate moving through one lamp's cube, in every point
+            filter mode, layered and not, with hardware compare off, and under
+            each condition that must fall back to the composed copy.
+  faces     r_shadowMapPointFaceCache against fresh six-face renders as static
+            casters arrive, cross faces, leave one and are removed.
+  lifetime  both options across resize, vid_restart, a map change and, on
+            Vulkan, each render-thread mode.
+  baseline  defaults against another runtime (--baseline), byte for byte.
+  timing    GPU cost of the copy and of the split, and of six faces and of the
+            dirty ones, A-B-A in one session. Needs a quiet machine.
+
+The movers wear a perforated material with r_shadowMapStaticCutouts 0, which
+keeps a caster live while the simulation is frozen: a paused pose can then be
+drawn by each path in turn and the images compared.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+MAP = "airdefense2"
+VIEW = "-1000 1568 84 0 -90 0"
+LAMP = "168"  # 'lights/round' in the airdefense2 corridor, cube centre (-1000 1504 136)
+LIVE = "textures/terminal/square_hole"
+CRATE = "models/mapobjects/strogg/crates/crate1_small.lwo"
+DOOR = "models/mapobjects/strogg/doors/generic/prison/door_{}.lwo"
+FAILURES = ("VUID-", "Validation Error", "GL_INVALID_", "GL error", "glGetError", "Unknown command",
+            "result=render-fail", "result=mask-fail", "required shadow resource unavailable",
+            "shader compile", "program link", "self-test failed", "self-test FAILED",
+            "Couldn't load", "screenshot: bad dimensions", "ERROR:")
+REPORT = re.compile(
+    r"(?:SM|Vulkan shadow) point cubes: split=(\d) tier=(\d) faceCache=(\d) splitPasses=(\d+) moverFaces=(\d+) "
+    r"staticCopies=(\d+) declined=(\S+) faceRefreshes=(\d+) facesRendered=(\d+) facesKept=(\d+)")
+FIELDS = ("split", "tier", "faceCache", "splitPasses", "moverFaces", "staticCopies", "declined",
+          "faceRefreshes", "facesRendered", "facesKept")
+
+
+def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: dict | None = None,
+               validation: int = 1, size: tuple[int, int] = (960, 540), timeout: int = 240,
+               map_name: str = MAP, next_map_lines: list[str] | None = None) -> tuple[int | str, str]:
+    if save.exists():
+        shutil.rmtree(save)
+    game = save / "baseoq4"
+    game.mkdir(parents=True)
+    (game / "pointsplit.cfg").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if next_map_lines:
+        (game / "pointsplit2.cfg").write_text("\n".join(next_map_lines) + "\n", encoding="utf-8")
+    values = {
+        "fs_savepath": save, "fs_devpath": save, "fs_game": "baseoq4", "logFile": 2,
+        "logFileName": "logs/pointsplit.log", "developer": 1, "com_allowConsole": 1,
+        "win_allowMultipleInstances" if os.name == "nt" else "sys_allowMultipleInstances": 1,
+        "com_skipLoadingContinue": 1, "com_loadingContinueAutoAdvance": 1, "g_autoSkipCinematics": 1,
+        "g_autoExecAfterMapLoad": "pointsplit.cfg", "g_autoExecAfterMapLoadDelayMs": 500,
+        "r_renderApi": api, "r_vkValidation": validation, "r_ignoreGLErrors": 0, "r_hiddenWindow": 1,
+        "r_fullscreen": 0, "r_fullscreenDesktop": 0, "r_borderless": 0, "r_borderlessDefaultMigrated": 1,
+        "r_mode": -1, "r_customWidth": size[0], "r_customHeight": size[1],
+        "r_windowWidth": size[0], "r_windowHeight": size[1], "r_multiSamples": 0, "r_temporalAA": 0,
+        "r_swapInterval": 0, "com_maxfps": 120, "in_mouse": 0, "in_nograb": 1, "s_noSound": 1,
+        "s_constantAmplitude": 1, "sv_cheats": 1, "ui_retained": 1, "ui_autoJoin": 0,
+        "r_shadows": 1, "r_useShadowMap": 1, "r_shadowMapPointLights": 1, "r_shadowMapStaticCache": 1, "r_shadowMapPointSize": 512,
+        "r_shadowMapReport": 1, "r_shadowMapReportInterval": 1, "r_rendererGpuTimers": 1,
+    }
+    values.update(cvars or {})
+    args = [str(binary)]
+    for name, value in values.items():
+        args += ["+set", name, str(value)]
+    args += ["+devmap", f"game/{map_name}"]
+    with (save / "stdout.txt").open("w") as out:
+        process = subprocess.Popen(args, cwd=str(binary.parent), stdout=out, stderr=subprocess.STDOUT,
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        try:
+            code: int | str = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            code = "timeout"
+    log = save / "baseoq4" / "logs" / "pointsplit.log"
+    text = re.sub(r"\^\d", "", log.read_text(errors="replace")) if log.is_file() else ""
+    return code, text
+
+
+def log_problems(code: int | str, text: str) -> list[str]:
+    problems = [] if code == 0 else [f"exit code {code}"]
+    return problems + [line.strip()[:200] for line in text.splitlines() if any(t in line for t in FAILURES)][:6]
+
+
+def reports(text: str) -> list[dict]:
+    rows = []
+    for match in REPORT.finditer(text):
+        rows.append({name: value if name == "declined" else int(value)
+                     for name, value in zip(FIELDS, match.groups())})
+    return rows
+
+
+def between(text: str, label: str) -> str:
+    # echo ends its line with a space
+    match = re.search(rf"PSPLIT_BEGIN_{label} *\n(.*?)PSPLIT_END_{label} *\n", text, re.S)
+    return match.group(1) if match else ""
+
+
+def section(text: str, label: str) -> list[dict]:
+    """The reports between a capture's settings taking effect and its image."""
+    return reports(between(text, label))
+
+
+def image(save: Path, label: str):
+    from PIL import Image
+    return Image.open(save / "baseoq4" / "screenshots" / f"{label}.tga").convert("RGB")
+
+
+def digest(save: Path, label: str) -> str:
+    path = save / "baseoq4" / "screenshots" / f"{label}.tga"
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else f"missing {label}"
+
+
+def difference(a, b, visible: int = 8) -> dict:
+    from PIL import ImageChops, ImageStat
+    delta = ImageChops.difference(a, b)
+    r, g, b_ = delta.split()
+    peak = ImageChops.lighter(ImageChops.lighter(r, g), b_)
+    counts = peak.histogram()
+    total = a.width * a.height
+    return {"mae": round(sum(ImageStat.Stat(delta).mean) / 3, 5),
+            "changed": round(1 - counts[0] / total, 6),
+            "visible": round(sum(counts[visible:]) / total, 6),
+            "max": max(i for i, n in enumerate(counts) if n)}
+
+
+class Script:
+    def __init__(self) -> None:
+        self.lines = ["god", "notarget", "ui_showGun 0", "g_showHud 0", "noclip", "wait 20",
+                      f"setviewpos {VIEW}", "g_renderFastNoPost 1", "g_renderFastNoPostDirect 1",
+                      "com_fixedTic 1", "testFlashlight 0",
+                      # the first-run preset may turn these on; the cases set what they need
+                      "r_rendererFroxelVolumetrics 0", "r_shadowMapAdaptiveResolution 0",
+                      "r_shadowMapTranslucentMoments 0", "r_shadowMapPointFilterMode 0"]
+        self.labels: list[str] = []
+
+    def add(self, *lines: str) -> None:
+        self.lines += lines
+
+    def capture(self, label: str, *settings: str, settle: int = 12) -> None:
+        self.add(*settings, "wait 3", f"echo PSPLIT_BEGIN_{label}", f"wait {settle}",
+                 f"echo PSPLIT_END_{label}", f"screenshot screenshots/{label}.tga", "wait 3")
+        self.labels.append(label)
+
+    def finish(self) -> list[str]:
+        return self.lines + ["wait 5", "quit"]
+
+
+def mover_scene(script: Script) -> None:
+    live = f"shader {LIVE}"
+    script.add("r_shadowMapStaticCutouts 0", f"r_singleLight {LAMP}", "g_stopTime 0")
+    for side, movedir in (("left", 0), ("right", 180)):
+        script.add(f"spawn func_door name split_door_{side} model {DOOR.format(side)} "
+                   f'origin "-1000 1380 32" angle 90 movedir {movedir} team split_door wait -1 no_touch 1 '
+                   f"time 1 lip 0 {live}")
+    script.add(f'spawn char_marine name split_marine origin "-960 1440 33" angle 200 {live}',
+               f'spawn projectile_rocket name split_rocket origin "-1040 1440 90" angle 30 {live}',
+               # its own surface must stay out of its own shadow, not out of others'
+               f'spawn func_static name split_self model {CRATE} origin "-1040 1470 33" noselfshadows 1 {live}',
+               # and casters of the resident cube under the movers' shadows
+               f'spawn func_static name split_static0 model {CRATE} origin "-940 1420 33"',
+               f'spawn func_static name split_static1 model {CRATE} origin "-1060 1400 33"',
+               "wait 90", "g_stopTime 1", "waitMsec 700")
+
+
+SPLIT = "r_shadowMapPointSplit"
+TIER = "r_shadowMapPointSplitTier"
+FILTERS = (("fixed", "r_shadowMapPointFilterMode 0"), ("poisson", "r_shadowMapPointFilterMode 1"),
+           ("vogel", "r_shadowMapPointFilterMode 2"))
+# Settings that need every caster in the one cube, and the reason each reports.
+FALLBACKS = (("debugview", "r_shadowMapDebugMode 1", "r_shadowMapDebugMode 0", "debugView"),
+             ("compare", "r_shadowMapPointDepthCompare 0", "r_shadowMapPointDepthCompare 1", "noDepthCompare"),
+             ("composeoff", "r_shadowMapPointCompose 0", "r_shadowMapPointCompose 1", None))
+
+
+def split_script(vulkan: bool) -> Script:
+    script = Script()
+    mover_scene(script)
+
+    def pose(name: str, full: bool) -> None:
+        script.capture(f"{name}_fresh", "r_shadowMapStaticCache 0", f"{SPLIT} 0", f"{TIER} 0")
+        script.capture(f"{name}_fresh_again")
+        script.capture(f"{name}_compose", "r_shadowMapStaticCache 1", settle=20)
+        # the counters are reported while either option is on
+        script.add("r_shadowMapPointFaceCache 1", "wait 10", f"echo PSPLIT_BEGIN_{name}_copies", "wait 10",
+                   f"echo PSPLIT_END_{name}_copies", "r_shadowMapPointFaceCache 0")
+        script.capture(f"{name}_split", f"{SPLIT} 1")
+        for tier in (1, 2):
+            script.capture(f"{name}_tier{tier}", f"{TIER} {tier}")
+        script.capture(f"{name}_off", f"{SPLIT} 0", f"{TIER} 0")
+        script.capture(f"{name}_unshadowed", "r_shadows 0")
+        script.add("r_shadows 1", "wait 10")
+        if not full:
+            return
+        for mode, command in FILTERS:
+            script.capture(f"{name}_{mode}_compose", command, f"{SPLIT} 0")
+            script.capture(f"{name}_{mode}_split", f"{SPLIT} 1")
+            script.capture(f"{name}_{mode}_tier1", f"{TIER} 1")
+            script.add(f"{TIER} 0")
+        script.add("reset r_shadowMapPointFilterMode")
+        script.capture(f"{name}_unlayered", "r_shadowMapPointLayered 0", f"{SPLIT} 1")
+        script.capture(f"{name}_adaptive", "r_shadowMapPointLayered 1", "r_shadowMapAdaptiveResolution 1", settle=30)
+        script.capture(f"{name}_adaptive_compose", f"{SPLIT} 0")
+        script.add("r_shadowMapAdaptiveResolution 0", "wait 20")
+        for label, on, off, _ in FALLBACKS:
+            script.capture(f"{name}_{label}_compose", on, f"{SPLIT} 0", settle=20)
+            script.capture(f"{name}_{label}_split", f"{SPLIT} 1")
+            script.add(off, "wait 5")
+        # The volumetric march reads the cubes too, and scatters nothing else.
+        script.add("r_rendererModernQuality 1", "r_rendererFroxelVolumetrics 1", "r_volumetricDebug 1", f"{SPLIT} 0")
+        script.capture(f"{name}_volumetric_compose", settle=20)
+        script.capture(f"{name}_volumetric_split", f"{SPLIT} 1")
+        script.capture(f"{name}_volumetric_tier1", f"{TIER} 1")
+        script.capture(f"{name}_volumetric_unshadowed", f"{TIER} 0", "r_volumetricDebug 2")
+        script.add("r_volumetricDebug 0", "r_rendererFroxelVolumetrics 0", "wait 5")
+        if vulkan:
+            script.capture(f"{name}_clustered_compose", "r_vkClusteredForwardPlus 1", f"{SPLIT} 0", settle=20)
+            script.capture(f"{name}_clustered_split", f"{SPLIT} 1")
+            script.add("r_vkClusteredForwardPlus 0", "wait 5")
+        script.add(f"{SPLIT} 0")
+
+    pose("closed", True)
+    script.add("g_stopTime 0", "testDoor split_door_left open", "wait 24", "g_stopTime 1", "wait 5")
+    pose("opening", False)
+    script.add("g_stopTime 0", "wait 80", "g_stopTime 1", "wait 5")
+    pose("open", False)
+    script.add("remove split_marine", "remove split_rocket", "g_stopTime 0", "wait 5", "g_stopTime 1")
+    pose("removed", False)
+    return script
+
+
+# Half a level of eight-bit colour averaged over the frame hides nothing a
+# player could see; a shadow in the wrong place moves the mean by far more.
+def judge_pair(problems: list[str], metrics: dict, name: str, a, b, mae: float, visible: float) -> None:
+    metrics[name] = difference(a, b)
+    if metrics[name]["mae"] > mae or metrics[name]["visible"] > visible:
+        problems.append(f"{name}: {metrics[name]}")
+
+
+def case_split(binary: Path, api: str, out: Path) -> dict:
+    vulkan = api == "vulkan"
+    script = split_script(vulkan)
+    save = out / f"{api}-split"
+    code, text = run_client(binary, api, save, script.finish(), timeout=420)
+    problems, metrics, counters = log_problems(code, text), {}, {}
+    missing = [label for label in script.labels if digest(save, label).startswith("missing")]
+    if missing:
+        return {"problems": problems + [f"missing captures: {missing[:8]}"], "save": str(save)}
+
+    def last(label: str) -> dict:
+        rows = section(text, label)
+        counters[label] = rows[-1] if rows else {}
+        return counters[label]
+
+    for pose in ("closed", "opening", "open", "removed"):
+        fresh = image(save, f"{pose}_fresh")
+        if difference(fresh, image(save, f"{pose}_unshadowed"))["mae"] < 0.05:
+            problems.append(f"{pose}: the lamp shows no shadow to compare")
+        judge_pair(problems, metrics, f"{pose}: fresh repeat", fresh, image(save, f"{pose}_fresh_again"), 0.0, 0.0)
+        judge_pair(problems, metrics, f"{pose}: compose/fresh", image(save, f"{pose}_compose"), fresh, 0.02, 0.0005)
+        judge_pair(problems, metrics, f"{pose}: split/fresh", image(save, f"{pose}_split"), fresh, 0.02, 0.0005)
+        for tier in (1, 2):
+            judge_pair(problems, metrics, f"{pose}: tier{tier}/fresh", image(save, f"{pose}_tier{tier}"), fresh,
+                       0.12 * tier, 0.01 * tier)
+        if digest(save, f"{pose}_off") != digest(save, f"{pose}_compose"):
+            problems.append(f"{pose}: turning the split off again did not restore the composed image")
+        for tier, label in enumerate((f"{pose}_split", f"{pose}_tier1", f"{pose}_tier2")):
+            row = last(label)
+            if not row or row["splitPasses"] < 1 or row["staticCopies"] or row["tier"] != tier:
+                problems.append(f"{label}: {row or 'no report'}")
+        row = last(f"{pose}_copies")
+        if not row or row["splitPasses"] or not row["staticCopies"]:
+            problems.append(f"{pose}: expected the composed path to copy the static cube: {row or 'no report'}")
+    for mode, _ in FILTERS:
+        base = image(save, f"closed_{mode}_compose")
+        judge_pair(problems, metrics, f"{mode}: split/compose", image(save, f"closed_{mode}_split"), base, 0.02, 0.0005)
+        judge_pair(problems, metrics, f"{mode}: tier1/compose", image(save, f"closed_{mode}_tier1"), base, 0.12, 0.01)
+        if last(f"closed_{mode}_split").get("splitPasses", 0) < 1:
+            problems.append(f"{mode}: the split was not used")
+    if digest(save, "closed_unlayered") != digest(save, "closed_split"):
+        problems.append(f"layered and per-face movers differ: "
+                        f"{difference(image(save, 'closed_unlayered'), image(save, 'closed_split'))}")
+    judge_pair(problems, metrics, "adaptive: split/compose", image(save, "closed_adaptive"),
+               image(save, "closed_adaptive_compose"), 0.02, 0.0005)
+    if last("closed_adaptive").get("splitPasses", 0) < 1:
+        problems.append("adaptive resolution stopped the split")
+    base = image(save, "closed_volumetric_compose")
+    if difference(base, image(save, "closed_volumetric_unshadowed"))["mae"] < 0.02:
+        problems.append("volumetric: no shadow shows in the scattering")
+    judge_pair(problems, metrics, "volumetric: split/compose", image(save, "closed_volumetric_split"), base, 0.02, 0.0005)
+    judge_pair(problems, metrics, "volumetric: tier1/compose", image(save, "closed_volumetric_tier1"), base, 0.12, 0.01)
+    if last("closed_volumetric_split").get("splitPasses", 0) < 1:
+        problems.append("volumetric lighting stopped the split")
+    fallbacks = [(label, reason) for label, _, _, reason in FALLBACKS] + ([("clustered", "clustered")] if vulkan else [])
+    for label, reason in fallbacks:
+        row = last(f"closed_{label}_split")
+        if not row or row["splitPasses"]:
+            problems.append(f"{label}: expected the composed copy, got {row or 'no report'}")
+        elif reason and f"{reason}:" not in row["declined"]:
+            problems.append(f"{label}: declined={row['declined']}, expected {reason}")
+        if digest(save, f"closed_{label}_split") != digest(save, f"closed_{label}_compose"):
+            problems.append(f"{label}: the image changed with the option")
+    return {"problems": problems, "metrics": metrics, "counters": counters, "save": str(save)}
+
+
+def crate(name: str, where: str) -> str:
+    return f'spawn func_static name {name} model {CRATE} origin "{where}"'
+
+
+# Static casters about the lamp's centre (-1000 1504 136): each step changes
+# the set, and says how many faces at most may be drawn again for it. The view
+# looks down -Y, so the first ones land where the camera sees them.
+FACE_STEPS = (
+    ("one", (crate("face_a", "-1000 1400 60"),), 5),
+    ("low", (crate("face_low", "-1000 1470 33"),), 5),
+    ("corner", (crate("face_b", "-1050 1454 90"),), 5),
+    ("removed_corner", ("remove face_b",), 5),
+    ("removed_one", ("remove face_a",), 5),
+)
+
+
+def faces_script(split: bool) -> Script:
+    script = Script()
+    script.add(f"r_singleLight {LAMP}", "r_shadowMapPointFaceCache 1", f"{SPLIT} {int(split)}")
+    if split:
+        # a live caster in the lamp throughout: refreshes and movers together
+        script.add("r_shadowMapStaticCutouts 0",
+                   f'spawn char_marine name face_marine origin "-960 1420 33" angle 200 shader {LIVE}')
+    script.add(f"spawn func_door name face_door model {DOOR.format('left')} origin \"-1000 1380 32\" angle 90 "
+               "movedir 0 wait -1 no_touch 1 time 1 lip 0", "waitMsec 1500", "g_stopTime 1", "waitMsec 700", "wait 20")
+
+    def settled(label: str, *change: str) -> None:
+        # the live window first (250 ms), then the frame that refreshes the map
+        # A spawned entity is presented by the game's next tics.
+        script.add(f"echo PSPLIT_BEGIN_{label}_change", "g_stopTime 0", *change, "wait 8", "g_stopTime 1",
+                   "waitMsec 700", "wait 10", f"echo PSPLIT_END_{label}_change")
+        script.capture(f"{label}_cached")
+        script.capture(f"{label}_whole", "r_shadowMapPointFaceCache 0")
+        script.capture(f"{label}_fresh", "r_shadowMapStaticCache 0", f"{SPLIT} 0")
+        script.add("r_shadowMapStaticCache 1", "r_shadowMapPointFaceCache 1", f"{SPLIT} {int(split)}", "wait 10")
+
+    settled("start")
+    for label, change, _ in FACE_STEPS:
+        settled(label, *change)
+    move = lambda action: (f"testDoor face_door {action}", "wait 80")
+    settled("door_open", *move("open"))
+    settled("door_closed", *move("close"))
+    # the same step with the option off: all six faces
+    script.add("r_shadowMapPointFaceCache 0", "wait 5", "echo PSPLIT_BEGIN_off_change",
+               "g_stopTime 0", crate("face_c", "-1000 1400 60"), "wait 8", "g_stopTime 1", "waitMsec 700", "wait 10", "echo PSPLIT_END_off_change")
+    # everything the light itself changes with takes all six
+    script.add("r_shadowMapPointFaceCache 1", "wait 10", "echo PSPLIT_BEGIN_resize_change", "r_shadowMapPointSize 256",
+               "waitMsec 400", "wait 10", "echo PSPLIT_END_resize_change")
+    script.capture("resize_cached")
+    script.capture("resize_fresh", "r_shadowMapStaticCache 0", f"{SPLIT} 0")
+    return script
+
+
+def case_faces(binary: Path, api: str, out: Path, split: bool = False) -> dict:
+    script = faces_script(split)
+    save = out / f"{api}-{'combined' if split else 'faces'}"
+    code, text = run_client(binary, api, save, script.finish(), timeout=300)
+    problems, metrics, counters = log_problems(code, text), {}, {}
+    missing = [label for label in script.labels if digest(save, label).startswith("missing")]
+    if missing:
+        return {"problems": problems + [f"missing captures: {missing[:8]}"], "save": str(save)}
+
+    def total(label: str) -> dict:
+        rows = section(text, f"{label}_change")
+        counters[label] = {key: sum(row[key] for row in rows)
+                           for key in ("faceRefreshes", "facesRendered", "facesKept", "staticCopies", "splitPasses")}
+        counters[label]["perRefresh"] = [row["facesRendered"] for row in rows if row["facesRendered"]]
+        return counters[label]
+
+    allowed = (0.02, 0.0005) if split else (0.0, 0.0)
+    for label in ["start"] + [step[0] for step in FACE_STEPS] + ["door_open", "door_closed"]:
+        fresh = image(save, f"{label}_fresh")
+        judge_pair(problems, metrics, f"{label}: cached/fresh", image(save, f"{label}_cached"), fresh, *allowed)
+        judge_pair(problems, metrics, f"{label}: cached/whole", image(save, f"{label}_cached"),
+                   image(save, f"{label}_whole"), 0.0, 0.0)
+        row = total(label)
+        if label == "start":
+            continue
+        if not row["faceRefreshes"] or not row["facesKept"]:
+            problems.append(f"{label}: no partial refresh: {row}")
+        if split and (row["staticCopies"] or not row["splitPasses"]):
+            problems.append(f"{label}: the split did not stay on: {row}")
+    row = total("off")
+    if row["faceRefreshes"] or row["facesKept"]:
+        problems.append(f"option off still refreshed faces singly: {row}")
+    row = total("resize")
+    if row["faceRefreshes"] or row["facesKept"]:
+        problems.append(f"a new size kept old faces: {row}")
+    judge_pair(problems, metrics, "resize: cached/fresh", image(save, "resize_cached"), image(save, "resize_fresh"), *allowed)
+    return {"problems": problems, "metrics": metrics, "counters": counters, "save": str(save)}
+
+
+def case_lifetime(binary: Path, api: str, out: Path) -> dict:
+    problems, counters, saves = [], {}, []
+    for thread in ((0, 1, 2) if api == "vulkan" else (None,)):
+        script = Script()
+        script.add(f"{SPLIT} 1", "r_shadowMapPointFaceCache 1")
+        mover_scene(script)
+        script.capture("before")
+        script.add("r_windowWidth 800", "r_windowHeight 600", "r_customWidth 800", "r_customHeight 600",
+                   "vid_restart partial", "wait 30")
+        script.capture("resized", settle=30)
+        script.add("vid_restart", "wait 30")
+        script.capture("restarted", settle=30)
+        script.capture("restarted_compose", f"{SPLIT} 0")
+        script.add(f"{SPLIT} 1", "r_singleLight -1", "echo PSPLIT_MAPCHANGE",
+                   "set g_autoExecAfterMapLoad pointsplit2.cfg", "devmap game/airdefense1")
+        second = Script()
+        second.capture("next_map", "waitMsec 1500", settle=60)
+        save = out / f"{api}-lifetime{'' if thread is None else thread}"
+        code, text = run_client(binary, api, save, script.lines, next_map_lines=second.finish(), timeout=300,
+                                cvars={} if thread is None else {"r_vkRenderThread": thread})
+        saves.append(str(save))
+        name = "" if thread is None else f"r_vkRenderThread {thread}: "
+        problems += [name + p for p in log_problems(code, text)]
+        for label in ("before", "resized", "restarted"):
+            rows = section(text, label)
+            counters[f"{name}{label}"] = rows[-1] if rows else {}
+            if not rows or not rows[-1]["splitPasses"] or rows[-1]["staticCopies"]:
+                problems.append(f"{name}{label}: {rows[-1] if rows else 'no report'}")
+        for label in ("before", "resized", "restarted", "restarted_compose", "next_map"):
+            if digest(save, label).startswith("missing"):
+                problems.append(f"{name}missing {label}")
+        if not any("restarted" in p for p in problems):
+            metrics = difference(image(save, "restarted"), image(save, "restarted_compose"))
+            counters[f"{name}restarted split/compose"] = metrics
+            if metrics["mae"] > 0.02:
+                problems.append(f"{name}after vid_restart: {metrics}")
+    return {"problems": problems, "counters": counters, "save": saves}
+
+
+def case_baseline(binary: Path, api: str, out: Path, baseline: Path) -> dict:
+    """The options' defaults draw what the other runtime draws, and what they
+    drew before being turned on and off again."""
+    script = Script()
+    mover_scene(script)
+    for mode, command in FILTERS:
+        script.capture(f"point_{mode}", command)
+    script.add("reset r_shadowMapPointFilterMode", "r_singleLight -1")
+    script.capture("whole_view", settle=30)
+    common = list(script.lines), list(script.labels)
+    script.add(f"r_singleLight {LAMP}")
+    script.capture("default_before")
+    script.capture("on", f"{SPLIT} 1", f"{TIER} 2", "r_shadowMapPointFaceCache 1", settle=30)
+    script.capture("default_after", f"{SPLIT} 0", f"{TIER} 0", "r_shadowMapPointFaceCache 0", settle=30)
+    save, reference = out / f"{api}-default", out / f"{api}-reference"
+    code, text = run_client(binary, api, save, script.finish())
+    problems = log_problems(code, text)
+    base_script = Script()
+    base_script.lines, base_script.labels = common
+    code, base_text = run_client(baseline, api, reference, base_script.finish())
+    problems += [f"reference: {p}" for p in log_problems(code, base_text)]
+    hashes = {}
+    for label in common[1]:
+        hashes[label] = (digest(save, label), digest(reference, label))
+        if hashes[label][0] != hashes[label][1]:
+            detail = "" if any(h.startswith("missing") for h in hashes[label]) else \
+                f" {difference(image(save, label), image(reference, label))}"
+            problems.append(f"{label} differs from the reference runtime{detail}")
+    hashes["live on/off"] = (digest(save, "default_before"), digest(save, "default_after"))
+    if hashes["live on/off"][0] != hashes["live on/off"][1]:
+        problems.append("turning the options off again did not restore the image")
+    return {"problems": problems, "hashes": hashes, "save": str(save)}
+
+
+def timing_lamps(live: bool) -> list[str]:
+    """Eight lamps in the open hall, each over a crate and, live, a mover."""
+    lines = []
+    for index in range(8):
+        x, y = 1240 - 130 * (index % 4), 2090 - 170 * (index // 4)
+        lines += [f'testPointLight 260 origin "{x} {y} 120" _color "0.25 0.22 0.18"',
+                  crate(f"time_static{index}", f"{x - 40} {y} 20")]
+        if live:
+            lines.append(f'spawn func_static name time_live{index} model {CRATE} origin "{x + 45} {y + 20} 60" '
+                         f"shader {LIVE}")
+    return lines
+
+
+def gpu_samples(text: str, api: str, label: str) -> list[float]:
+    part = between(text, label)
+    pattern = (r"SM timings: .*?gpuQuery\(map=([0-9.]+)/(\d+)" if api == "gl"
+               else r"Vulkan shadow timings: gpuQuery=[0-9.]+/\d+.*?map=([0-9.]+)/(\d+)")
+    return [float(ms) for ms, count in re.findall(pattern, part) if int(count)]
+
+
+def case_timing(binary: Path, api: str, out: Path) -> dict:
+    result = {"problems": [], "timing": {}}
+    for name, live in (("movers", True), ("refresh", False)):
+        script = Script()
+        script.lines[6] = "setviewpos 1336 2200 68 0 225 0"
+        script.add("r_shadowMapStaticCutouts 0", "g_stopTime 0", *timing_lamps(live), "waitMsec 1500")
+        if live:
+            script.add("g_stopTime 1", "waitMsec 700")
+            phases = (("compose", f"{SPLIT} 0", f"{TIER} 0"), ("split", f"{SPLIT} 1", f"{TIER} 0"),
+                      ("tier1", f"{SPLIT} 1", f"{TIER} 1"), ("tier2", f"{SPLIT} 1", f"{TIER} 2"),
+                      ("compose_again", f"{SPLIT} 0", f"{TIER} 0"))
+        else:
+            phases = (("six", "r_shadowMapPointFaceCache 0"), ("dirty", "r_shadowMapPointFaceCache 1"),
+                      ("six_again", "r_shadowMapPointFaceCache 0"))
+        for phase, *settings in phases:
+            script.add(*settings, "wait 60", f"echo PSPLIT_BEGIN_{phase}")
+            if live:
+                script.add("wait 240", "rendererBenchmarkCapture")
+            else:
+                # a crate appears beside every lamp, settles into its map, and goes
+                for turn in range(6):
+                    script.add(*(crate(f"turn{index}", f"{1240 - 130 * (index % 4) + 40} "
+                                                       f"{2090 - 170 * (index // 4)} 20") for index in range(8)),
+                               "waitMsec 500", *(f"remove turn{index}" for index in range(8)), "waitMsec 500")
+            script.add(f"echo PSPLIT_END_{phase}")
+        save = out / f"{api}-timing-{name}"
+        code, text = run_client(binary, api, save, script.finish(), validation=0, size=(1280, 720),
+                                cvars={"com_maxfps": 0, "com_hiddenWindowCap": 0, "r_rendererMetrics": 1,
+                                       "r_ignoreGLErrors": 1})
+        result["problems"] += [f"{name}: {p}" for p in log_problems(code, text)]
+        for phase, *_ in phases:
+            samples = gpu_samples(text, api, phase)
+            rows = section(text, phase)
+            key = f"{name}/{phase}"
+            result["timing"][key] = {
+                "samples": len(samples),
+                "medianMapMs": round(statistics.median(samples), 4) if samples else None,
+                "meanMapMs": round(statistics.mean(samples), 4) if samples else None,
+                "sumMapMs": round(sum(samples), 2),
+                "staticCopies": sum(row["staticCopies"] for row in rows),
+                "splitPasses": sum(row["splitPasses"] for row in rows),
+                "faceRefreshes": sum(row["faceRefreshes"] for row in rows),
+                "facesRendered": sum(row["facesRendered"] for row in rows),
+                "facesKept": sum(row["facesKept"] for row in rows)}
+            if not samples:
+                result["problems"].append(f"{key}: no GPU samples")
+    return result
+
+
+CASES = ("split", "faces", "combined", "lifetime", "baseline", "timing")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--binary", type=Path, default=ROOT / ".install" / (
+        "openQ4-client_x64.exe" if os.name == "nt" else "openQ4-client_x64"))
+    parser.add_argument("--baseline", type=Path, help="Client of the runtime the defaults must match")
+    parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "point_shadow_split")
+    parser.add_argument("--api", nargs="+", choices=("gl", "vulkan"), default=["gl", "vulkan"])
+    parser.add_argument("--case", nargs="+", choices=CASES, default=["split", "faces", "combined", "lifetime"])
+    args = parser.parse_args()
+    if "baseline" in args.case and args.baseline is None:
+        parser.error("--case baseline needs --baseline")
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    binary = args.binary.resolve()
+    results, failed = {}, False
+    for case in args.case:
+        for api in args.api:
+            if case == "split":
+                result = case_split(binary, api, out)
+            elif case in ("faces", "combined"):
+                result = case_faces(binary, api, out, split=case == "combined")
+            elif case == "lifetime":
+                result = case_lifetime(binary, api, out)
+            elif case == "baseline":
+                result = case_baseline(binary, api, out, args.baseline.resolve())
+            else:
+                result = case_timing(binary, api, out)
+            results[f"{api}/{case}"] = result
+            failed |= bool(result["problems"])
+            print(f"{'FAIL' if result['problems'] else 'PASS'} {api} {case}")
+            for problem in result["problems"][:20]:
+                print("  ", problem)
+            for key, row in result.get("timing", {}).items():
+                print("  ", key, json.dumps(row))
+            sys.stdout.flush()
+            (out / f"report-{api}-{case}.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

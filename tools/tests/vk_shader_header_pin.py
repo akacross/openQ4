@@ -175,7 +175,8 @@ EXTRA_HEADERS = [
         REPO_ROOT / "src/renderer/Vulkan/shaders/volumetric_shaders_spv.h",
         [REPO_ROOT / "src/renderer/Vulkan/shaders" / name for name in
          ("volumetric_inject.frag", "volumetric_inject_projected.frag",
-          "volumetric_inject_point.frag", "volumetric_composite.frag")],
+          "volumetric_inject_point.frag", "volumetric_inject_point_split.frag",
+          "volumetric_composite.frag")],
         "__VK_VOLUMETRIC_SHADERS_SPV_H__",
     ),
     ( SCENE_COMMITTED, SCENE_SHADERS, SCENE_GUARD ),

@@ -37,7 +37,6 @@ typedef enum {
 	POINT_SHADOW_SPLIT_DISABLED,		// r_shadowMapPointSplit 0
 	POINT_SHADOW_SPLIT_DEBUG_VIEW,		// a debug mode or the overlay shows one cube
 	POINT_SHADOW_SPLIT_COMPARE,			// the receivers decode packed colour depth
-	POINT_SHADOW_SPLIT_VOLUMETRIC,		// the volumetric march reads the light's one cube
 	POINT_SHADOW_SPLIT_CLUSTERED,		// clustered records name one cube per pass
 	POINT_SHADOW_SPLIT_SHARED_DOMAIN,	// the sealed shared stream describes one cube per pass
 	POINT_SHADOW_SPLIT_TRANSLUCENT,		// translucent moments need the ordinary receiver
@@ -56,8 +55,6 @@ static inline const char *PointShadowSplit_ReasonName( int reason ) {
 		return "debugView";
 	case POINT_SHADOW_SPLIT_COMPARE:
 		return "noDepthCompare";
-	case POINT_SHADOW_SPLIT_VOLUMETRIC:
-		return "volumetric";
 	case POINT_SHADOW_SPLIT_CLUSTERED:
 		return "clustered";
 	case POINT_SHADOW_SPLIT_SHARED_DOMAIN:

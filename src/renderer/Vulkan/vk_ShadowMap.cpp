@@ -68,7 +68,6 @@
 #include "../RenderWorld_local.h"
 #include "../ShadowMapProjected.h"
 #include "../ShadowMapCacheWorlds.h"
-#include "../VolumetricLighting.h"
 #include "../ClassicInteractionDomain.h"
 #include "../BlueNoiseCore.h"
 
@@ -4223,9 +4222,6 @@ static bool VK_ShadowMap_ClaimPointComposeTarget( vkShadowPassState_t &pass,
 static pointShadowSplitReason_t VK_ShadowMap_PointSplitReason( const viewLight_t *vLight ) {
 	if ( vkShadow.pointSplitViewReason != POINT_SHADOW_SPLIT_OK ) {
 		return vkShadow.pointSplitViewReason;
-	}
-	if ( R_Volumetric_Requested() && !vLight->isEmissiveFillLight ) {
-		return POINT_SHADOW_SPLIT_VOLUMETRIC;
 	}
 	if ( vLight->globalTranslucentShadowMapCasters != NULL
 			|| vLight->localTranslucentShadowMapCasters != NULL ) {

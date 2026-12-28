@@ -1030,6 +1030,9 @@ void idImage::PurgeImage() {
 	InvalidateConsumedPolicy();
 	if ( texnum != TEXTURE_NOT_LOADED ) {
 		R_InvalidateFramebufferCopyFBO( texnum );
+		// the driver hands the name to the next texture, which may be another
+		// shadow map at the same storage generation
+		RB_ShadowMapInvalidateDepthSamplingState( texnum );
 		glDeleteTextures( 1, (GLuint *)&texnum );	// this should be the ONLY place it is ever called!
 		R_GLStateCache().NotifyTextureDeleted( texnum );
 		texnum = TEXTURE_NOT_LOADED;

@@ -14815,9 +14815,6 @@ static pointShadowSplitReason_t RB_PointShadowMapSplitReason( const viewLight_t 
 	if ( !RB_PointShadowMapDepthCompareEnabled() ) {
 		return POINT_SHADOW_SPLIT_COMPARE;
 	}
-	if ( R_Volumetric_Requested() && !vLight->isEmissiveFillLight ) {
-		return POINT_SHADOW_SPLIT_VOLUMETRIC;
-	}
 	if ( vLight->globalTranslucentShadowMapCasters != NULL || vLight->localTranslucentShadowMapCasters != NULL ) {
 		return POINT_SHADOW_SPLIT_TRANSLUCENT;
 	}
@@ -19515,6 +19512,13 @@ static bool RB_ShadowMapVolumetricParams( const viewLight_t *vLight, bool allowL
 		// and texel terms with the slope at zero.
 		params.pointBias = Max( Max( settings.constantBias, 0.0f ), settings.texelBiasScale / faceSize );
 		params.pointDepthMode = depthCube ? 1.0f : RB_PointShadowMapDepthModeValue();
+		if ( g_pointShadowMovers.depthImage != NULL ) {
+			const int moversSize = g_pointShadowMovers.faceSize;
+			params.kind = VOLUMETRIC_SHADOW_POINT_SPLIT;
+			params.pointMoversImage = g_pointShadowMovers.depthImage;
+			params.pointMoversBias = Max( Max( settings.constantBias, 0.0f ),
+				R_ShadowMapPointReceiverSettings( farDistance, moversSize ).texelBiasScale / moversSize );
+		}
 		return true;
 	}
 	if ( mappedState != SHADOWMAP_GLOBAL_MAPPED_PROJECTED
