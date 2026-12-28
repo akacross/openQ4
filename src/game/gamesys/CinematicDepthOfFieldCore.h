@@ -258,6 +258,36 @@ inline bool CinematicDofCore_IsFramed( const cinematicDofCamera_t &cam, const ci
 		&& std::fabs( ndcX ) <= margin && std::fabs( ndcY ) <= margin;
 }
 
+// The best-scoring points offered, best first.
+struct cinematicDofShortlist_t {
+	static const int	MAX_POINTS = 24;
+
+	int					count = 0;
+	float				scores[ MAX_POINTS ];
+	cinematicDofVec3_t	points[ MAX_POINTS ];
+};
+
+inline void CinematicDofCore_Shortlist( cinematicDofShortlist_t &list, const cinematicDofVec3_t &point, float score ) {
+	if ( score <= 0.0f ) {
+		return;
+	}
+	int slot = list.count;
+	if ( slot == cinematicDofShortlist_t::MAX_POINTS ) {
+		if ( score <= list.scores[ slot - 1 ] ) {
+			return;
+		}
+		slot--;
+	} else {
+		list.count++;
+	}
+	for ( ; slot > 0 && list.scores[ slot - 1 ] < score; slot-- ) {
+		list.scores[ slot ] = list.scores[ slot - 1 ];
+		list.points[ slot ] = list.points[ slot - 1 ];
+	}
+	list.scores[ slot ] = score;
+	list.points[ slot ] = point;
+}
+
 // Scores a candidate as a cinematic focus subject. Returns 0 if outside the
 // view or occluded.
 inline float CinematicDofCore_ScoreCandidate( const cinematicDofCamera_t &cam,

@@ -55,6 +55,8 @@ class Shot:
     rule: str						# the direction rule that must be in force
     subject: str = ""				# the entity that must be in focus; "" accepts any
     effect: bool = True				# False: the picture must match depth of field off exactly
+    visible: int = 12				# with effect: the least change, of 255, the lens must make somewhere
+    live: int = 0					# seconds before the shot played at normal speed; see play
     near: float = 0.0				# focus distance bounds in world units; 0 = unchecked
     far: float = 0.0
     camera: str = ""				# when it is not the scene's own camera
@@ -100,7 +102,7 @@ SCENES: dict[str, Scene] = {
         )),
     "airdefense1_wakeup": Scene(
         map="game/airdefense1", camera="cin_opening", frames=1066, cuts=(),
-        start=(), lead=8920, settle=0,
+        start=(), lead=8904, settle=0,
         shots=(
             Shot("medic", 340, "airdefense1_crash_wakeup", "char_marine_wounded_medic"),
             Shot("marine", 673, "airdefense1_crash_wakeup", "ad_intro_char_marine_5"),
@@ -128,11 +130,12 @@ SCENES: dict[str, Scene] = {
         # screen, and his sight takes another six seconds to clear.
         start=("trigger trigger_once_76",), lead=0, settle=1900,
         shots=(
-            Shot("door", 12, "mcc2_door", near=80, far=95),
+            # nearly black: only the glint on the floor shows the lens
+            Shot("door", 12, "mcc2_door", near=80, far=95, visible=5),
             Shot("boots", 108, "mcc2_kane_enters", "cin_mcc2_player_1"),
             Shot("harper", 756, "mcc2_briefing", "cin_mcc2_harper"),
             Shot("screen", 1333, "mcc2_screen", effect=False),
-            Shot("morris", 2988, "mcc2_briefing", "cin_mcc2_morris"),
+            Shot("morris", 2988, "mcc2_briefing", "cin_mcc2_morris", live=10),
         )),
     "hangar1": Scene(
         map="game/hangar1", camera="cin_gunner_intro_cam", frames=210, cuts=(80, 154),
@@ -146,8 +149,9 @@ SCENES: dict[str, Scene] = {
         map="game/convoy2b", camera="cin_cam", frames=469, cuts=(161, 237, 442),
         start=("trigger trigger_once_72",), lead=13,
         shots=(
-            Shot("tanks", 98, "convoy2b_tanks", "cin_gev1"),
-            Shot("harvester", 217, "convoy2b_harvester", "cin_harvester"),
+            # vistas with nothing near the camera: the lens is on, and all of it is in focus
+            Shot("tanks", 98, "convoy2b_tanks", "cin_gev1", visible=0),
+            Shot("harvester", 217, "convoy2b_harvester", "cin_harvester", visible=0),
             Shot("stride", 311, "convoy2b_harvester", "cin_harvester"),
         )),
     "hub2_protectors": Scene(
@@ -162,9 +166,12 @@ SCENES: dict[str, Scene] = {
         map="game/hub2", camera="cin_hub2cam_1", frames=300, cuts=(),
         start=("script map_hub2::makron_hurtme()",), lead=125,
         shots=(
-            Shot("arrival", 98, "hub2_makron_capture", "cinematic_makron"),
-            Shot("head_out", 112, "hub2_makron_capture", "cinematic_makron"),
-            Shot("grab", 250, "hub2_makron_capture", "cinematic_makron"),
+            # his head is out of the picture and a console hides most of the rest:
+            # the leg that shows is sharp
+            Shot("arrival", 98, "hub2_makron_capture", "cinematic_makron", near=225, far=258),
+            Shot("head_out", 112, "hub2_makron_capture", "cinematic_makron", near=218, far=250),
+            # the picture fades to black soon after
+            Shot("face", 150, "hub2_makron_capture", "cinematic_makron"),
         )),
     "medlabs_voss": Scene(
         map="game/medlabs", camera="cin_cam", frames=503, cuts=(122, 217, 265, 411, 436, 450, 467),
@@ -196,7 +203,8 @@ SCENES: dict[str, Scene] = {
         map="game/putra", camera="cin_putra_doorsmash_cam_1", frames=279, cuts=(50, 168, 209),
         start=("script map_putra::fattyAcidBath()",), lead=63,
         shots=(
-            Shot("roar", 118, "putra_doorsmash", "monster_fatty"),
+            # it fills the hall and nothing stands near the camera
+            Shot("roar", 118, "putra_doorsmash", "monster_fatty", visible=0),
             Shot("door", 241, "putra_doorsmash", "monster_fatty"),
         )),
     "putra_explode": Scene(
@@ -204,8 +212,9 @@ SCENES: dict[str, Scene] = {
         start=("script map_putra::feedFatty()",), lead=0,
         shots=(
             Shot("window", 30, "putra_explode", "monster_fatty"),
-            Shot("belly", 310, "putra_explode", "monster_fatty"),
-            Shot("death", 400, "putra_explode", "monster_fatty"),
+            # past the control room's window there is only the creature
+            Shot("belly", 310, "putra_explode", "monster_fatty", visible=0),
+            Shot("death", 400, "putra_explode", "monster_fatty", visible=0),
         )),
     "waste": Scene(
         map="game/waste", camera="cin_waste_bb_cam_1", frames=581, cuts=(85,),
@@ -273,10 +282,18 @@ def tic_of(frame: int, cuts: tuple[int, ...]) -> int:
     return -(-frames_shown(frame, cuts) * 1000 // (CAMERA_FPS * TIC_MSEC))
 
 
-def play(tics: int) -> list[str]:
-    """Let the game run; a long stretch goes without drawing the 3D view until shortly before its end."""
+def play(tics: int, live: int = 0) -> list[str]:
+    """Let the game run; a long stretch goes without drawing the 3D view until shortly before its end.
+
+    Without drawing, the game runs several times faster than the sound, so lines
+    from earlier in the scene are still being spoken. A shot whose subject is
+    whoever speaks has its last `live` seconds played at normal speed.
+    """
     if tics <= 0:
         return []
+    if live:
+        slow = min(tics, live * 1000 // TIC_MSEC)
+        return play(tics - slow) + [f"com_maxfps {1000 // TIC_MSEC}", f"wait {slow}", "com_maxfps 0"]
     if tics <= 2 * DRAWN_TICS:
         return [f"wait {tics}"]
     return ["r_skipRender 1", f"wait {tics - DRAWN_TICS}", "r_skipRender 0", f"wait {DRAWN_TICS}"]
@@ -286,10 +303,11 @@ def capture_block(tag: str, scripted: bool) -> list[str]:
     lines = [
         "g_stopTime 1", "wait 4", f"echo CINDOF_SHOT {tag}", "cinematicDofStatus",
         f"screenshot screenshots/{tag}_on.png", "wait 2",
-        "r_depthOfField 0", "wait 3", f"screenshot screenshots/{tag}_off.png", "wait 2",
+        # before g_cinematicDof 0, which forgets the subject
+        "r_dofDebug 1", "wait 3", f"screenshot screenshots/{tag}_focus.png", "wait 2",
+        "r_dofDebug 0", "r_depthOfField 0", "wait 3", f"screenshot screenshots/{tag}_off.png", "wait 2",
         "r_depthOfField 1", "g_cinematicDof 0", "wait 3", f"screenshot screenshots/{tag}_gdof0.png", "wait 2",
-        "g_cinematicDof 1", "r_dofDebug 1", "wait 3", f"screenshot screenshots/{tag}_focus.png", "wait 2",
-        "r_dofDebug 0", "wait 3",
+        "g_cinematicDof 1", "wait 3",
     ]
     if scripted:
         # a script's own lens takes over from the automatic one, and hands it back
@@ -309,7 +327,7 @@ def shot_config(scene: Scene) -> list[str]:
         due = scene.lead + tic_of(shot.frame, scene.cuts)
         if due <= now:
             raise ValueError(f"{shot.tag}: shots must be in playing order")
-        lines += play(due - now) + capture_block(shot.tag, scene.scripted and index == 0)
+        lines += play(due - now, shot.live) + capture_block(shot.tag, scene.scripted and index == 0)
         now = due
     return lines + ["quit"]
 
@@ -491,7 +509,7 @@ def check_shot(shots: Path, shot: Shot, scene: Scene, status: dict[str, str]) ->
         problems.append(f"r_depthOfField 0 and g_cinematicDof 0 differ by {result['rollback_max']}")
     if off.max() < 24:
         problems.append("the picture is black")
-    if shot.effect and result["max_delta"] < 12:
+    if shot.effect and result["max_delta"] < shot.visible:
         problems.append(f"no visible depth of field (max {result['max_delta']})")
     if not shot.effect and result["max_delta"] != 0:
         problems.append(f"expected an untouched picture, got max {result['max_delta']}")

@@ -102,8 +102,10 @@ bool CinematicDof_GetJointWorldPos( idAnimatedEntity *ent, jointHandle_t joint, 
 	return ent->GetJointWorldTransform( joint, gameLocal.time, outPos, axis );
 }
 
-// The joint nearest the middle of the picture and the camera, so a model too
-// big for the shot is focused on the part of it that shows.
+bool CinematicDof_IsPointVisible( const idVec3 &viewOrg, const idVec3 &targetPos, const idEntity *targetEnt, const idEntity *cameraEnt );
+
+// The joint nearest the middle of the picture and the camera that nothing
+// hides, so a model too big for the shot is focused on the part of it that shows.
 bool CinematicDof_BestFramedJoint( idAnimatedEntity *ent, const renderView_t &view, idVec3 &outPoint ) {
 	idAnimator *animator = ent->GetAnimator();
 	if ( animator == NULL ) {
@@ -111,7 +113,7 @@ bool CinematicDof_BestFramedJoint( idAnimatedEntity *ent, const renderView_t &vi
 	}
 	const float tanHalfX = idMath::Tan( DEG2RAD( idMath::ClampFloat( 5.0f, 165.0f, view.fov_x ) * 0.5f ) );
 	const float tanHalfY = idMath::Tan( DEG2RAD( idMath::ClampFloat( 5.0f, 165.0f, view.fov_y ) * 0.5f ) );
-	float bestScore = 0.0f;
+	cinematicDofShortlist_t best;
 	const int numJoints = animator->NumJoints();
 	for ( int j = 0; j < numJoints; ++j ) {
 		const char *jname = animator->GetJointName( static_cast<jointHandle_t>( j ) );
@@ -133,12 +135,21 @@ bool CinematicDof_BestFramedJoint( idAnimatedEntity *ent, const renderView_t &vi
 			continue;
 		}
 		const float score = std::exp( -2.0f * ( ndcX * ndcX + ndcY * ndcY ) ) / ( 1.0f + d / 350.0f );
-		if ( score > bestScore ) {
-			bestScore = score;
-			outPoint = jpos;
+		CinematicDofCore_Shortlist( best, CinematicDof_ToVec3( jpos ), score );
+	}
+	if ( best.count == 0 ) {
+		return false;
+	}
+	int pick = 0;
+	for ( int i = 0; i < best.count; ++i ) {
+		const idVec3 point( best.points[ i ].x, best.points[ i ].y, best.points[ i ].z );
+		if ( CinematicDof_IsPointVisible( view.vieworg, point, ent, gameLocal.GetCamera() ) ) {
+			pick = i;
+			break;
 		}
 	}
-	return bestScore > 0.0f;
+	outPoint.Set( best.points[ pick ].x, best.points[ pick ].y, best.points[ pick ].z );
+	return true;
 }
 
 // Compute the live animated focus point (eyes/head, or best in-frustum joint

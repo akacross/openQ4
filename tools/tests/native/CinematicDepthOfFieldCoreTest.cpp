@@ -505,6 +505,23 @@ int main() {
 		Check( cut.cutDetected && cut.selectedEntityId == 1 && Near( cut.focusDistance, 70.0f, 0.5f ), "a cut takes its subject at once" );
 	}
 
+	// 15. The shortlist of a model's joints: best first, worst dropped when full.
+	{
+		cinematicDofShortlist_t list;
+		CinematicDofCore_Shortlist( list, cinematicDofVec3_t{ 1.0f, 0.0f, 0.0f }, 0.0f );
+		Check( list.count == 0, "a point without a score is not listed" );
+		const int offered = cinematicDofShortlist_t::MAX_POINTS + 6;
+		for ( int i = 0; i < offered; ++i ) {
+			const int order = ( i * 7 ) % offered;
+			CinematicDofCore_Shortlist( list, cinematicDofVec3_t{ float( order ), 0.0f, 0.0f }, 1.0f + float( order ) );
+		}
+		bool sorted = list.count == cinematicDofShortlist_t::MAX_POINTS;
+		for ( int i = 0; i < list.count; ++i ) {
+			sorted = sorted && list.points[ i ].x == float( offered - 1 - i ) && list.scores[ i ] == list.points[ i ].x + 1.0f;
+		}
+		Check( sorted, "the shortlist keeps the best points, best first" );
+	}
+
 	if ( gFailures > 0 ) {
 		std::fprintf( stderr, "CinematicDepthOfFieldCoreTest: %d failure(s)\n", gFailures );
 		return 1;
