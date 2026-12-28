@@ -716,10 +716,13 @@ DRILLS = {f"{api}-{name}": (run, api) for api in ("gl", "vk")
 
 
 STOCK_MAPS = ("game/airdefense1", "game/medlabs", "game/storage2")
+# The last set follows others that ran with profiles on, so it is also the
+# picture after switching them off live.
+STOCK_OFF = {**MAPPED, "r_lightProfiles": "0"}
 STOCK_SETS = {
-    "gl": {"stencil": STENCIL, "mapped": MAPPED, "haze": {**MAPPED, **HAZE}, "modern": {**MODERN, **STENCIL}},
+    "gl": {"stencil": STENCIL, "mapped": MAPPED, "haze": {**MAPPED, **HAZE}, "modern": {**MODERN, **STENCIL}, "off": STOCK_OFF},
     "vk": {"stencil": STENCIL, "mapped": MAPPED, "haze": {**MAPPED, **HAZE},
-           "clustered": {**MAPPED, "r_vkClusteredForwardPlus": "1"}, "hybrid": {**MAPPED, **TRACED, "r_rayTracing": "1"}},
+           "clustered": {**MAPPED, "r_vkClusteredForwardPlus": "1"}, "hybrid": {**MAPPED, **TRACED, "r_rayTracing": "1"}, "off": STOCK_OFF},
 }
 
 
@@ -745,8 +748,8 @@ def stock_views(basepath: Path, name: str, count: int = 5) -> list[str]:
 
 
 def run_stock(args, api: str) -> dict:
-    result = {"mode": f"stock-{api}", "maps": {}, "problems": []}
-    sets = STOCK_SETS[api]
+    result = {"mode": "-".join([f"stock-{api}", *(name.split("/")[-1] for name in args.map)]), "maps": {}, "problems": []}
+    sets = {name: {"r_lightProfiles": "1", **changes} for name, changes in STOCK_SETS[api].items()}
     keys = sorted({key for changes in sets.values() for key in changes})
     for name in args.map or STOCK_MAPS:
         views = stock_views(args.basepath, name)
