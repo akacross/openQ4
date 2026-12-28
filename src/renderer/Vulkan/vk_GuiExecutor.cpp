@@ -89,6 +89,10 @@
 #include "shaders/gui_shaders_spv.h"
 #include "shaders/pbr_blend_spv.h"
 #include "shaders/pbr_blend_hdr_spv.h"
+#include "shaders/point_split_spv.h"
+#include "shaders/point_split_hdr_spv.h"
+#include "shaders/point_split_blend_spv.h"
+#include "shaders/point_split_blend_hdr_spv.h"
 #include "shaders/temporal_resolve_spv.h"
 #include "shaders/target_test_spv.h"
 #include "shaders/color_resolve_spv.h"
@@ -447,6 +451,8 @@ enum vkSpecialPipelineKind_t {
 	VK_SPECIAL_PBR_BLEND_INTERACTION,
 	VK_SPECIAL_PBR_BLEND_SHADOW_INTERACTION,
 	VK_SPECIAL_PBR_BLEND_POINT_SHADOW_INTERACTION,
+	VK_SPECIAL_POINT_SPLIT_INTERACTION,
+	VK_SPECIAL_PBR_BLEND_POINT_SPLIT_INTERACTION,
 	VK_SPECIAL_PBR_BLEND_PROBE_ENVIRONMENT,
 	VK_SPECIAL_PBR_BLEND_BAKED_ENVIRONMENT,
 	VK_SPECIAL_PBR_BLEND_BAKED_PROBE_ENVIRONMENT,
@@ -2439,6 +2445,27 @@ static VkBlendFactor VK_BlendFactorFromGLSDst( int bits ) {
 	}
 }
 
+// r_shadowMapPointSplit: the point receiver that samples a light's resident
+// static cube and its movers cube together. Modules, pipelines and descriptor
+// sets are made when a view first asks for them, so a session that leaves the
+// option off holds none.
+static const int VK_POINT_SPLIT_MAX_SETS = 256;
+struct vkPointSplitDescriptor_t {
+	VkImageView staticCube, moversCube;
+	VkDescriptorSet set;
+};
+static VkShaderModule vkPointSplitModules[2][2];	// [blend layer][linear HDR scene]
+static VkDescriptorPool vkPointSplitPools[VK_FRAMES_IN_FLIGHT];
+static vkPointSplitDescriptor_t vkPointSplitDescriptors[VK_FRAMES_IN_FLIGHT][VK_POINT_SPLIT_MAX_SETS];
+static int vkPointSplitSetCounts[VK_FRAMES_IN_FLIGHT];
+static bool vkPointSplitPoolReady[VK_FRAMES_IN_FLIGHT];
+
+static bool VK_Exec_IsPointSplitModule( VkShaderModule module ) {
+	return module != VK_NULL_HANDLE
+		&& ( module == vkPointSplitModules[0][0] || module == vkPointSplitModules[0][1]
+			|| module == vkPointSplitModules[1][0] || module == vkPointSplitModules[1][1] );
+}
+
 // shared graphics-pipeline assembly for the GUI, cube-texgen, interaction,
 // shadow-caster, and stencil-shadow variants: everything except the shader
 // modules, vertex input, and pipeline layout is identical (dynamic
@@ -2471,6 +2498,7 @@ static void VK_Exec_DescribePipeline( VkShaderModule vertModule, VkShaderModule 
 	else if ( fragModule == vkExec.bakedProbeEnvironmentFragModule ) base = "baked_probe_env";
 	else if ( fragModule == vkExec.interactionShadowFragModule ) base = "interaction_shadow";
 	else if ( fragModule == vkExec.interactionShadowPointFragModule ) base = "interaction_shadow_point";
+	else if ( VK_Exec_IsPointSplitModule( fragModule ) ) base = "interaction_point_split";
 	else if ( fragModule == vkExec.casterFragModule ) base = "shadow_caster";
 	else if ( fragModule == vkExec.pointCasterFragModule ) {
 		base = ( vertModule == vkExec.pointCasterLayeredVertModule )
@@ -3623,6 +3651,134 @@ VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode ) {
 	return VK_Exec_StoreSpecialPipeline( kind, target,
 		VK_Exec_CreatePipeline( vertModule, fragModule, &vertexInput,
 			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, layout, false, false, target ) );
+}
+
+static VkShaderModule VK_Exec_PointSplitModule( bool blendLayer, bool hdr ) {
+	VkShaderModule &module = vkPointSplitModules[blendLayer][hdr];
+	if ( module == VK_NULL_HANDLE ) {
+		const struct {
+			const unsigned char *code;
+			unsigned int size;
+		} spv[2][2] = {
+			{ { vk_point_split_interaction_shadow_point_frag_spv, vk_point_split_interaction_shadow_point_frag_spv_size },
+			  { vk_point_split_hdr_interaction_shadow_point_frag_spv, vk_point_split_hdr_interaction_shadow_point_frag_spv_size } },
+			{ { vk_point_split_blend_interaction_shadow_point_frag_spv, vk_point_split_blend_interaction_shadow_point_frag_spv_size },
+			  { vk_point_split_blend_hdr_interaction_shadow_point_frag_spv, vk_point_split_blend_hdr_interaction_shadow_point_frag_spv_size } }
+		};
+		VkShaderModuleCreateInfo info = {};
+		info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+		info.codeSize = spv[blendLayer][hdr].size;
+		info.pCode = (const uint32_t *)spv[blendLayer][hdr].code;
+		if ( vkCreateShaderModule( vkCtx.device, &info, NULL, &module ) != VK_SUCCESS ) {
+			module = VK_NULL_HANDLE;
+		}
+	}
+	return module;
+}
+
+VkPipeline VK_Exec_PointShadowSplitPipeline( bool blendLayer ) {
+	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
+	const vkSpecialPipelineKind_t kind = blendLayer
+		? VK_SPECIAL_PBR_BLEND_POINT_SPLIT_INTERACTION : VK_SPECIAL_POINT_SPLIT_INTERACTION;
+	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target );
+	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }
+	if ( cached != VK_NULL_HANDLE ) { return cached; }
+	const VkPipelineLayout layout = blendLayer
+		? vkPBRBlendShadowInteractionLayout : vkExec.directShadowInteractionPipelineLayout;
+	if ( vkExec.interactionShadowPointVertModule == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ) { return VK_NULL_HANDLE; }
+	const VkShaderModule fragment = VK_Exec_PointSplitModule( blendLayer, target.hdrAccumulation );
+	if ( fragment == VK_NULL_HANDLE ) { return VK_NULL_HANDLE; }
+	VkVertexInputBindingDescription binding;
+	VkVertexInputAttributeDescription attrs[6];
+	VkPipelineVertexInputStateCreateInfo vertexInput;
+	VK_Exec_InteractionVertexInput( binding, attrs, vertexInput );
+	return VK_Exec_StoreSpecialPipeline( kind, target,
+		VK_Exec_CreatePipeline( vkExec.interactionShadowPointVertModule, fragment, &vertexInput,
+			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, layout, false, false, target ) );
+}
+
+static void VK_Exec_PointSplitBeginFrame( int slot ) {
+	vkPointSplitSetCounts[slot] = 0;
+	vkPointSplitPoolReady[slot] = vkPointSplitPools[slot] == VK_NULL_HANDLE
+		|| vkResetDescriptorPool( vkCtx.device, vkPointSplitPools[slot], 0 ) == VK_SUCCESS;
+}
+
+// Set 7 for a pair of cubes, good for the frame being recorded. NULL once the
+// frame has used them all; the caller composes that light instead.
+VkDescriptorSet VK_Exec_PointShadowSplitSet( VkImageView staticCube, VkImageView moversCube,
+		VkSampler compareSampler, VkSampler rawSampler ) {
+	const int slot = vkExec.frameSlot;
+	if ( !vkExec.frameOpen || slot < 0 || slot >= VK_FRAMES_IN_FLIGHT || !vkPointSplitPoolReady[slot]
+			|| staticCube == VK_NULL_HANDLE || moversCube == VK_NULL_HANDLE
+			|| compareSampler == VK_NULL_HANDLE || rawSampler == VK_NULL_HANDLE
+			|| vkExec.shadowBlueNoiseView == VK_NULL_HANDLE || vkExec.shadowBlueNoiseSampler == VK_NULL_HANDLE ) {
+		return VK_NULL_HANDLE;
+	}
+	for ( int i = 0; i < vkPointSplitSetCounts[slot]; ++i ) {
+		const vkPointSplitDescriptor_t &cached = vkPointSplitDescriptors[slot][i];
+		if ( cached.staticCube == staticCube && cached.moversCube == moversCube ) { return cached.set; }
+	}
+	if ( vkPointSplitSetCounts[slot] >= VK_POINT_SPLIT_MAX_SETS ) { return VK_NULL_HANDLE; }
+	// the shadow set layout's six images and its ring
+	static const uint32_t imageBindings[5] = { 0, 2, 3, 4, 6 };
+	if ( vkPointSplitPools[slot] == VK_NULL_HANDLE ) {
+		VkDescriptorPoolSize sizes[] = {
+			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_POINT_SPLIT_MAX_SETS * 6 },
+			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_POINT_SPLIT_MAX_SETS }
+		};
+		VkDescriptorPoolCreateInfo info = {};
+		info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+		info.maxSets = VK_POINT_SPLIT_MAX_SETS;
+		info.poolSizeCount = 2;
+		info.pPoolSizes = sizes;
+		if ( vkCreateDescriptorPool( vkCtx.device, &info, NULL, &vkPointSplitPools[slot] ) != VK_SUCCESS ) {
+			vkPointSplitPools[slot] = VK_NULL_HANDLE;
+			return VK_NULL_HANDLE;
+		}
+	}
+	vkPointSplitDescriptor_t item = { staticCube, moversCube, VK_NULL_HANDLE };
+	VkDescriptorSetAllocateInfo allocate = {};
+	allocate.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocate.descriptorPool = vkPointSplitPools[slot];
+	allocate.descriptorSetCount = 1;
+	allocate.pSetLayouts = &vkExec.shadowSetLayout;
+	if ( vkAllocateDescriptorSets( vkCtx.device, &allocate, &item.set ) != VK_SUCCESS ) { return VK_NULL_HANDLE; }
+	const VkImageLayout depthLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	const VkDescriptorImageInfo images[5] = {
+		{ compareSampler, staticCube, depthLayout },
+		{ rawSampler, staticCube, depthLayout },
+		{ compareSampler, moversCube, depthLayout },
+		{ rawSampler, moversCube, depthLayout },
+		{ vkExec.shadowBlueNoiseSampler, vkExec.shadowBlueNoiseView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+	};
+	const VkDescriptorBufferInfo ring = { vkExec.uniformRings[slot].buffer, 0, VK_SHADOW_UNIFORM_SLICE_BYTES };
+	VkWriteDescriptorSet writes[6] = {};
+	for ( int i = 0; i < 6; ++i ) {
+		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[i].dstSet = item.set;
+		writes[i].dstBinding = i < 5 ? imageBindings[i] : 1;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = i < 5
+			? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		if ( i < 5 ) { writes[i].pImageInfo = &images[i]; } else { writes[i].pBufferInfo = &ring; }
+	}
+	vkUpdateDescriptorSets( vkCtx.device, 6, writes, 0, NULL );
+	vkPointSplitDescriptors[slot][vkPointSplitSetCounts[slot]++] = item;
+	return item.set;
+}
+
+static void VK_Exec_PointSplitShutdown() {
+	for ( int slot = 0; slot < VK_FRAMES_IN_FLIGHT; ++slot ) {
+		if ( vkPointSplitPools[slot] != VK_NULL_HANDLE ) { vkDestroyDescriptorPool( vkCtx.device, vkPointSplitPools[slot], NULL ); }
+		vkPointSplitPools[slot] = VK_NULL_HANDLE;
+		vkPointSplitSetCounts[slot] = 0;
+		vkPointSplitPoolReady[slot] = false;
+	}
+	for ( int i = 0; i < 4; ++i ) {
+		VkShaderModule &module = vkPointSplitModules[i >> 1][i & 1];
+		if ( module != VK_NULL_HANDLE ) { vkDestroyShaderModule( vkCtx.device, module, NULL ); }
+		module = VK_NULL_HANDLE;
+	}
 }
 
 VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline() {
@@ -7328,6 +7484,7 @@ void VK_GuiExecutor_Shutdown( void ) {
 		vkDestroyPipelineLayout( vkCtx.device, vkExec.probeEnvironmentPipelineLayout, NULL );
 	}
 	VK_Exec_PBRBlendShutdown();
+	VK_Exec_PointSplitShutdown();
 	VK_Exec_InteractionEffectsShutdown();
 	VK_Exec_BakedShutdown();
 	VK_MaterialPrograms_Shutdown();
@@ -8017,6 +8174,7 @@ bool VK_GuiExecutor_BeginFrame( void ) {
 	VK_StaticGeo_BeginFrame( slot );
 	VK_Exec_BakedBeginFrame( slot );
 	VK_Exec_PBRBlendBeginFrame( slot );
+	VK_Exec_PointSplitBeginFrame( slot );
 	VK_Exec_InteractionEffectsBeginFrame( slot );
 	VK_MaterialPrograms_BeginFrame( slot );
 	if ( r_vkResourceProfile.GetBool() ) { ++vkResourceProfile.frames; }
@@ -12856,6 +13014,7 @@ bool VK_GuiExecutor_ReadPixels( int x, int y, int width, int height, void *pixel
 		VK_StaticGeo_BeginFrame( submittedSlot );
 		VK_Exec_BakedBeginFrame( submittedSlot );
 		VK_Exec_PBRBlendBeginFrame( submittedSlot );
+		VK_Exec_PointSplitBeginFrame( submittedSlot );
 		VK_Exec_InteractionEffectsBeginFrame( submittedSlot );
 		VK_MaterialPrograms_BeginFrame( submittedSlot );
 		vkExec.vertexRings[ submittedSlot ].overflowWarned = false;

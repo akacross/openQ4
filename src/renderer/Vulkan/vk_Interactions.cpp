@@ -180,6 +180,7 @@ VkPipeline VK_Exec_ShadowInteractionPipeline( void );
 VkPipeline VK_Exec_PointShadowInteractionPipeline( void );
 VkPipelineLayout VK_Exec_ShadowInteractionPipelineLayout( void );
 VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode );
+VkPipeline VK_Exec_PointShadowSplitPipeline( bool blendLayer );
 VkPipelineLayout VK_Exec_PBRBlendInteractionPipelineLayout( bool shadowed );
 VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline();
 VkPipelineLayout VK_Exec_PBRBlendProbeEnvironmentPipelineLayout();
@@ -399,6 +400,7 @@ typedef struct vkInterPass_s {
 	VkPipeline			pipelineUnshadowed;
 	VkPipeline			pipelineShadowed;		// projected receiver (atlas)
 	VkPipeline			pipelinePointShadowed;	// point receiver (cube)
+	VkPipeline			pipelinePointSplit;		// the same beside a movers cube (r_shadowMapPointSplit)
 	VkPipelineLayout	layoutShadowed;
 	VkDescriptorSet		shadowSetAtlas;		// the executor's atlas set (projected lights)
 	VkDescriptorSet		shadowSet;			// active light's set-7 set (atlas or cube)
@@ -469,6 +471,13 @@ typedef struct vkInterPass_s {
 } vkInterPass_t;
 
 static vkInterPass_t interPass;
+
+// The point receiver a pass needs: for the one cube that holds every caster,
+// or for a resident static cube with a movers cube beside it.
+static VkPipeline VK_Inter_PointPipeline( const vkShadowPassState_t *passState ) {
+	return passState != NULL && passState->splitMovers
+		? interPass.pipelinePointSplit : interPass.pipelinePointShadowed;
+}
 
 typedef struct vkInterParallelDraw_s {
 	VkPipeline			pipeline;
@@ -3695,10 +3704,13 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 	const VkPipelineLayout layout = shadowDraw ? interPass.layoutShadowed : interPass.layout;
 	vkPBRDirectInteraction_t pbr;
 	const bool nativePBR = allowNativePBR && VK_PBRDirectInteraction( din, pbr );
+	const bool pointSplit = shadowDraw && interPass.shadowMode == 2
+			&& interPass.shadowPassState != NULL && interPass.shadowPassState->splitMovers;
 	// Keep the shadowed draw on the ordinary layout when the extra material
 	// textures exceed this device's sampler limit. RT has a separate layout.
 	if ( nativePBR && pbr.blend.enabled && shadowDraw && interPass.shadowMode != 3
-			&& VK_Exec_PBRBlendInteractionPipelineLayout( true ) == VK_NULL_HANDLE ) {
+			&& ( VK_Exec_PBRBlendInteractionPipelineLayout( true ) == VK_NULL_HANDLE
+				|| ( pointSplit && VK_Exec_PointShadowSplitPipeline( true ) == VK_NULL_HANDLE ) ) ) {
 		pbr.blend.enabled = false;
 	}
 	const bool blendPBR = nativePBR && pbr.blend.enabled;
@@ -3710,7 +3722,8 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 			activeLayout = VK_RayTracing_ShadowInteractionPipelineLayout( true );
 		} else {
 			const bool blendShadow = shadowDraw && interPass.shadowMode != 3;
-			blendPipeline = VK_Exec_PBRBlendInteractionPipeline( blendShadow ? interPass.shadowMode : 0 );
+			blendPipeline = pointSplit ? VK_Exec_PointShadowSplitPipeline( true )
+				: VK_Exec_PBRBlendInteractionPipeline( blendShadow ? interPass.shadowMode : 0 );
 			activeLayout = VK_Exec_PBRBlendInteractionPipelineLayout( blendShadow );
 		}
 		if ( blendPipeline == VK_NULL_HANDLE || activeLayout == VK_NULL_HANDLE ) {
@@ -3973,7 +3986,7 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 			item.isBlendPBR = false;
 		} else {
 			item.pipeline = interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-					: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+					: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 					: interPass.shadowMode == 1 ? interPass.pipelineShadowed
 					: interPass.pipelineUnshadowed;
 			item.layout = layout;
@@ -4034,7 +4047,7 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 		VK_Exec_InvalidateStateCacheDescriptors();
 		VK_Exec_CmdBindPipeline( interPass.cmd,
 				interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-				: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+				: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 				: interPass.shadowMode == 1 ? interPass.pipelineShadowed : interPass.pipelineUnshadowed );
 	} else if ( rtShadowOverflowFallback ) {
 		// Fall back cleanly to the unshadowed interaction pipeline for this draw,
@@ -4275,7 +4288,7 @@ static void VK_DrawCustomLightingStage( const shaderStage_t *surfaceStage,
 		VK_Exec_InvalidateStateCache();
 		VK_Exec_CmdBindPipeline( interPass.cmd,
 			interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-			: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+			: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 			: interPass.shadowMode == 1 ? interPass.pipelineShadowed : interPass.pipelineUnshadowed );
 		return;
 	}
@@ -4345,7 +4358,16 @@ static void VK_Inter_PrepareShadowBlockTemplate( void ) {
 		pointBlock.samplingParams[ 2 ] = state->vLight != NULL
 				? idMath::ClampFloat( 0.0f, 1.0f, state->vLight->shadowMapFade ) : 0.0f;
 		pointBlock.debugParams[ 0 ] = VK_ShadowMap_DebugModeValue();
-		if ( passState->momentValid ) {
+		if ( passState->splitMovers ) {
+			// such a light has no moments: the same block carries its movers cube
+			const pointShadowSplitReceiver_t movers = PointShadowSplit_Receiver(
+					R_ShadowMapPointReceiverSettings( state->pointFar, passState->moversSize ).texelBiasScale,
+					state->tileSize, passState->moversSize );
+			memcpy( pointBlock.momentRect, passState->moversCone, sizeof( pointBlock.momentRect ) );
+			pointBlock.momentParams[ 0 ] = movers.texelScale;
+			pointBlock.momentParams[ 1 ] = movers.texelBias;
+			pointBlock.momentParams[ 2 ] = movers.ownKernel ? 1.0f : 0.0f;
+		} else if ( passState->momentValid ) {
 			memcpy( pointBlock.momentRect, passState->momentAtlas, sizeof( pointBlock.momentRect ) );
 			VK_Inter_MomentParams( pointBlock.momentParams, pointBlock.filterParams[ 0 ] );
 		}
@@ -4512,7 +4534,7 @@ static void VK_Inter_SelectShadowMode( const vkShadowLightState_t *state,
 		state = NULL;
 		passState = NULL;
 	}
-	if ( wantMode == 2 && ( interPass.pipelinePointShadowed == VK_NULL_HANDLE
+	if ( wantMode == 2 && ( VK_Inter_PointPipeline( passState ) == VK_NULL_HANDLE
 			|| passState->pointSet == VK_NULL_HANDLE ) ) {
 		wantMode = 0;
 		state = NULL;
@@ -4530,13 +4552,14 @@ static void VK_Inter_SelectShadowMode( const vkShadowLightState_t *state,
 		return;
 	}
 
-	if ( wantMode != interPass.shadowMode ) {
+	if ( wantMode != interPass.shadowMode || ( wantMode == 2
+			&& VK_Inter_PointPipeline( passState ) != VK_Inter_PointPipeline( interPass.shadowPassState ) ) ) {
 		interPass.shadowMode = wantMode;
 		VkPipeline pipeline = interPass.pipelineUnshadowed;
 		if ( wantMode == 1 ) {
 			pipeline = interPass.pipelineShadowed;
 		} else if ( wantMode == 2 ) {
-			pipeline = interPass.pipelinePointShadowed;
+			pipeline = VK_Inter_PointPipeline( passState );
 		}
 		if ( !interPass.parallelCapture ) {
 			VK_Exec_CmdBindPipeline( interPass.cmd, pipeline );
@@ -6108,7 +6131,7 @@ static void VK_Inter_FlushParallelDraws( bool restorePrimaryBaseline ) {
 				}
 				VK_Exec_CmdSetFrontFace( interPass.cmd, canonicalFront );
 				VkPipeline curPipe = interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-						: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+						: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 						: interPass.shadowMode == 1 ? interPass.pipelineShadowed
 						: interPass.pipelineUnshadowed;
 				if ( curPipe != VK_NULL_HANDLE ) {
@@ -6163,7 +6186,7 @@ static void VK_Inter_FlushParallelDraws( bool restorePrimaryBaseline ) {
 		}
 		VK_Exec_CmdSetFrontFace( interPass.cmd, canonicalFront );
 		VkPipeline curPipe = interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-				: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+				: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 				: interPass.shadowMode == 1 ? interPass.pipelineShadowed
 				: interPass.pipelineUnshadowed;
 		if ( curPipe != VK_NULL_HANDLE ) {
@@ -6583,6 +6606,8 @@ void VK_Interactions_DrawLights( const viewDef_t *viewDef ) {
 	if ( preparedShadowLights > 0 ) {
 		interPass.pipelineShadowed = VK_Exec_ShadowInteractionPipeline();
 		interPass.pipelinePointShadowed = VK_Exec_PointShadowInteractionPipeline();
+		interPass.pipelinePointSplit = r_shadowMapPointSplit.GetBool()
+				? VK_Exec_PointShadowSplitPipeline( false ) : VK_NULL_HANDLE;
 		interPass.layoutShadowed = VK_Exec_DirectShadowInteractionPipelineLayout();
 		if ( interPass.layoutShadowed != VK_NULL_HANDLE
 				&& ( interPass.pipelineShadowed != VK_NULL_HANDLE || interPass.pipelinePointShadowed != VK_NULL_HANDLE ) ) {

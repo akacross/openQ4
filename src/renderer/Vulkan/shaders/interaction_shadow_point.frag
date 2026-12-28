@@ -26,9 +26,16 @@ layout(set = 7, binding = 0) uniform samplerCubeShadow shadowCompareMap;
 layout(set = 7, binding = 2) uniform samplerCube shadowRawMap;
 // r_shadowMapTranslucentMoments: the moment atlas, one map per color channel;
 // a point light's six faces are a 3x2 block of face tiles in it
+#ifdef VK_POINT_SHADOW_SPLIT
+// r_shadowMapPointSplit: the maps above are the light's resident static cube
+// and these hold its live casters alone. Such a light has no moments.
+layout(set = 7, binding = 3) uniform samplerCubeShadow shadowMoversCompareMap;
+layout(set = 7, binding = 4) uniform samplerCube shadowMoversRawMap;
+#else
 layout(set = 7, binding = 3) uniform sampler2D shadowMomentMapR;
 layout(set = 7, binding = 4) uniform sampler2D shadowMomentMapG;
 layout(set = 7, binding = 5) uniform sampler2D shadowMomentMapB;
+#endif
 layout(set = 7, binding = 6) uniform sampler2D shadowBlueNoiseMap;
 
 layout(push_constant) uniform InteractionPushConstants {
@@ -69,11 +76,43 @@ layout(set = 7, binding = 1, std140) uniform ShadowBlock {
     vec4 filterParams;   // x: radius, y: taps, z: mode, w: cube texel scale
     vec4 samplingParams; // x: hardware compare enabled, y: blue-noise temporal phase [0..1), z: shadow distance fade [0..1]
     vec4 debugParams;    // x: r_shadowMapDebugMode, y: receiver fallback reason
+#ifdef VK_POINT_SHADOW_SPLIT
+    vec4 moversCone;     // directions the live casters cover: xyz axis, w cosine
+    vec4 moversParams;   // x: movers texel scale, y: movers texel depth bias, z: 1 = filtered on its own
+#else
     vec4 momentRect;     // xy: face-block origin UV, z: face tile UV size (<= 0: no moments), w: 1 / moment atlas size
     vec4 momentParams;   // x: density, y: min variance, z: bleed reduction, w: filter radius in texels
+#endif
 } shadow;
 
+#ifndef VK_POINT_SHADOW_SPLIT
 #include "shadow_moment_resolve.glsl"
+#endif
+
+// The filter below reads the cube only through these. The split variant sends
+// them to the static cube, the movers cube, or the nearer of the two, and the
+// texel terms follow, so the same filter can run on a smaller movers cube.
+#ifdef VK_POINT_SHADOW_SPLIT
+const int kPointShadowStatic = 0;
+const int kPointShadowMovers = 1;
+const int kPointShadowBoth = 2;
+int gPointShadowSource = kPointShadowStatic;
+float gPointShadowTexelScale = 0.0;
+float gPointShadowTexelDepthBias = 0.0;
+
+float PointShadowSourceCompare(vec3 direction, float compareDepth);
+vec4 PointShadowSourceGather(vec3 direction);
+
+#define POINT_SHADOW_COMPARE(direction, compareDepth) PointShadowSourceCompare(direction, compareDepth)
+#define POINT_SHADOW_GATHER(direction) PointShadowSourceGather(direction)
+#define POINT_SHADOW_TEXEL_SCALE gPointShadowTexelScale
+#define POINT_SHADOW_TEXEL_BIAS gPointShadowTexelDepthBias
+#else
+#define POINT_SHADOW_COMPARE(direction, compareDepth) texture(shadowCompareMap, vec4(direction, compareDepth))
+#define POINT_SHADOW_GATHER(direction) textureGather(shadowRawMap, direction, 0)
+#define POINT_SHADOW_TEXEL_SCALE shadow.filterParams.w
+#define POINT_SHADOW_TEXEL_BIAS shadow.biasParams.z
+#endif
 
 layout(location = 0) in vec2 vBumpTexCoord;
 layout(location = 1) in vec2 vDiffuseTexCoord;
@@ -173,7 +212,7 @@ float ShadowReceiverBias() {
     float normalBias = ShadowDebugModeIs(kShadowDebugReceiverPlaneBiasOff)
         ? 0.0 : shadow.biasParams.y;
     float scalarBias = shadow.biasParams.x + normalBias * sinTheta;
-    float texelBias = shadow.biasParams.z * (1.0 + slopeBias);
+    float texelBias = POINT_SHADOW_TEXEL_BIAS * (1.0 + slopeBias);
     return max(max(scalarBias, 0.0), max(texelBias, 0.0));
 }
 
@@ -183,11 +222,15 @@ float ApplyPointShadowFade(float shadowFactor) {
     }
     return shadowFactor;
 }
+#ifdef VK_POINT_SHADOW_SPLIT
+// SampleShadowFactor fades the combined result once
+#define ApplyPointShadowFade(shadowFactor) (shadowFactor)
+#endif
 
 float PointShadowCompareDepth(vec3 direction, float compareDepth) {
     float lit;
     if (shadow.samplingParams.x > 0.5) {
-        lit = texture(shadowCompareMap, vec4(direction, compareDepth));
+        lit = POINT_SHADOW_COMPARE(direction, compareDepth);
     } else {
         float storedDepth = texture(shadowRawMap, direction).r;
         lit = compareDepth <= storedDepth ? 1.0 : 0.0;
@@ -218,6 +261,61 @@ void PointShadowCubeAxes(vec3 direction, out vec3 face, out vec3 axisS, out vec3
         axisT = vec3(0.0, -1.0, 0.0);
     }
 }
+
+#ifdef VK_POINT_SHADOW_SPLIT
+// One bilinear comparison against the nearer of the two cubes. The product of
+// the two filtered answers is not that: where a door closes on its frame each
+// cube lights the half the other shadows. Only a lookup partly lit in both
+// needs its four texels compared one by one.
+// (GL shadow_point_interaction.fs PointShadowCompareBoth.)
+float PointShadowCompareBoth(vec3 direction, float compareDepth) {
+    float still = texture(shadowCompareMap, vec4(direction, compareDepth));
+    if (still <= 0.0) {
+        return 0.0;
+    }
+    float moving = texture(shadowMoversCompareMap, vec4(direction, compareDepth));
+    if (moving <= 0.0 || still >= 1.0) {
+        return moving;
+    }
+    if (moving >= 1.0 || gPointShadowTexelScale <= 0.0) {
+        return min(still, moving);
+    }
+    vec3 face, axisS, axisT;
+    PointShadowCubeAxes(direction, face, axisS, axisT);
+    vec2 st = vec2(dot(direction, axisS), dot(direction, axisT)) / dot(direction, face);
+    vec2 grid = (st + 1.0) / gPointShadowTexelScale - 0.5;
+    vec2 weight = fract(grid);
+    vec2 lower = (floor(grid) + 0.5) * gPointShadowTexelScale - 1.0;
+    vec4 a = vec4(face + axisS * lower.x + axisT * lower.y, compareDepth);
+    vec4 b = a + vec4(axisS * gPointShadowTexelScale, 0.0);
+    vec4 c = a + vec4(axisT * gPointShadowTexelScale, 0.0);
+    vec4 d = b + vec4(axisT * gPointShadowTexelScale, 0.0);
+    vec4 lit = min(
+        vec4(texture(shadowCompareMap, a), texture(shadowCompareMap, b),
+            texture(shadowCompareMap, c), texture(shadowCompareMap, d)),
+        vec4(texture(shadowMoversCompareMap, a), texture(shadowMoversCompareMap, b),
+            texture(shadowMoversCompareMap, c), texture(shadowMoversCompareMap, d)));
+    return mix(mix(lit.x, lit.y, weight.x), mix(lit.z, lit.w, weight.x), weight.y);
+}
+
+float PointShadowSourceCompare(vec3 direction, float compareDepth) {
+    if (gPointShadowSource == kPointShadowBoth) {
+        return PointShadowCompareBoth(direction, compareDepth);
+    }
+    return gPointShadowSource == kPointShadowMovers
+        ? texture(shadowMoversCompareMap, vec4(direction, compareDepth))
+        : texture(shadowCompareMap, vec4(direction, compareDepth));
+}
+
+vec4 PointShadowSourceGather(vec3 direction) {
+    if (gPointShadowSource == kPointShadowMovers) {
+        return textureGather(shadowMoversRawMap, direction, 0);
+    }
+    vec4 depths = textureGather(shadowRawMap, direction, 0);
+    return gPointShadowSource == kPointShadowBoth
+        ? min(depths, textureGather(shadowMoversRawMap, direction, 0)) : depths;
+}
+#endif
 
 vec3 PointShadowTexelDirection(vec3 direction, float texelScale) {
     vec3 face, axisS, axisT;
@@ -290,7 +388,7 @@ float PointShadowFilteredCompare(vec3 direction, float depth, float bias, float 
 }
 
 float SamplePointShadowCompare(vec3 direction, float depth) {
-    return PointShadowFilteredCompare(direction, depth, ShadowReceiverBias(), shadow.filterParams.w, shadow.samplingParams.x > 0.5);
+    return PointShadowFilteredCompare(direction, depth, ShadowReceiverBias(), POINT_SHADOW_TEXEL_SCALE, shadow.samplingParams.x > 0.5);
 }
 
 float RawPointShadowDepth(vec3 direction) {
@@ -307,7 +405,7 @@ float PointShadowGatherQuad(vec3 face, vec3 axisS, vec3 axisT,
         float depth, float bias,
         float wS0, float wS1, float wT0, float wT1) {
     vec3 midDir = face + axisS * (0.5 * (s0 + s1)) + axisT * (0.5 * (t0 + t1));
-    vec4 depths = textureGather(shadowRawMap, midDir, 0);
+    vec4 depths = POINT_SHADOW_GATHER(midDir);
     vec4 sVec = vec4(s0, s1, s1, s0);
     vec4 tVec = vec4(t1, t1, t0, t0);
     vec4 denom = vec4(denom0) + dS * sVec + dT * tVec;
@@ -340,7 +438,7 @@ float PointShadowGatherQuad(vec3 face, vec3 axisS, vec3 axisT,
 // (GL shadow_point_interaction.fs SamplePointShadowGrid.)
 float SamplePointShadowGrid(vec3 direction, float depth) {
     float bias = ShadowReceiverBias();
-    float texelScale = shadow.filterParams.w;
+    float texelScale = POINT_SHADOW_TEXEL_SCALE;
     vec3 face, axisS, axisT;
     PointShadowCubeAxes(direction, face, axisS, axisT);
     vec2 st = vec2(dot(direction, axisS), dot(direction, axisT)) / dot(direction, face);
@@ -379,10 +477,10 @@ float SamplePointShadowGrid(vec3 direction, float depth) {
             float tMid01 = lower.y - 0.5 * texelScale;
             float tMid23 = lower.y + 1.5 * texelScale;
             vec4 c = vec4(compareDepth);
-            vec4 g00 = step(c, textureGather(shadowRawMap, face + axisS * sMid01 + axisT * tMid01, 0));
-            vec4 g10 = step(c, textureGather(shadowRawMap, face + axisS * sMid23 + axisT * tMid01, 0));
-            vec4 g01 = step(c, textureGather(shadowRawMap, face + axisS * sMid01 + axisT * tMid23, 0));
-            vec4 g11 = step(c, textureGather(shadowRawMap, face + axisS * sMid23 + axisT * tMid23, 0));
+            vec4 g00 = step(c, POINT_SHADOW_GATHER(face + axisS * sMid01 + axisT * tMid01));
+            vec4 g10 = step(c, POINT_SHADOW_GATHER(face + axisS * sMid23 + axisT * tMid01));
+            vec4 g01 = step(c, POINT_SHADOW_GATHER(face + axisS * sMid01 + axisT * tMid23));
+            vec4 g11 = step(c, POINT_SHADOW_GATHER(face + axisS * sMid23 + axisT * tMid23));
             float lit = dot(g00, vec4(wS0, 1.0, wT0, wS0 * wT0))
                 + dot(g10, vec4(1.0, wS3, wS3 * wT0, wT0))
                 + dot(g01, vec4(wS0 * wT3, wT3, 1.0, wS0))
@@ -393,8 +491,8 @@ float SamplePointShadowGrid(vec3 direction, float depth) {
         for (int j = -1; j <= 1; j++) {
             vec3 rowBase = face + axisT * (st.y + float(j) * texelScale);
             for (int i = -1; i <= 1; i++) {
-                lit += texture(shadowCompareMap,
-                    vec4(rowBase + axisS * (st.x + float(i) * texelScale), compareDepth));
+                lit += POINT_SHADOW_COMPARE(
+                    rowBase + axisS * (st.x + float(i) * texelScale), compareDepth);
             }
         }
         return ApplyPointShadowFade(lit * (1.0 / 9.0));
@@ -438,7 +536,7 @@ float SamplePointShadowGrid(vec3 direction, float depth) {
                     / (abs(denominator) > 1.0e-5 ? denominator : 1.0);
                 float texelDepth = (abs(denominator) > 1.0e-5 && planeDepth > 0.0 && planeDepth < 1.0)
                     ? planeDepth : depth;
-                texelLit = ApplyPointShadowFade(texture(shadowCompareMap, vec4(texel, texelDepth - bias)));
+                texelLit = ApplyPointShadowFade(POINT_SHADOW_COMPARE(texel, texelDepth - bias));
             }
             lit += texelLit * weightS * weightT;
         }
@@ -446,6 +544,12 @@ float SamplePointShadowGrid(vec3 direction, float depth) {
     return lit * (1.0 / 9.0);
 }
 
+#ifdef VK_POINT_SHADOW_SPLIT
+// A light with translucent casters is never cached, so it is never split.
+vec3 SamplePointTranslucentShadow() {
+    return vec3(1.0);
+}
+#else
 // The moment-atlas texel a cube lookup would reach. Face selection and face
 // coordinates follow the cube-map rules PointShadowCubeAxes encodes, and the
 // face tiles were drawn with the depth cube's own face transforms, so the
@@ -514,7 +618,11 @@ vec3 SamplePointTranslucentShadow() {
         ResolveTranslucentShadowMoments(momentsG, depth, shadow.momentParams),
         ResolveTranslucentShadowMoments(momentsB, depth, shadow.momentParams)));
 }
+#endif
 
+#ifdef VK_POINT_SHADOW_SPLIT
+#define SampleShadowFactor SampleShadowSource
+#endif
 float SampleShadowFactor() {
     float far = shadow.lightOriginFar.w;
     // !(far > 0) also rejects NaN
@@ -530,7 +638,7 @@ float SampleShadowFactor() {
 
     float filterRadius = ShadowDebugModeIs(kShadowDebugPCFOff)
         ? 0.0 : shadow.filterParams.x;
-    if (filterRadius <= 0.0 || shadow.filterParams.w <= 0.0) {
+    if (filterRadius <= 0.0 || POINT_SHADOW_TEXEL_SCALE <= 0.0) {
         return SamplePointShadowCompare(direction, depth);
     }
     // nine fixed taps at a one-texel radius, hardware comparison: the shipped default
@@ -544,11 +652,11 @@ float SampleShadowFactor() {
         ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
     vec3 tangent = SafeNormalize(cross(up, direction));
     vec3 bitangent = cross(direction, tangent);
-    float tap = shadow.filterParams.w * filterRadius;
+    float tap = POINT_SHADOW_TEXEL_SCALE * filterRadius;
     vec3 tapTangent = tangent * tap;
     vec3 tapBitangent = bitangent * tap;
     float bias = ShadowReceiverBias();
-    float texelScale = shadow.filterParams.w;
+    float texelScale = POINT_SHADOW_TEXEL_SCALE;
     bool hardwareCompare = shadow.samplingParams.x > 0.5;
 
     if (shadow.filterParams.z > 1.5) {
@@ -624,6 +732,36 @@ float SampleShadowFactor() {
     result += PointShadowFilteredCompare(SafeNormalize(direction + tapTangent * o12.x + tapBitangent * o12.y), depth, bias, texelScale, hardwareCompare);
     return result * (1.0 / 13.0);
 }
+
+#ifdef VK_POINT_SHADOW_SPLIT
+#undef SampleShadowFactor
+#undef ApplyPointShadowFade
+
+void SelectPointShadowSource(int source) {
+    gPointShadowSource = source;
+    gPointShadowTexelScale = source == kPointShadowMovers ? shadow.moversParams.x : shadow.filterParams.w;
+    gPointShadowTexelDepthBias = source == kPointShadowMovers ? shadow.moversParams.y : shadow.biasParams.z;
+}
+
+float SampleShadowFactor() {
+    bool reached = dot(vPointShadowVector, shadow.moversCone.xyz)
+        >= shadow.moversCone.w * length(vPointShadowVector);
+    bool ownKernel = shadow.moversParams.z > 0.5;
+    float lit = 1.0;
+    // Cubes of one size are combined texel by texel inside one filter. A
+    // smaller movers cube has texels of its own to filter, so the filter runs
+    // again on it, and the two answers multiply.
+    for (int i = 0; i < 2; i++) {
+        SelectPointShadowSource(i == 1 ? kPointShadowMovers
+            : (reached && !ownKernel ? kPointShadowBoth : kPointShadowStatic));
+        lit *= SampleShadowSource();
+        if (!reached || !ownKernel || lit <= 0.0) {
+            break;
+        }
+    }
+    return ApplyPointShadowFade(lit);
+}
+#endif
 
 // Vulkan admits shadow maps per light rather than per receiver surface, so a
 // receiver that reached this shader is always eligible and the reason the CPU
