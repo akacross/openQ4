@@ -142,7 +142,7 @@ struct transparencyFrameStats_t {
 	bool					overdrawCapEnabled;
 	bool					capRan;
 	bool					exactTileStats;
-	int						extraLayers;
+	int						capFade;
 	int						estimatedPeakLayers;
 	double					estimatedSavedNs;
 	double					estimatedCostNs;
@@ -972,11 +972,12 @@ static bool EmitBandGeometry( const engineParallelFor_t &parallelExec, bandGeome
 	const int vertBytes = static_cast<int>( ws.emittedVerts * sizeof( idDrawVert ) );
 	idDrawVert *verts = static_cast<idDrawVert *>( R_FrameAlloc( vertBytes ) );
 	EmitTransparencyVertices( ws,
-		[verts]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert ) {
+		[verts]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert, uint32_t strength ) {
 			const primSource_t &source = g_primSources[primIndex];
 			const candidateSurfInfo_t &info = g_viewCandidates[source.candidate];
 			for ( uint32_t v = 0; v < vertCount; ++v ) {
 				WriteBatchVertex( info, source.verts[source.corner[v]], verts[baseVert + v] );
+				ScaleVertexStrength( verts[baseVert + v].color, info.fadeMode, info.stream, strength );
 			}
 		},
 		[verts]( const BatchVertex_t *src, uint32_t vertCount, uint32_t baseVert ) {
@@ -1069,7 +1070,7 @@ static void RecordViewStats( unsigned long long startUs, transparencyFrameStats_
 			? ( 100.0 * ( 1.0 - viewStats.emittedScreenPixels / viewStats.uncappedScreenPixels ) )
 			: 0.0;
 		common->Printf(
-			"REN-29 transparency frame=%d: surfs %d->%d (abs=%d em=%d pass=%d) prims=%d cull=%d drop=%d clip=%d exempt=%d tris(abs=%d em=%d) cappedTiles=%d peakLayers=%d fillSaved=%.1f%% cpuUs=%.1f capRan=%d extraLayers=%d\n",
+			"REN-29 transparency frame=%d: surfs %d->%d (abs=%d em=%d pass=%d) prims=%d cull=%d drop=%d clip=%d exempt=%d tris(abs=%d em=%d) cappedTiles=%d peakLayers=%d fillSaved=%.1f%% cpuUs=%.1f capRan=%d capFade=%d\n",
 			viewStats.frameCount,
 			viewStats.eligibleSurfs,
 			viewStats.emittedSurfs,
@@ -1088,7 +1089,7 @@ static void RecordViewStats( unsigned long long startUs, transparencyFrameStats_
 			fillSavedPct,
 			viewStats.cpuUsec,
 			viewStats.capRan ? 1 : 0,
-			viewStats.extraLayers );
+			viewStats.capFade );
 	}
 }
 
@@ -1265,7 +1266,7 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 
 	// Decide whether to cap. A view that is not capped is still sorted, because
 	// going back to the classic draw order would show.
-	int capExtraLayers = overdrawCapEnabled ? 0 : -1;
+	int capFade = overdrawCapEnabled ? 0 : -1;
 	if ( overdrawCapEnabled && r_transparencyCapSkip.GetBool() && overlay == NULL ) {
 		viewGovernor_t *slot = mainView ? &FindViewGovernor( viewDef ) : g_mainGovernor;
 		if ( mainView && slot->lastFrame != tr.frameCount ) {
@@ -1279,22 +1280,21 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 			viewStats.estimatedPeakLayers = estimate.peakLayers;
 			viewStats.estimatedSavedNs = estimate.savedAreaPx * GpuNanosecondsPerPixel();
 			viewStats.estimatedCostNs = EstimateCapCostNs( estimate );
-			capExtraLayers = StepTransparencyCapGovernor( slot->governor, estimate, cfg,
-				viewStats.estimatedSavedNs, viewStats.estimatedCostNs );
+			capFade = StepTransparencyCapGovernor( slot->governor, estimate, viewStats.estimatedSavedNs, viewStats.estimatedCostNs );
 			slot->lastFrame = tr.frameCount;
 			g_mainGovernor = slot;
 		} else {
 			// The second eye and all subviews do what the first main view of the
 			// frame does: only a view that is drawn every frame can fade the cap.
 			const bool capping = slot != NULL && slot->lastFrame == tr.frameCount && slot->governor.capping;
-			capExtraLayers = capping ? slot->governor.extraLayers : -1;
+			capFade = capping ? slot->governor.capFade : -1;
 			if ( mainView ) {
 				g_mainGovernor = slot;
 			}
 		}
 	}
-	viewStats.capRan = capExtraLayers >= 0;
-	viewStats.extraLayers = Max( capExtraLayers, 0 );
+	viewStats.capRan = capFade >= 0;
+	viewStats.capFade = Max( capFade, 0 );
 
 	// From here on g_rebuiltSurfs holds everything from translucentBegin on.
 	g_rebuiltSurfs.clear();
@@ -1304,7 +1304,7 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 		bandGeometry_t geo;
 		bool replaceSurfs = false;
 		if ( band.process ) {
-			PlanTransparencyBatches( prims, band.firstPrim, band.endPrim, capExtraLayers, g_batchWorkspace,
+			PlanTransparencyBatches( prims, band.firstPrim, band.endPrim, capFade, g_batchWorkspace,
 				[]( uint32_t primIndex, BatchVertex_t verts[4] ) {
 					const primSource_t &source = g_primSources[primIndex];
 					for ( int v = 0; v < 4; ++v ) {
@@ -1397,7 +1397,7 @@ void R_TransparencyBatch_Status_f( const idCmdArgs &args ) {
 		"inputPrims=%d culledOffscreen=%d surviving=%d dropped=%d clipped=%d exemptSmall=%d "
 		"emittedVerts=%d absorbingTris=%d emissiveTris=%d cappedTiles=%d peakTileLayers=%d "
 		"droppedLayerSlots=%d uncappedPx=%.0f emittedPx=%.0f fillSaved=%.1f%% cpuUs=%.1f "
-		"capSkip=%d capRan=%d extraLayers=%d savedEstUs=%.1f costEstUs=%.1f tileStats=%s simd=%s\n",
+		"capSkip=%d capRan=%d capFade=%d savedEstUs=%.1f costEstUs=%.1f tileStats=%s simd=%s\n",
 		enabled ? 1 : 0,
 		batchOn ? 1 : 0,
 		capOn ? 1 : 0,
@@ -1433,7 +1433,7 @@ void R_TransparencyBatch_Status_f( const idCmdArgs &args ) {
 		st.cpuUsec,
 		r_transparencyCapSkip.GetBool() ? 1 : 0,
 		st.capRan ? 1 : 0,
-		st.extraLayers,
+		st.capFade,
 		st.estimatedSavedNs * 0.001,
 		st.estimatedCostNs * 0.001,
 		st.exactTileStats ? "exact" : "estimated",

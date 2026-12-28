@@ -58,8 +58,8 @@ static constexpr int MAX_TILES_Y = 128;
 static constexpr int MAX_LAYERS_CAP = 64;
 static constexpr int MAX_CLIP_POLY_VERTS = 16;
 
-// Largest cap while the governor fades capping in or out (K + extraLayers).
-static constexpr int MAX_EFFECTIVE_LAYERS = 8191;
+// Frames in which capping fades in or out.
+static constexpr int CAP_FADE_STEPS = 32;
 
 enum TransparencyStream_t : uint8_t {
 	STREAM_ABSORBING = 0,
@@ -129,7 +129,7 @@ struct BatchConfig_t {
 	float		minTileCoverage;
 	float		opacityCutoff;
 	int			parallelThreshold;
-	int			extraLayers = 0;			// layers added to the cap while the governor fades it
+	int			capFade = 0;				// 0 caps in full, up to CAP_FADE_STEPS - 1 while the governor fades it
 	bool		exactTileStats = true;		// false: do not test buried primitives just to count them
 	SimdLevel_t	simdLevel = SIMD_LEVEL_AUTO;
 };
@@ -1362,10 +1362,14 @@ static inline void MeasureTiles( const TileGrid_t &g, const PreparedPrim_t &p, c
 
 static constexpr uint32_t NOT_CLIPPED = 0xFFFFFFFFu;
 
-// A primitive that is drawn, whole or as slice clipSlice.
+// A primitive that is drawn, whole or as slice clipSlice. Only a primitive that
+// a fading cap is about to drop has less than FULL_STRENGTH.
+static constexpr uint32_t FULL_STRENGTH = 255u;
+
 struct Survivor_t {
 	uint32_t	primIndex;
 	uint32_t	clipSlice;
+	uint32_t	strength;
 };
 
 struct ClipSlice_t {
@@ -1416,6 +1420,7 @@ struct StreamEmitItem_t {
 	uint32_t	vertCount;
 	uint32_t	baseIndex;
 	uint32_t	indexCount;
+	uint32_t	strength;
 };
 
 } // namespace detail
@@ -1502,7 +1507,7 @@ static inline BatchConfig_t SanitizeConfig( const BatchConfig_t &raw ) {
 	cfg.maxLayersPerTile = ClampI( cfg.maxLayersPerTile > 0 ? cfg.maxLayersPerTile : 8, 1, MAX_LAYERS_CAP );
 	cfg.minTileCoverage = ClampF( cfg.minTileCoverage, 0.0f, 1.0f );
 	cfg.opacityCutoff = ClampF( cfg.opacityCutoff, 0.50f, 1.0f );
-	cfg.extraLayers = ClampI( cfg.extraLayers, 0, MAX_EFFECTIVE_LAYERS - MAX_LAYERS_CAP );
+	cfg.capFade = ClampI( cfg.capFade, 0, CAP_FADE_STEPS - 1 );
 	cfg.simdLevel = ResolveSimdLevel( cfg.simdLevel );
 	if ( cfg.parallelThreshold <= 0 ) {
 		cfg.parallelThreshold = 256;
@@ -1516,7 +1521,7 @@ static inline float EffectiveLayerOpacity( float avgAlpha, float coverage ) {
 }
 
 static inline int LayersKeptBeforeOpacityCutoff( const BatchConfig_t &cfg ) {
-	return ( ( cfg.maxLayersPerTile < 4 ) ? cfg.maxLayersPerTile : 4 ) + cfg.extraLayers;
+	return ( cfg.maxLayersPerTile < 4 ) ? cfg.maxLayersPerTile : 4;
 }
 
 // True when so many of the most opaque layers possible would reach the opacity
@@ -1525,7 +1530,7 @@ static inline bool OpacityCutoffCanFire( const BatchConfig_t &cfg ) {
 	if ( cfg.opacityCutoff >= 0.999f ) {
 		return false;
 	}
-	const int cap = cfg.maxLayersPerTile + cfg.extraLayers;
+	const int cap = cfg.maxLayersPerTile;
 	const int minKeep = LayersKeptBeforeOpacityCutoff( cfg );
 	float transmittance = 1.0f;
 	for ( int kept = 0; kept < cap; ++kept ) {
@@ -1702,12 +1707,12 @@ static inline double EstimateCapCostNs( const CapEstimate_t &estimate ) {
 	Decides per view whether capping runs. It is skipped when the estimate says
 	it cannot repay its processing time.
 
-	Capped and uncapped images differ, so the change never happens in one step.
-	Capping starts with as many extra layers as the busiest tile holds, which
-	drops nothing, and sheds them over the following frames; it stops the same
-	way in reverse. Every frame in between is an ordinary capped image with a
-	higher layer limit. The saving must also stay below the lower threshold for
-	CAP_RELEASE_FRAMES frames before capping lets go.
+	Capped and uncapped images differ, so a view that is on screen never changes
+	from one to the other in one step. For CAP_FADE_STEPS frames the primitives
+	that the cap drops are still drawn, but weaker from frame to frame, the
+	farthest ones first. Capping stops the same way in reverse. The saving must
+	also stay below the lower threshold for CAP_RELEASE_FRAMES frames before
+	capping lets go.
 
 ===============================================================================
 */
@@ -1716,53 +1721,49 @@ static constexpr double CAP_ENGAGE_RATIO = 1.5;
 static constexpr double CAP_RELEASE_RATIO = 0.75;
 
 struct TransparencyCapGovernor_t {
+	bool		onScreen;		// the previous frame showed this view
 	bool		capping;
-	int			extraLayers;
+	int			capFade;
 	int			idleFrames;		// frames in a row in which capping did not pay
 
 	void Clear() {
+		onScreen = false;
 		capping = false;
-		extraLayers = 0;
+		capFade = 0;
 		idleFrames = 0;
 	}
 };
 
-// Extra layers with which neither the cap nor the opacity cutoff drops anything.
-static inline int HarmlessExtraLayers( const CapEstimate_t &estimate, const BatchConfig_t &cfg ) {
-	const int minKeep = ( cfg.maxLayersPerTile < 4 ) ? cfg.maxLayersPerTile : 4;
-	return detail::ClampI( estimate.peakLayers - minKeep, 0, MAX_EFFECTIVE_LAYERS - MAX_LAYERS_CAP );
-}
-
 // Advances one frame. savedNs and costNs are the estimated nanoseconds that
-// capping saves and takes. Returns the extra layers to cap this view with, or
-// -1 to leave it uncapped.
+// capping saves and takes. Returns the capFade to plan this view with, or -1 to
+// leave it uncapped.
 static inline int StepTransparencyCapGovernor( TransparencyCapGovernor_t &gov, const CapEstimate_t &estimate,
-		const BatchConfig_t &cfg, double savedNs, double costNs ) {
-	const int harmlessExtra = HarmlessExtraLayers( estimate, cfg );
+		double savedNs, double costNs ) {
+	const bool onScreen = gov.onScreen;
+	gov.onScreen = true;
 	if ( !gov.capping ) {
 		if ( !estimate.canDrop || savedNs < costNs * CAP_ENGAGE_RATIO ) {
 			return -1;
 		}
 		gov.capping = true;
+		gov.capFade = onScreen ? CAP_FADE_STEPS : 0;
 		gov.idleFrames = 0;
-		gov.extraLayers = harmlessExtra;
-		return gov.extraLayers;
 	}
 
 	const bool pays = estimate.canDrop && savedNs >= costNs * CAP_RELEASE_RATIO;
 	gov.idleFrames = pays ? 0 : ( gov.idleFrames + 1 );
-	const int step = 1 + gov.extraLayers / 16;
 	if ( gov.idleFrames >= CAP_RELEASE_FRAMES ) {
-		gov.extraLayers += step;
-		if ( !estimate.canDrop || gov.extraLayers >= harmlessExtra ) {
+		gov.capFade++;
+		if ( !estimate.canDrop || gov.capFade >= CAP_FADE_STEPS ) {
 			gov.Clear();
+			gov.onScreen = true;
 			return -1;
 		}
-		return gov.extraLayers;
+	} else if ( gov.capFade > 0 ) {
+		gov.capFade--;
 	}
-	gov.extraLayers = detail::ClampI( gov.extraLayers - step, 0, harmlessExtra );
 	// Nothing to drop: the uncapped image is the same one, for less work.
-	return estimate.canDrop ? gov.extraLayers : -1;
+	return estimate.canDrop ? gov.capFade : -1;
 }
 
 namespace detail {
@@ -1777,10 +1778,10 @@ namespace detail {
 
 // Layer counters start at LAYER_COUNTER_FULL - cap, so the top plane is the
 // set of tiles that have reached the cap.
-static constexpr int LAYER_PLANES = 14;
+static constexpr int LAYER_PLANES = 8;
 static constexpr int LAYER_COUNTER_FULL = 1 << ( LAYER_PLANES - 1 );
 static constexpr int RAW_PLANES = 20;
-static_assert( MAX_EFFECTIVE_LAYERS < LAYER_COUNTER_FULL, "the layer counter holds the largest cap" );
+static_assert( MAX_LAYERS_CAP < LAYER_COUNTER_FULL, "the layer counter holds the largest cap" );
 
 // Adds one to the counter of every tile in bits.
 static inline void CountTiles( uint64_t *planes, int numPlanes, uint64_t bits ) {
@@ -1817,6 +1818,12 @@ static inline void AppendClippedPolygon( const ClipPolygon_t &poly, const float 
 	slice.indexCount += static_cast<uint32_t>( ( poly.count - 2 ) * 3 );
 }
 
+// The stages of alpha blends fade by alpha only, which avoids dark halos on
+// smoke. Additive and screen blends fade by colour.
+static inline bool FadesAlphaOnly( TransparencyFadeMode_t fadeMode, TransparencyStream_t stream ) {
+	return fadeMode == FADE_ALPHA || ( fadeMode == FADE_AUTO && stream == STREAM_ABSORBING );
+}
+
 // Cuts a large cloud down to its surviving tiles, given one bit per screen tile
 // for the tiles it touches and for those it keeps. Returns the slice index, or
 // NOT_CLIPPED when nothing is left of it.
@@ -1824,7 +1831,8 @@ static inline void AppendClippedPolygon( const ClipPolygon_t &poly, const float 
 // A bilinear weight field over the tile corners is 0 at every corner that
 // touches an evicted tile and 1 elsewhere. Tiles with four full corners merge
 // into maximal rectangles at full strength; the one-tile border fades to zero,
-// so no tile seam shows and no triangle enters an evicted tile.
+// so no tile seam shows and no triangle enters an evicted tile. While the cap
+// fades, all touched tiles are drawn and no corner is weaker than capFade says.
 template <class V, typename FetchFn>
 static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t primIndex, const PreparedPrim_t &p,
 		const RowBits_t *touch, const RowBits_t *kept, TransparencyBatchWorkspace_t &ws, FetchFn &fetchVerts,
@@ -1865,6 +1873,7 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 	const int bw = p.tileMaxX - p.tileMinX + 1;
 	const int bh = p.tileMaxY - p.tileMinY + 1;
 	const int gw = bw + 1;
+	const float buriedWeight = static_cast<float>( ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
 	auto hasTile = [&p]( const RowBits_t *rows, int rx, int ry ) -> bool {
 		const int tx = p.tileMinX + rx;
 		return ( ( rows[p.tileMinY + ry].w[tx >> 6] >> ( tx & 63 ) ) & 1u ) != 0u;
@@ -1888,10 +1897,10 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 	uint8_t *tileClass = ws.featherTileClass.data();
 	for ( int ry = 0; ry < bh; ++ry ) {
 		for ( int rx = 0; rx < bw; ++rx ) {
-			if ( hasTile( kept, rx, ry ) ) {
+			if ( hasTile( buriedWeight > 0.0f ? touch : kept, rx, ry ) ) {
 				const int sum = weights[ry * gw + rx] + weights[ry * gw + rx + 1]
 					+ weights[( ry + 1 ) * gw + rx] + weights[( ry + 1 ) * gw + rx + 1];
-				tileClass[ry * bw + rx] = ( sum == 4 ) ? 1u : ( ( sum > 0 ) ? 2u : 0u );
+				tileClass[ry * bw + rx] = ( sum == 4 ) ? 1u : ( ( sum > 0 || buriedWeight > 0.0f ) ? 2u : 0u );
 			}
 		}
 	}
@@ -1953,10 +1962,11 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 		}
 	}
 
-	// Border tiles. Alpha blends fade alpha only, which avoids dark halos on
-	// smoke; additive and screen blends fade colour.
-	const bool fadeAlphaOnly = ( set.attributes[primIndex].fadeMode == FADE_ALPHA )
-		|| ( set.attributes[primIndex].fadeMode == FADE_AUTO && p.stream == STREAM_ABSORBING );
+	// Border tiles.
+	const bool fadeAlphaOnly = FadesAlphaOnly( set.attributes[primIndex].fadeMode, p.stream );
+	auto cornerWeight = [buriedWeight]( uint8_t weight ) -> float {
+		return buriedWeight + ( 1.0f - buriedWeight ) * static_cast<float>( weight );
+	};
 	const float invTileW = 1.0f / g.tileNdcW;
 	const float invTileH = 1.0f / g.tileNdcH;
 	EnsureSize( ws.clipColumns, static_cast<size_t>( bw ) );
@@ -1988,10 +1998,10 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 			}
 			emittedAreaPx += areaPx;
 
-			const float w00 = static_cast<float>( weights[ry * gw + rx] );
-			const float w10 = static_cast<float>( weights[ry * gw + rx + 1] );
-			const float w01 = static_cast<float>( weights[( ry + 1 ) * gw + rx] );
-			const float w11 = static_cast<float>( weights[( ry + 1 ) * gw + rx + 1] );
+			const float w00 = cornerWeight( weights[ry * gw + rx] );
+			const float w10 = cornerWeight( weights[ry * gw + rx + 1] );
+			const float w01 = cornerWeight( weights[( ry + 1 ) * gw + rx] );
+			const float w11 = cornerWeight( weights[( ry + 1 ) * gw + rx + 1] );
 			float colors[MAX_CLIP_POLY_VERTS][4];
 			for ( int v = 0; v < cell.count; ++v ) {
 				const ClipVert_t &cv = *cell.verts[v];
@@ -2019,6 +2029,46 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 	return static_cast<uint32_t>( ws.clipSlices.size() - 1u );
 }
 
+// Sets how strongly a fading cap still draws the primitives it is about to
+// drop, which are the ones without a strength, and forgets those that are gone.
+//
+// The farthest leave first, each over a quarter of the fade, in proportion to
+// the pixels they fill. Smoke hides what is behind it, so most of the change
+// comes from its few nearest dropped layers, and these get half of the time.
+static inline void FadeBuriedPrims( const PrimitiveSet_t &set, const double buriedPixels[2], double &emittedPixels,
+		TransparencyBatchWorkspace_t &ws ) {
+	static constexpr float RAMP = 0.25f;
+	static constexpr double NEAR_SMOKE_LAYERS = 4.0;
+	const double screenPixels = 4.0 * static_cast<double>( ws.grid.halfW ) * static_cast<double>( ws.grid.halfH );
+	const double nearSmoke = NEAR_SMOKE_LAYERS * screenPixels / ( buriedPixels[STREAM_ABSORBING] + 1.0 );
+	const float front = ( 1.0f + RAMP ) * static_cast<float>( ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
+	double nearerPixels[2] = { 0.0, 0.0 };
+	size_t drawn = 0u;
+	for ( size_t i = 0; i < ws.survivors.size(); ++i ) {
+		Survivor_t survivor = ws.survivors[i];
+		if ( survivor.strength == 0u ) {
+			const int s = ws.prepared[survivor.primIndex].stream;
+			nearerPixels[s] += ws.prepared[survivor.primIndex].uncappedAreaPx;
+			double place = nearerPixels[s] / ( buriedPixels[s] + 1.0 );
+			if ( s == STREAM_ABSORBING ) {
+				place *= ( 1.0 + nearSmoke ) / ( place + nearSmoke );
+			}
+			const float strength = ClampF( ( front - static_cast<float>( place ) ) / RAMP, 0.0f, 1.0f );
+			if ( set.attributes[survivor.primIndex].fadeMode == FADE_NONE ) {
+				survivor.strength = ( strength >= 0.5f ) ? FULL_STRENGTH : 0u;
+			} else {
+				survivor.strength = static_cast<uint32_t>( strength * static_cast<float>( FULL_STRENGTH ) + 0.5f );
+			}
+			if ( survivor.strength == 0u ) {
+				continue;
+			}
+			emittedPixels += ws.prepared[survivor.primIndex].uncappedAreaPx;
+		}
+		ws.survivors[drawn++] = survivor;
+	}
+	ws.survivors.resize( drawn );
+}
+
 // Fills ws.survivors, nearest first, from ws.sortKeys. WORDS is the grid's
 // rowWords.
 template <class V, int WORDS, typename FetchFn>
@@ -2026,7 +2076,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 		TransparencyBatchWorkspace_t &ws, FetchFn &fetchVerts ) {
 	const TileGrid_t &g = ws.grid;
 	const BatchConfig_t &cfg = ws.config;
-	const int cap = cfg.maxLayersPerTile + cfg.extraLayers;
+	const int cap = cfg.maxLayersPerTile;
 	const bool exact = cfg.exactTileStats;
 	const bool cutoffCanFire = OpacityCutoffCanFire( cfg );
 	const int minKeep = LayersKeptBeforeOpacityCutoff( cfg );
@@ -2061,6 +2111,14 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 	bool opaqueWaiting = false;
 	float opaqueDepth = 0.0f;
 	double emittedPixels = 0.0;
+	double buriedPixels[2] = { 0.0, 0.0 };
+	auto drop = [&ws, &buriedPixels]( uint32_t primIndex, int stream ) {
+		ws.stats.droppedPrims++;
+		if ( ws.config.capFade > 0 ) {
+			ws.survivors.push_back( { primIndex, NOT_CLIPPED, 0u } );
+			buriedPixels[stream] += ws.prepared[primIndex].uncappedAreaPx;
+		}
+	};
 	EdgeSet_t edges = {};
 	RowBits_t touch[MAX_TILES_Y];
 	RowBits_t kept[MAX_TILES_Y];
@@ -2084,7 +2142,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 		}
 
 		const bool smallPrim = ( p.flags & PRIM_FLAG_SMALL ) != 0u;
-		if ( !smallPrim && !exact ) {
+		if ( !smallPrim && !exact && cfg.capFade == 0 ) {
 			uint64_t open = 0u;
 			for ( int w = 0; w < WORDS; ++w ) {
 				const uint64_t range = RowMaskWord( p.tileMinX, p.tileMaxX, w );
@@ -2100,7 +2158,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 				open |= openWord & range;
 			}
 			if ( open == 0u ) {
-				ws.stats.droppedPrims++;
+				drop( primIndex, s );
 				continue;
 			}
 		}
@@ -2155,7 +2213,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 			ws.stats.exemptSmallPrims++;
 			ws.stats.survivingPrims++;
 			emittedPixels += p.uncappedAreaPx;
-			ws.survivors.push_back( { primIndex, NOT_CLIPPED } );
+			ws.survivors.push_back( { primIndex, NOT_CLIPPED, FULL_STRENGTH } );
 			continue;
 		}
 
@@ -2206,10 +2264,8 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 					if ( layers < cap && layers >= minKeep && ( 1.0f - transmittance ) >= cfg.opacityCutoff ) {
 						full[cell] |= 1ull << bit;
 						// Only occlude bright HDR emissives behind truly dense opaque soot
-						// (>= 99% attenuation), never behind translucent smoke puffs. A
-						// fading cap looks deeper into the smoke than the configured one
-						// does, so it would hide emissives that come back later.
-						if ( transmittance <= 0.01f && cfg.extraLayers == 0 ) {
+						// (>= 99% attenuation), never behind translucent smoke puffs.
+						if ( transmittance <= 0.01f ) {
 							opaqueTiles[cell] |= 1ull << bit;
 						}
 					}
@@ -2218,7 +2274,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 		}
 
 		if ( anyKept == 0u ) {
-			ws.stats.droppedPrims++;
+			drop( primIndex, s );
 			continue;
 		}
 		uint32_t clipSlice = NOT_CLIPPED;
@@ -2250,13 +2306,13 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 			// that are mostly buried go as a whole too.
 			const bool neverCut = touchedTiles <= 16 || set.attributes[primIndex].fadeMode == FADE_NONE;
 			if ( keptShare < ( neverCut ? 0.50f : 0.45f ) ) {
-				ws.stats.droppedPrims++;
+				drop( primIndex, s );
 				continue;
 			}
 			if ( !neverCut ) {
 				clipSlice = ClipToSurvivingTiles<V>( set, primIndex, p, touch, kept, ws, fetchVerts, emittedAreaPx );
 				if ( clipSlice == NOT_CLIPPED ) {
-					ws.stats.droppedPrims++;
+					drop( primIndex, s );
 					continue;
 				}
 				ws.stats.clippedPrims++;
@@ -2264,7 +2320,10 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 		}
 		ws.stats.survivingPrims++;
 		emittedPixels += emittedAreaPx;
-		ws.survivors.push_back( { primIndex, clipSlice } );
+		ws.survivors.push_back( { primIndex, clipSlice, FULL_STRENGTH } );
+	}
+	if ( cfg.capFade > 0 ) {
+		FadeBuriedPrims( set, buriedPixels, emittedPixels, ws );
 	}
 	ws.stats.emittedScreenPixels = emittedPixels;
 
@@ -2300,7 +2359,7 @@ static inline void KeepAllPrims( int visibleCount, TransparencyBatchWorkspace_t 
 		const uint32_t primIndex = ws.sortKeys[static_cast<size_t>( order )].primIndex;
 		const PreparedPrim_t &p = ws.prepared[primIndex];
 		emittedPixels += p.uncappedAreaPx;
-		ws.survivors.push_back( { primIndex, NOT_CLIPPED } );
+		ws.survivors.push_back( { primIndex, NOT_CLIPPED, FULL_STRENGTH } );
 		if ( !exact ) {
 			continue;
 		}
@@ -2351,7 +2410,7 @@ static inline void FlushOpenBucket( TransparencyBatchWorkspace_t &ws, size_t buc
 			vertCount = ws.clipSlices[s.clipSlice].vertCount;
 			indexCount = ws.clipSlices[s.clipSlice].indexCount;
 		}
-		items.push_back( { s.primIndex, s.clipSlice, 0u, vertCount, 0u, indexCount } );
+		items.push_back( { s.primIndex, s.clipSlice, 0u, vertCount, 0u, indexCount, s.strength } );
 	}
 	ws.flushedRuns.push_back( { b.stateKey, b.stateIndex, b.stream, itemBegin,
 		static_cast<uint32_t>( items.size() ) - itemBegin } );
@@ -2523,18 +2582,18 @@ static inline void CapTilesForGrid( const PrimitiveSet_t &set, int visibleCount,
 
 	Stages 3 to 5 for primitives [begin, end) of a projected set.
 
-	capExtraLayers is the governor's answer: layers to add to the cap, or a
-	negative number to draw everything. fetchVerts( primIndex, verts ) supplies
+	capFade is the governor's answer: 0 to cap, up to CAP_FADE_STEPS - 1 while
+	that fades, or a negative number to draw everything. fetchVerts( primIndex, verts ) supplies
 	the full corners of the few primitives that are cut.
 
 ===============================================================================
 */
 template <typename FetchFn>
-inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int end, int capExtraLayers,
+inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int end, int capFade,
 		TransparencyBatchWorkspace_t &ws, FetchFn &&fetchVerts ) {
 	const detail::TileGrid_t &g = ws.grid;
 	BatchConfig_t &cfg = ws.config;
-	cfg.extraLayers = detail::ClampI( capExtraLayers, 0, MAX_EFFECTIVE_LAYERS - MAX_LAYERS_CAP );
+	cfg.capFade = detail::ClampI( capFade, 0, CAP_FADE_STEPS - 1 );
 	ws.survivors.clear();
 	ws.clipSlices.clear();
 	ws.clipScratchVerts.clear();
@@ -2574,7 +2633,7 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 	detail::SortByKey( ws.sortKeys.data(), ws.sortScratch.data(), visibleCount );
 	detail::OrderEqualDepths( ws.sortKeys.data(), visibleCount, set.attributes );
 
-	if ( capExtraLayers < 0 ) {
+	if ( capFade < 0 ) {
 		detail::KeepAllPrims( visibleCount, ws );
 	} else if ( cfg.simdLevel == SIMD_LEVEL_SCALAR ) {
 		detail::CapTilesForGrid<detail::ScalarVec4>( set, visibleCount, detail::TouchRows<detail::ScalarVec4>, ws, fetchVerts );
@@ -2606,8 +2665,21 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 ===============================================================================
 */
 
-// writeWhole( primIndex, vertCount, baseVert ) copies a primitive's own corners
-// and writeClipped( verts, vertCount, baseVert ) a cut one's.
+// Weakens a corner that a fading cap still draws.
+static inline void ScaleVertexStrength( uint8_t color[4], TransparencyFadeMode_t fadeMode, TransparencyStream_t stream,
+		uint32_t strength ) {
+	if ( strength == detail::FULL_STRENGTH ) {
+		return;
+	}
+	const bool alphaOnly = detail::FadesAlphaOnly( fadeMode, stream );
+	for ( int c = alphaOnly ? 3 : 0; c < ( alphaOnly ? 4 : 3 ); ++c ) {
+		color[c] = static_cast<uint8_t>( ( color[c] * strength + detail::FULL_STRENGTH / 2u ) / detail::FULL_STRENGTH );
+	}
+}
+
+// writeWhole( primIndex, vertCount, baseVert, strength ) copies a primitive's
+// own corners and passes them to ScaleVertexStrength.
+// writeClipped( verts, vertCount, baseVert ) copies those of a cut one.
 template <typename WholeFn, typename ClippedFn, typename ParallelForFn>
 inline void EmitTransparencyVertices( const TransparencyBatchWorkspace_t &ws, WholeFn &&writeWhole,
 		ClippedFn &&writeClipped, ParallelForFn &&parallelFor ) {
@@ -2618,7 +2690,7 @@ inline void EmitTransparencyVertices( const TransparencyBatchWorkspace_t &ws, Wh
 			for ( int i = begin; i < end; ++i ) {
 				const detail::StreamEmitItem_t &item = items[static_cast<size_t>( i )];
 				if ( item.clipSlice == detail::NOT_CLIPPED ) {
-					writeWhole( item.primIndex, item.vertCount, item.baseVert );
+					writeWhole( item.primIndex, item.vertCount, item.baseVert, item.strength );
 				} else {
 					writeClipped( &ws.clipScratchVerts[ws.clipSlices[item.clipSlice].vertOffset], item.vertCount, item.baseVert );
 				}
@@ -2716,7 +2788,7 @@ inline void BuildTransparencyBatches(
 	} else {
 		project( 0, inputCount );
 	}
-	PlanTransparencyBatches( set, 0, inputCount, ws.config.enableOverdrawCap ? ws.config.extraLayers : -1, ws,
+	PlanTransparencyBatches( set, 0, inputCount, ws.config.enableOverdrawCap ? ws.config.capFade : -1, ws,
 		[inputs]( uint32_t primIndex, BatchVertex_t verts[4] ) {
 			std::memcpy( verts, inputs[primIndex].verts, sizeof( inputs[primIndex].verts ) );
 		} );
@@ -2726,8 +2798,11 @@ inline void BuildTransparencyBatches(
 	ws.outEmissiveIndexes.resize( ws.emittedIndexes[STREAM_EMISSIVE] );
 	BatchVertex_t *out = ws.outVerts.data();
 	EmitTransparencyVertices( ws,
-		[inputs, out]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert ) {
+		[inputs, out]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert, uint32_t strength ) {
 			std::memcpy( out + baseVert, inputs[primIndex].verts, vertCount * sizeof( BatchVertex_t ) );
+			for ( uint32_t v = 0; v < vertCount; ++v ) {
+				ScaleVertexStrength( out[baseVert + v].color, inputs[primIndex].fadeMode, inputs[primIndex].stream, strength );
+			}
 		},
 		[out]( const BatchVertex_t *verts, uint32_t vertCount, uint32_t baseVert ) {
 			std::memcpy( out + baseVert, verts, vertCount * sizeof( BatchVertex_t ) );

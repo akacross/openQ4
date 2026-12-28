@@ -744,6 +744,7 @@ static void TestSimdLevelsMatchScalar() {
 		RandomScene( rnd, scene % 4, prims, cfg );
 		cfg.simdLevel = SIMD_LEVEL_SCALAR;
 		cfg.exactTileStats = true;
+		cfg.capFade = ( scene % 5 == 4 ) ? ( scene % CAP_FADE_STEPS ) : 0;
 		BuildTransparencyBatches( prims.data(), static_cast<int>( prims.size() ), mv, mvp, cfg, reference );
 		clipped += reference.stats.clippedPrims;
 		dropped += reference.stats.droppedPrims;
@@ -842,12 +843,12 @@ static void TestCappingMatchesDirectModel() {
 	}
 }
 
-// Plans one set with extraLayers added to the cap; -1 leaves it uncapped.
+// Plans one set with a capFade, or uncapped for -1.
 static void PlanSet( const std::vector<InputPrimitive_t> &prims, const float mv[16], const float mvp[16],
-		BatchConfig_t cfg, int extraLayers, TransparencyBatchWorkspace_t &ws ) {
+		BatchConfig_t cfg, int capFade, TransparencyBatchWorkspace_t &ws ) {
 	cfg.enableBatching = true;
-	cfg.enableOverdrawCap = extraLayers >= 0;
-	cfg.extraLayers = std::max( extraLayers, 0 );
+	cfg.enableOverdrawCap = capFade >= 0;
+	cfg.capFade = std::max( capFade, 0 );
 	BuildTransparencyBatches( prims.data(), static_cast<int>( prims.size() ), mv, mvp, cfg, ws );
 }
 
@@ -865,8 +866,7 @@ static CapEstimate_t EstimateSet( const std::vector<InputPrimitive_t> &prims, co
 	return estimate;
 }
 
-// "Nothing to drop" must really mean an unchanged image, and so must the number
-// of extra layers a fade starts from.
+// "Nothing to drop" must really mean an unchanged image, also while a cap fades.
 static void TestEstimateIsSafe() {
 	float mv[16], mvp[16];
 	transparencySets::BuildCamera( mv, mvp );
@@ -875,7 +875,6 @@ static void TestEstimateIsSafe() {
 	transparencySets::Random_t rnd( 0x51DEu );
 	int harmless = 0;
 	int busy = 0;
-	int twisted = 0;
 	double estimated = 0.0;
 	double saved = 0.0;
 	for ( int scene = 0; scene < 300; ++scene ) {
@@ -892,6 +891,8 @@ static void TestEstimateIsSafe() {
 		if ( !estimate.canDrop ) {
 			++harmless;
 			EXPECT_TRUE( SameOutput( capped, uncapped ), "a view the estimate calls lossless is unchanged by capping" );
+			PlanSet( prims, mv, mvp, cfg, 1 + scene % ( CAP_FADE_STEPS - 1 ), capped );
+			EXPECT_TRUE( SameOutput( capped, uncapped ), "a lossless view is unchanged by a fading cap" );
 		} else {
 			++busy;
 		}
@@ -899,25 +900,13 @@ static void TestEstimateIsSafe() {
 			estimated += estimate.savedAreaPx;
 			saved += capped.stats.uncappedScreenPixels - capped.stats.emittedScreenPixels;
 		}
-		PlanSet( prims, mv, mvp, cfg, HarmlessExtraLayers( estimate, cfg ), capped );
-		// A quad twisted into a bow tie can lie outside its own edges in every
-		// tile. Capping treats it as off screen, whatever the layer limit is.
-		if ( capped.stats.culledOffscreenPrims != uncapped.stats.culledOffscreenPrims ) {
-			EXPECT_TRUE( scene % 4 == 3, "only twisted quads can touch no tile" );
-			++twisted;
-			continue;
-		}
-		EXPECT_TRUE( SameOutput( capped, uncapped ), "a fade starts and ends on the uncapped image" );
 	}
-	EXPECT_TRUE( twisted < 5, "twisted quads that touch no tile are rare even in hostile scenes" );
 	EXPECT_TRUE( harmless > 30 && busy > 100, "the scenes include lossless and capped views" );
 	EXPECT_TRUE( estimated > 0.5 * saved && estimated < 2.0 * saved, "the fill estimate is within a factor of two over many scenes" );
 }
 
-// The governor must not flicker, and may only change one image into another in
-// steps that each remove or restore a few of the farthest layers.
-static void TestCapGovernorHysteresisAndFade() {
-	const BatchConfig_t cfg = DefaultConfig( true, true );
+// The governor must not flicker, and changes a view that is on screen in steps.
+static void TestCapGovernorHysteresis() {
 	CapEstimate_t estimate;
 	estimate.Clear();
 	estimate.canDrop = true;
@@ -927,77 +916,137 @@ static void TestCapGovernorHysteresisAndFade() {
 
 	// Below the upper threshold nothing starts, however long it lasts.
 	for ( int f = 0; f < 200; ++f ) {
-		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 140.0, 100.0 ) == -1, "capping needs a clear gain to start" );
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 140.0, 100.0 ) == -1, "capping needs a clear gain to start" );
 	}
-	// Above it capping fades in from an uncapped image and never turns back.
-	int extra = StepTransparencyCapGovernor( gov, estimate, cfg, 160.0, 100.0 );
-	EXPECT_TRUE( extra == HarmlessExtraLayers( estimate, cfg ) && extra == 196, "the fade starts at a cap that drops nothing" );
-	int frames = 0;
-	while ( extra > 0 && frames < 1000 ) {
-		const int next = StepTransparencyCapGovernor( gov, estimate, cfg, 160.0, 100.0 );
-		EXPECT_TRUE( next < extra && extra - next <= 1 + extra / 16, "each frame sheds a few layers" );
-		extra = next;
-		++frames;
+	// Above it capping fades in and never turns back.
+	for ( int f = CAP_FADE_STEPS - 1; f >= 0; --f ) {
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 160.0, 100.0 ) == f, "the cap fades in one step a frame" );
 	}
-	EXPECT_TRUE( extra == 0 && frames < 120, "the fade ends at the configured cap" );
 	// A saving that swings across both thresholds keeps capping steady.
 	for ( int f = 0; f < 1000; ++f ) {
 		const double savedNs = ( f % CAP_RELEASE_FRAMES ) == 0 ? 90.0 : 10.0;
-		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, savedNs, 100.0 ) == 0, "short drops do not release the cap" );
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, savedNs, 100.0 ) == 0, "short drops do not release the cap" );
 	}
 	// Frames in which nothing can be dropped skip the work but keep the state.
 	estimate.canDrop = false;
-	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 200.0, 100.0 ) == -1 && gov.capping, "a lossless frame is skipped" );
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 200.0, 100.0 ) == -1 && gov.capping, "a lossless frame is skipped" );
 	estimate.canDrop = true;
-	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 200.0, 100.0 ) == 0, "capping resumes at once after a lossless frame" );
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 200.0, 100.0 ) == 0, "capping resumes at once after a lossless frame" );
 	// A lasting drop lets go after the hold, in steps.
 	for ( int f = 0; f < CAP_RELEASE_FRAMES - 1; ++f ) {
-		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, cfg, 10.0, 100.0 ) == 0, "the cap holds before it lets go" );
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 10.0, 100.0 ) == 0, "the cap holds before it lets go" );
 	}
-	extra = 0;
-	for ( frames = 0; frames < 1000; ++frames ) {
-		const int next = StepTransparencyCapGovernor( gov, estimate, cfg, 10.0, 100.0 );
-		if ( next < 0 ) {
-			break;
-		}
-		EXPECT_TRUE( next > extra && next - extra <= 1 + extra / 16, "each frame restores a few layers" );
-		extra = next;
+	for ( int f = 1; f < CAP_FADE_STEPS; ++f ) {
+		EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 10.0, 100.0 ) == f, "the cap fades out one step a frame" );
 	}
-	EXPECT_TRUE( !gov.capping && frames < 120 && extra + 1 + extra / 16 >= 196, "capping ends once it drops nothing" );
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 10.0, 100.0 ) == -1 && !gov.capping, "then the view is uncapped" );
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 160.0, 100.0 ) == CAP_FADE_STEPS - 1, "coming back takes a new fade" );
+	// A gain that returns during the fade out turns it around in place.
+	for ( int f = 0; f < CAP_RELEASE_FRAMES + 8; ++f ) {
+		StepTransparencyCapGovernor( gov, estimate, 10.0, 100.0 );
+	}
+	const int reached = gov.capFade;
+	EXPECT_TRUE( reached > 0 && StepTransparencyCapGovernor( gov, estimate, 160.0, 100.0 ) == reached - 1,
+		"a fade turns around without a jump" );
 
-	// The same fade on a real view: from one frame to the next, no tile may lose
-	// more layers than the step.
-	float mv[16], mvp[16];
-	transparencySets::BuildCamera( mv, mvp );
-	const std::vector<InputPrimitive_t> prims = transparencySets::MakeEmitters( { 11u, 18, 900, 180.0f, 900.0f, 40.0f, 110.0f, 60.0f } );
-	TransparencyBatchWorkspace_t ws;
-	const CapEstimate_t real = EstimateSet( prims, mv, mvp, cfg, ws );
+	// There is no earlier frame to jump from in the first one.
 	gov.Clear();
-	PlanSet( prims, mv, mvp, cfg, -1, ws );
-	int lastExtra = HarmlessExtraLayers( real, cfg );
-	std::vector<uint8_t> lastHeat;
-	int lastSurviving = ws.stats.survivingPrims;
-	for ( frames = 0; frames < 200; ++frames ) {
-		extra = StepTransparencyCapGovernor( gov, real, cfg, 1000.0, 1.0 );
-		PlanSet( prims, mv, mvp, cfg, extra, ws );
-		EXPECT_TRUE( ws.stats.survivingPrims <= lastSurviving, "fading in only removes primitives" );
-		if ( !lastHeat.empty() ) {
-			for ( size_t t = 0; t < lastHeat.size(); ++t ) {
-				// both optical streams can shed one step each
-				EXPECT_TRUE( static_cast<int>( lastHeat[t] ) - static_cast<int>( ws.tileCappedHeat[t] ) <= 2 * ( lastExtra - extra ),
-					"a tile sheds no more layers than the step" );
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 160.0, 100.0 ) == 0, "a new view starts with the cap" );
+}
+
+// A small software rasterizer: soft sprites as a constant share of their opacity.
+static constexpr int IMAGE_W = 160;
+static constexpr int IMAGE_H = 90;
+
+static std::vector<float> DrawPlan( const TransparencyBatchWorkspace_t &ws, const float mvp[16] ) {
+	std::vector<float> image( static_cast<size_t>( IMAGE_W * IMAGE_H ), 60.0f );
+	for ( const BatchRun_t &run : ws.outRuns ) {
+		const bool absorbing = run.stream == STREAM_ABSORBING;
+		const std::vector<uint32_t> &indexes = absorbing ? ws.outAbsorbingIndexes : ws.outEmissiveIndexes;
+		for ( uint32_t k = run.firstIndex; k + 2u < run.firstIndex + run.indexCount; k += 3u ) {
+			float x[3], y[3], value[3];
+			for ( int c = 0; c < 3; ++c ) {
+				const BatchVertex_t &v = ws.outVerts[indexes[k + static_cast<uint32_t>( c )]];
+				const float w = mvp[3] * v.xyz[0] + mvp[7] * v.xyz[1] + mvp[11] * v.xyz[2] + mvp[15];
+				x[c] = ( ( mvp[0] * v.xyz[0] + mvp[4] * v.xyz[1] + mvp[8] * v.xyz[2] + mvp[12] ) / w * 0.5f + 0.5f ) * IMAGE_W;
+				y[c] = ( ( mvp[1] * v.xyz[0] + mvp[5] * v.xyz[1] + mvp[9] * v.xyz[2] + mvp[13] ) / w * 0.5f + 0.5f ) * IMAGE_H;
+				value[c] = static_cast<float>( absorbing ? v.color[3] : v.color[0] ) * 0.25f / 255.0f;
+			}
+			const float area = ( x[1] - x[0] ) * ( y[2] - y[0] ) - ( x[2] - x[0] ) * ( y[1] - y[0] );
+			if ( std::fabs( area ) < 1e-6f ) {
+				continue;
+			}
+			const int x0 = std::max( 0, static_cast<int>( std::min( { x[0], x[1], x[2] } ) ) );
+			const int x1 = std::min( IMAGE_W - 1, static_cast<int>( std::max( { x[0], x[1], x[2] } ) ) );
+			const int y0 = std::max( 0, static_cast<int>( std::min( { y[0], y[1], y[2] } ) ) );
+			const int y1 = std::min( IMAGE_H - 1, static_cast<int>( std::max( { y[0], y[1], y[2] } ) ) );
+			for ( int py = y0; py <= y1; ++py ) {
+				for ( int px = x0; px <= x1; ++px ) {
+					const float cx = static_cast<float>( px ) + 0.5f;
+					const float cy = static_cast<float>( py ) + 0.5f;
+					const float b1 = ( ( cx - x[0] ) * ( y[2] - y[0] ) - ( x[2] - x[0] ) * ( cy - y[0] ) ) / area;
+					const float b2 = ( ( x[1] - x[0] ) * ( cy - y[0] ) - ( cx - x[0] ) * ( y[1] - y[0] ) ) / area;
+					if ( b1 < 0.0f || b2 < 0.0f || b1 + b2 > 1.0f ) {
+						continue;
+					}
+					const float a = value[0] + b1 * ( value[1] - value[0] ) + b2 * ( value[2] - value[0] );
+					float &pixel = image[static_cast<size_t>( py * IMAGE_W + px )];
+					pixel = absorbing ? pixel * ( 1.0f - a ) + 20.0f * a : pixel + 40.0f * a;
+				}
 			}
 		}
-		lastHeat = ws.tileCappedHeat;
-		lastSurviving = ws.stats.survivingPrims;
-		lastExtra = extra;
-		if ( extra == 0 ) {
-			break;
-		}
 	}
-	TransparencyBatchWorkspace_t steady;
-	PlanSet( prims, mv, mvp, cfg, 0, steady );
-	EXPECT_TRUE( extra == 0 && SameOutput( ws, steady ), "the fade ends on the ordinary capped image" );
+	for ( float &pixel : image ) {
+		pixel = std::min( pixel, 255.0f );
+	}
+	return image;
+}
+
+static double MeanChange( const std::vector<float> &a, const std::vector<float> &b ) {
+	double sum = 0.0;
+	for ( size_t i = 0; i < a.size(); ++i ) {
+		sum += std::fabs( static_cast<double>( a[i] ) - static_cast<double>( b[i] ) );
+	}
+	return sum / static_cast<double>( a.size() );
+}
+
+// Drawn pictures of a whole fade: from the uncapped image to the capped one no
+// step may stand out, and the kept primitives never change.
+static void TestCapFadesWithoutAStep() {
+	float mv[16], mvp[16];
+	transparencySets::BuildCamera( mv, mvp );
+	const transparencySets::EmitterSet_t sets[] = {
+		{ 11u, 18, 900, 180.0f, 900.0f, 40.0f, 110.0f, 60.0f },
+		{ 12u, 18, 1884, 150.0f, 500.0f, 60.0f, 140.0f, 50.0f },
+		{ 13u, 12, 1750, 200.0f, 1100.0f, 25.0f, 70.0f, 60.0f },
+		{ 14u, 3, 240, 150.0f, 300.0f, 60.0f, 90.0f, 30.0f },
+	};
+	for ( const transparencySets::EmitterSet_t &set : sets ) {
+		const std::vector<InputPrimitive_t> prims = transparencySets::MakeEmitters( set );
+		const BatchConfig_t cfg = DefaultConfig( true, true );
+		TransparencyBatchWorkspace_t ws;
+		PlanSet( prims, mv, mvp, cfg, 0, ws );
+		const std::vector<float> capped = DrawPlan( ws, mvp );
+		const BatchStats_t cappedStats = ws.stats;
+		PlanSet( prims, mv, mvp, cfg, -1, ws );
+		std::vector<float> last = DrawPlan( ws, mvp );
+		const double whole = MeanChange( last, capped );
+		double largest = 0.0;
+		double lastFill = ws.stats.emittedScreenPixels;
+		for ( int fade = CAP_FADE_STEPS - 1; fade >= 0; --fade ) {
+			PlanSet( prims, mv, mvp, cfg, fade, ws );
+			EXPECT_TRUE( ws.stats.survivingPrims == cappedStats.survivingPrims && ws.stats.droppedPrims == cappedStats.droppedPrims,
+				"fading does not change what the cap keeps" );
+			EXPECT_TRUE( ws.stats.emittedScreenPixels <= lastFill * 1.001, "each step draws less" );
+			const std::vector<float> image = DrawPlan( ws, mvp );
+			largest = std::max( largest, MeanChange( last, image ) );
+			last = image;
+			lastFill = ws.stats.emittedScreenPixels;
+		}
+		std::printf( "  fade of %d sprites: whole change %.2f, largest step %.2f\n", set.sprites, whole, largest );
+		EXPECT_TRUE( whole > 0.5 && largest < whole * 0.2, "no step of the fade stands out" );
+		EXPECT_TRUE( MeanChange( last, capped ) == 0.0, "the fade ends on the ordinary capped image" );
+	}
 }
 
 // The staged calls an engine front end makes, with projection and vertex output
@@ -1044,7 +1093,7 @@ static void TestStagedBandsAcrossThreads() {
 		ws.outVerts.assign( ws.emittedVerts, BatchVertex_t() );
 		BatchVertex_t *out = ws.outVerts.data();
 		EmitTransparencyVertices( ws,
-			[&prims, out]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert ) {
+			[&prims, out]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert, uint32_t ) {
 				std::memcpy( out + baseVert, prims[primIndex].verts, vertCount * sizeof( BatchVertex_t ) );
 			},
 			[out]( const BatchVertex_t *verts, uint32_t vertCount, uint32_t baseVert ) {
@@ -1077,13 +1126,14 @@ int main() {
 	TestSimdLevelsMatchScalar();
 	TestCappingMatchesDirectModel();
 	TestEstimateIsSafe();
-	TestCapGovernorHysteresisAndFade();
+	TestCapGovernorHysteresis();
+	TestCapFadesWithoutAStep();
 	TestStagedBandsAcrossThreads();
 
 	if ( g_failures > 0 ) {
 		std::fprintf( stderr, "TransparencyBatchTest: %d failure(s)\n", g_failures );
 		return EXIT_FAILURE;
 	}
-	std::printf( "TransparencyBatchTest: ALL 16/16 suites PASSED\n" );
+	std::printf( "TransparencyBatchTest: ALL 17/17 suites PASSED\n" );
 	return EXIT_SUCCESS;
 }

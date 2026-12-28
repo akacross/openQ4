@@ -167,7 +167,7 @@ static void Measure( const Scene_t &scene, int width, int height, int tileSize, 
 			}
 			BatchVertex_t *out = verts.data();
 			EmitTransparencyVertices( ws,
-				[&scene, out]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert ) {
+				[&scene, out]( uint32_t primIndex, uint32_t vertCount, uint32_t baseVert, uint32_t ) {
 					std::memcpy( out + baseVert, scene.prims[primIndex].verts, vertCount * sizeof( BatchVertex_t ) );
 				},
 				[out]( const BatchVertex_t *src, uint32_t vertCount, uint32_t baseVert ) {
