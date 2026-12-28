@@ -1558,6 +1558,18 @@ if get_option('build_native_tests')
     timeout: 30,
   )
 
+  openq4_point_shadow_split_core_test = executable(
+    'openq4-point-shadow-split-core-test',
+    files('tools/tests/native/PointShadowSplitCoreTest.cpp'),
+    include_directories: root_include_dir,
+    install: false,
+  )
+  test(
+    'openq4-point-shadow-split-core',
+    openq4_point_shadow_split_core_test,
+    timeout: 30,
+  )
+
   openq4_material_lighting_helpers_test = executable(
     'openq4-material-lighting-helpers-test',
     files('tools/tests/native/MaterialLightingHelpersTest.cpp'),

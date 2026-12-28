@@ -36,6 +36,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "RenderTexture.h"
 #include "GpuSkinning.h"
 #include "ClassicDeformDomain.h"
+#include "PointShadowSplitCore.h"
 #if defined( _MD5R_SUPPORT ) || defined( Q4SDK_MD5R )
 #include "../idlib/geometry/rvVertex.h"
 #endif
@@ -286,6 +287,10 @@ typedef struct viewLight_s {
 	int						shadowMapLODAlphaRejectedCount;
 	int						shadowMapLODTranslucentRejectedCount;
 	int						shadowMapCasterSignature;
+	// r_shadowMapPointFaceCache: the static casters that reach each cube face,
+	// [0] those of both ownerships (globalShadowMapCasters), [1] those of the
+	// GLOBAL map alone (localShadowMapCasters). Zero while the cvar is off.
+	pointShadowFaceKeys_t	shadowMapFaceKeys[2];
 	int						shadowMapRejectedCasterReasons[SHADOWMAP_CASTER_REJECT_COUNT];
 	// A complete mapped receiver pass contains every parity-relevant stock
 	// stencil caster. A partial map remains usable only with the exact
@@ -1906,6 +1911,9 @@ extern idCVar r_shadowMapStencilFallbackViews;	// views without a failure before
 extern idCVar r_shadowMapPointCacheMegs;	// memory bound on those slots, MiB
 extern idCVar r_shadowMapPointCompose;	// 1 = compose live casters over a cached static cube
 extern idCVar r_shadowMapPointLayered;	// 1 = draw a point shadow cube as one layered target
+extern idCVar r_shadowMapPointSplit;	// 1 = sample the resident static cube in place beside a movers-only cube
+extern idCVar r_shadowMapPointSplitTier;	// power-of-two tiers the movers cube is smaller by (0..2)
+extern idCVar r_shadowMapPointFaceCache;	// 1 = a changed static caster re-renders only the cube faces it reaches
 extern idCVar r_shadowMapStaticCutouts;	// 1 = cutout casters with unchanging coverage are cached as static
 extern idCVar r_shadowMapCacheCSM;		// 1 = allow CSM/static cache reuse
 extern idCVar r_shadowMapAdaptiveResolution;	// 1 = adaptive per-light shadow resolution tiers (REN-18)

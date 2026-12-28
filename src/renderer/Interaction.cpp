@@ -706,6 +706,32 @@ static bool R_ShadowMapOffscreenLiveCasterSkips( const viewLight_t *vLight,
 	return R_ShadowMapCasterIsDynamic( entityDef, NULL );
 }
 
+/*
+=================
+R_ShadowMapRecordCasterFaces
+
+Adds a static caster to the key of every cube face it can reach. Both back ends
+leave a caster out of a face by the same test on the same bounds, so a face
+whose key is unchanged would be rendered the same again.
+=================
+*/
+static void R_ShadowMapRecordCasterFaces( viewLight_t *vLight, const float modelMatrix[16],
+		const srfTriangles_t *casterTris, const bool localOwnership, const unsigned int casterHash ) {
+	if ( !r_shadowMapPointFaceCache.GetBool() || !vLight->pointLight || vLight->parallel ) {
+		return;
+	}
+	const srfTriangles_t *drawnTris = casterTris != NULL && casterTris->ambientSurface != NULL
+		? casterTris->ambientSurface : casterTris;
+	const bool bounded = drawnTris != NULL && !drawnTris->bounds.IsCleared();
+	for ( int face = 0; face < POINT_SHADOW_CUBE_FACES; ++face ) {
+		if ( bounded && R_ShadowMapCasterOutsidePointFace( vLight, modelMatrix,
+				drawnTris->bounds[0].ToFloatPtr(), drawnTris->bounds[1].ToFloatPtr(), face ) ) {
+			continue;
+		}
+		PointShadowFaceKeys_Add( vLight->shadowMapFaceKeys[ localOwnership ? 1 : 0 ], face, casterHash );
+	}
+}
+
 static void R_RecordShadowMapCaster( viewLight_t *vLight,
 		const idRenderEntityLocal *entityDef, const idMaterial *shader,
 		const srfTriangles_t *casterTris, const bool translucent,
@@ -804,6 +830,9 @@ static void R_RecordShadowMapCaster( viewLight_t *vLight,
 	// the cache keys carry the static caster count beside the signature.
 	vLight->shadowMapCasterSignature = static_cast<int>(
 		static_cast<unsigned int>( vLight->shadowMapCasterSignature ) + mixed );
+	R_ShadowMapRecordCasterFaces( vLight,
+		entityDef != NULL ? entityDef->modelMatrix : tr.viewDef->worldSpace.modelMatrix,
+		casterTris, localOwnership, mixed );
 }
 
 /*
@@ -866,6 +895,7 @@ void R_ShadowMapLinkPrelightCaster( viewLight_t *vLight ) {
 	mixed ^= mixed >> 16;
 	vLight->shadowMapCasterSignature = static_cast<int>(
 		static_cast<unsigned int>( vLight->shadowMapCasterSignature ) + mixed );
+	R_ShadowMapRecordCasterFaces( vLight, tr.viewDef->worldSpace.modelMatrix, casterTris, false, mixed );
 
 	R_LinkShadowMapCasterSurf( &vLight->globalShadowMapCasters, casterTris, NULL, NULL,
 		tr.defaultMaterial, vLight->scissorRect );
