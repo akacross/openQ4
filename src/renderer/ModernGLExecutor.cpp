@@ -587,6 +587,14 @@ struct modernClassicTranslucentSinglePass_t {
 static bool rg_modernClassicSinglePassCandidate = false;
 static bool rg_modernClassicSinglePass = false;
 static bool rg_modernClassicResidualCorridor = false;
+// The view's light is summed in the scene colour itself: the corridor's lights
+// first, then the single-pass draws adding at equal depth, as ARB2 adds its
+// passes. No accumulation target has to be cleared and read back.
+static bool rg_modernClassicDirect = false;
+// Surfaces the corridor had finished before the forward pass reached them.
+static int rg_modernClassicDirectSurfaces = 0;
+static GLuint rg_modernClassicDirectFramebuffer = 0;
+static int rg_modernClassicDirectWidth = 0, rg_modernClassicDirectHeight = 0;
 static int rg_modernClassicSinglePassLights = 0;
 static bool rg_modernClassicDeferFogBlend = false;
 static bool rg_modernClassicDeferBakedGrid = false;
@@ -842,6 +850,8 @@ static void R_ModernGLExecutor_ResetClassicCorridorState( const bool clearStorag
 	rg_modernClassicSinglePassCandidate = false;
 	rg_modernClassicSinglePass = false;
 	rg_modernClassicResidualCorridor = false;
+	rg_modernClassicDirect = false;
+	rg_modernClassicDirectSurfaces = 0;
 	rg_modernClassicSinglePassLights = 0;
 	rg_modernClassicDeferFogBlend = false;
 	rg_modernClassicDeferBakedGrid = false;
@@ -6068,6 +6078,11 @@ static void R_ModernGLExecutor_PBREmissiveColorForCommand( const modernGLSubmitC
 	}
 }
 
+// The single-pass draws read the residual lights from the accumulation target.
+static bool R_ModernGLExecutor_ClassicResidualSampled( void ) {
+	return rg_modernClassicResidualCorridor && !rg_modernClassicDirect;
+}
+
 static void R_ModernGLExecutor_MaterialFlagsForCommand( const modernGLSubmitCommand_t &command, float flags[4],
 		const modernClassicSinglePassStage_t *singlePassStage ) {
 	if ( singlePassStage != NULL && singlePassStage->valid ) {
@@ -6077,7 +6092,7 @@ static void R_ModernGLExecutor_MaterialFlagsForCommand( const modernGLSubmitComm
 		// 3.0 = pure single-pass clustered classic shading (and additive layer 2);
 		// 4.0 = hybrid single-pass clustered + residual corridor accumulator.
 		flags[3] = ( command.shaderKind == MODERN_GL_SHADER_TRANSPARENT_FORWARD
-			|| singlePassStage->additiveSecondLayer || !rg_modernClassicResidualCorridor ) ? 3.0f : 4.0f;
+			|| singlePassStage->additiveSecondLayer || !R_ModernGLExecutor_ClassicResidualSampled() ) ? 3.0f : 4.0f;
 		return;
 	}
 	const materialResourceTableRecord_t *materialRecord = R_ModernGLExecutor_MaterialRecordForCommand( command );
@@ -6265,7 +6280,7 @@ static void R_ModernGLExecutor_BindMaterialTextures( const modernGLSubmitCommand
 			if ( fallback2D != 0 ) {
 				if ( command.textureTableModeLocation >= 0 ) {
 					for ( int unit = MODERN_GL_MATERIAL_TEXTURE_EMISSIVE; unit < MATERIAL_RESOURCE_TABLE_TEXTURE_ARRAY_CAPACITY; ++unit ) {
-						if ( unit == 4 && rg_modernClassicExecuted && rg_modernClassicResidualCorridor ) {
+						if ( unit == 4 && rg_modernClassicExecuted && R_ModernGLExecutor_ClassicResidualSampled() ) {
 							continue;
 						}
 						if ( bakedGridBindsUnits && unit >= MODERN_GL_BAKED_GRID_TEXTURE_UNIT
@@ -6277,7 +6292,7 @@ static void R_ModernGLExecutor_BindMaterialTextures( const modernGLSubmitCommand
 							R_GLStateCache().BindSampler( unit, 0 );
 						}
 					}
-				} else if ( !rg_modernClassicResidualCorridor && !rg_modernGLSubmitUniformMemo.classicLightingUnit4Bound ) {
+				} else if ( !R_ModernGLExecutor_ClassicResidualSampled() && !rg_modernGLSubmitUniformMemo.classicLightingUnit4Bound ) {
 					// Lean shadowed classic shaders declare uClassicLighting on unit 4;
 					// keep a complete 2D placeholder bound when residual corridor is inactive.
 					R_GLStateCache().BindTexture( 4, GL_TEXTURE_2D, rg_modernClassicTexture != 0 ? rg_modernClassicTexture : fallback2D );
@@ -6743,7 +6758,7 @@ static bool R_ModernGLExecutor_SubmitCommand( const modernGLSubmitCommand_t &com
 	}
 
 	if ( rg_modernClassicExecuted && command.viewDef == rg_modernClassicView
-			&& ( !rg_modernClassicSinglePass || rg_modernClassicResidualCorridor )
+			&& ( !rg_modernClassicSinglePass || R_ModernGLExecutor_ClassicResidualSampled() )
 			&& !rg_modernGLSubmitUniformMemo.classicLightingUnit4Bound
 			&& R_ModernGLExecutor_ClassicCorridorShaderKind( command.shaderKind ) ) {
 		const materialResourceTableRecord_t *classicMaterial = R_ModernGLExecutor_MaterialRecordForCommand( command );
@@ -10899,11 +10914,19 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 	}
 }
 
+static GLuint R_ModernGLExecutor_ClassicTarget( int &width, int &height ) {
+	width = rg_modernClassicDirect ? rg_modernClassicDirectWidth : rg_modernClassicWidth;
+	height = rg_modernClassicDirect ? rg_modernClassicDirectHeight : rg_modernClassicHeight;
+	return rg_modernClassicDirect ? rg_modernClassicDirectFramebuffer : rg_modernClassicFramebuffer;
+}
+
 // The accumulation state every corridor interaction draws with.
 static void R_ModernGLExecutor_BindClassicLightingState( void ) {
+	int width = 0, height = 0;
+	const GLuint target = R_ModernGLExecutor_ClassicTarget( width, height );
 	R_GLStateCache().BindVertexArray( rg_modernGLExecutorVAO );
-	R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rg_modernClassicFramebuffer );
-	R_GLStateCache().SetViewport( 0, 0, rg_modernClassicWidth, rg_modernClassicHeight );
+	R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, target );
+	R_GLStateCache().SetViewport( 0, 0, width, height );
 	R_GLStateCache().SetColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
 	R_GLStateCache().SetDepthTestEnabled( true );
 	R_GLStateCache().SetDepthFunc( GL_EQUAL );
@@ -10935,10 +10958,11 @@ static void R_ModernGLExecutor_ClassicStencilShadows( modernGLExecutorStats_t &s
 	const viewEntity_t *savedSpace = backEnd.currentSpace;
 	const idScreenRect savedScissor = backEnd.currentScissor;
 	const bool hasFixedFunction = glConfig.backendCaps.hasFixedFunctionCompatibility;
-	glBindFramebuffer( GL_FRAMEBUFFER, rg_modernClassicFramebuffer );
+	int width = 0, height = 0;
+	glBindFramebuffer( GL_FRAMEBUFFER, R_ModernGLExecutor_ClassicTarget( width, height ) );
 	glDrawBuffer( GL_COLOR_ATTACHMENT0 );
 	glReadBuffer( GL_COLOR_ATTACHMENT0 );
-	glViewport( 0, 0, rg_modernClassicWidth, rg_modernClassicHeight );
+	glViewport( 0, 0, width, height );
 	if ( hasFixedFunction ) {
 		glMatrixMode( GL_PROJECTION );
 		glPushMatrix();
@@ -11039,6 +11063,8 @@ static void R_ModernGLExecutor_SubmitClassicLighting( modernGLExecutorStats_t &s
 		rg_modernClassicExecuted = true;
 		return;
 	}
+	int targetWidth = 0, targetHeight = 0;
+	const GLuint targetFramebuffer = R_ModernGLExecutor_ClassicTarget( targetWidth, targetHeight );
 	R_ModernGLExecutor_BindClassicLightingState();
 	R_GLStateCache().SetScissorTestEnabled( false );
 	R_GLStateCache().SetStencilTestEnabled( false );
@@ -11064,9 +11090,9 @@ static void R_ModernGLExecutor_SubmitClassicLighting( modernGLExecutorStats_t &s
 				backEnd.glState.faceCulling = -1;
 				RB_ARB2_BeginModernClassicShadowMappedBatch(
 					rg_modernClassicView,
-					rg_modernClassicFramebuffer,
-					rg_modernClassicWidth,
-					rg_modernClassicHeight,
+					targetFramebuffer,
+					targetWidth,
+					targetHeight,
 					rg_modernClassicHasPBR );
 				while ( lightIndex < rg_modernClassicLights.Num()
 						&& rg_modernClassicLights[lightIndex].shadowMapped
@@ -11075,9 +11101,9 @@ static void R_ModernGLExecutor_SubmitClassicLighting( modernGLExecutorStats_t &s
 					if ( !RB_ARB2_DrawModernClassicShadowMappedLight(
 							rg_modernClassicView,
 							const_cast<viewLight_t *>( shadowSeg.light ),
-							rg_modernClassicFramebuffer,
-							rg_modernClassicWidth,
-							rg_modernClassicHeight,
+							targetFramebuffer,
+							targetWidth,
+							targetHeight,
 							true,
 							!deferTranslucentToSceneColor,
 							rg_modernClassicHasPBR,
@@ -11359,6 +11385,16 @@ static void R_ModernGLExecutor_SubmitForwardPlus( modernGLExecutorStats_t &stats
 	{
 		idGLDebugScope passScope( "ModernGLExecutor clustered forward+ pass" );
 		const long long tClassic0 = R_ModernGLExecutor_NowUs();
+		rg_modernClassicDirect = rg_modernClassicView != NULL && !rg_modernClassicHasPBR && !multisample
+			&& !r_rendererModernSceneTarget.GetBool()
+			&& stats.visibleDepthExecuted && !stats.forwardPlusDecalOnlyRequested
+			&& rg_modernGLLinearFogBlendView == NULL && !R_ModernGLExecutor_PBRLinearSceneRequested()
+			// A baked-grid draw outside the single pass reads its lights from
+			// the accumulation target.
+			&& ( rg_modernClassicSinglePass ? rg_modernClassicResidualCorridor : rg_modernGLBakedGridView == NULL );
+		rg_modernClassicDirectFramebuffer = sceneColor->framebuffer;
+		rg_modernClassicDirectWidth = Max( 1, sceneColor->width );
+		rg_modernClassicDirectHeight = Max( 1, sceneColor->height );
 		const bool forwardTimerPaused = R_RendererMetrics_PauseGpuTimer( RENDERER_GPU_TIMER_MODERN_FORWARD );
 		R_RendererMetrics_BeginGpuTimer( RENDERER_GPU_TIMER_MODERN_CLASSIC );
 		R_ModernGLExecutor_SubmitClassicLighting( stats );
@@ -11378,7 +11414,11 @@ static void R_ModernGLExecutor_SubmitForwardPlus( modernGLExecutorStats_t &stats
 		R_GLStateCache().SetStencilTestEnabled( false );
 		R_GLStateCache().SetCullFaceEnabled( false );
 		R_GLStateCache().SetColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
-		if ( rg_modernClassicExecuted && ( !rg_modernClassicSinglePass || rg_modernClassicResidualCorridor )
+		const bool classicLightsInScene = rg_modernClassicDirect && rg_modernClassicExecuted
+			&& ( !rg_modernClassicSinglePass || rg_modernClassicResidualCorridor );
+		if ( classicLightsInScene ) {
+			// The corridor cleared the scene colour and left its lights there.
+		} else if ( rg_modernClassicExecuted && ( !rg_modernClassicSinglePass || rg_modernClassicResidualCorridor )
 				&& rg_modernClassicHasTranslucentDraws && !rg_modernClassicHasPBR
 				&& glBlitFramebuffer != NULL && sceneColor->width == rg_modernClassicWidth && sceneColor->height == rg_modernClassicHeight ) {
 			// Seed sceneColor from the classic accumulator so translucent
@@ -11493,7 +11533,10 @@ static void R_ModernGLExecutor_SubmitForwardPlus( modernGLExecutorStats_t &stats
 				} else {
 					R_GLStateCache().SetDepthTestEnabled( true );
 					R_GLStateCache().SetDepthFunc( opaqueDepthFunc );
-					R_GLStateCache().SetBlendEnabled( false );
+					const bool addClassicLight = rg_modernClassicDirect && R_ModernGLExecutor_ClassicCorridorShaderKind( command.shaderKind )
+						&& R_ModernGLExecutor_CachedSinglePassStage( command ) != NULL;
+					R_GLStateCache().SetBlendEnabled( addClassicLight );
+					if ( addClassicLight ) { R_GLStateCache().SetBlendFunc( GL_ONE, GL_ONE ); }
 					R_GLStateCache().SetDepthMask( GL_FALSE );
 				}
 				const materialResourceTableRecord_t *commandMaterialRecord = R_ModernGLExecutor_MaterialRecordForCommand( command );
@@ -11516,7 +11559,7 @@ static void R_ModernGLExecutor_SubmitForwardPlus( modernGLExecutorStats_t &stats
 					modernClassicFwdVariant_t leanVar =
 						( command.pipeline == MODERN_GL_DRAW_PLAN_PIPELINE_FORWARD_PLUS_ALPHA_TEST )
 						? MODERN_CLASSIC_FWD_ALPHA_TEST
-						: ( !rg_modernClassicResidualCorridor && !r_shadows.GetBool()
+						: ( !R_ModernGLExecutor_ClassicResidualSampled() && !r_shadows.GetBool()
 							? MODERN_CLASSIC_FWD_OPAQUE_UNSHADOWED
 							: MODERN_CLASSIC_FWD_OPAQUE_SHADOWED );
 					if ( R_ModernGLExecutor_CommandBasisScaled( command ) ) {
@@ -11527,7 +11570,15 @@ static void R_ModernGLExecutor_SubmitForwardPlus( modernGLExecutorStats_t &stats
 					}
 				}
 				bool submitted = false;
-				if ( spStage != NULL && ( spStage->customTextures || spStage->extraLayerIndex >= 0 || leanProg != NULL ) ) {
+				if ( rg_modernClassicDirect && !rg_modernClassicSinglePass && !transparent
+						&& command.viewDef == rg_modernClassicView && R_ModernGLExecutor_ClassicCorridorShaderKind( command.shaderKind )
+						&& R_ModernGLExecutor_CommandBakedGrid( command ) == NULL && commandMaterialRecord != NULL
+						&& R_MaterialResourceTable_ClassicCorridorPathEligible( *commandMaterialRecord ) ) {
+					// Every light of the view went through the corridor, so the
+					// surface's light is already in the scene colour.
+					submitted = true;
+					rg_modernClassicDirectSurfaces++;
+				} else if ( spStage != NULL && ( spStage->customTextures || spStage->extraLayerIndex >= 0 || leanProg != NULL ) ) {
 					modernGLSubmitCommand_t layerCmd = command;
 					if ( leanProg != NULL ) {
 						R_ModernGLExecutor_ApplyClassicFwdProgram( layerCmd, *leanProg );
@@ -11556,7 +11607,7 @@ static void R_ModernGLExecutor_SubmitForwardPlus( modernGLExecutorStats_t &stats
 						R_GLStateCache().SetBlendEnabled( true );
 						R_GLStateCache().SetBlendFunc( GL_ONE, GL_ONE );
 						submitted = R_ModernGLExecutor_SubmitCommand( layerCmd, stats, false, NULL, &extraStage );
-						R_GLStateCache().SetBlendEnabled( false );
+						R_GLStateCache().SetBlendEnabled( rg_modernClassicDirect );
 						R_GLStateCache().SetDepthFunc( opaqueDepthFunc );
 					}
 				} else {
@@ -14892,9 +14943,11 @@ bool R_ModernGLExecutor_ModernVisiblePostProcessHandoffActive( void ) {
 }
 
 void R_ModernGLExecutor_PrintGfxInfo( void ) {
-	common->Printf( "Modern classic lighting: ready=%d executed=%d primitives=%d extent=%dx%d lights=%d stencilLights=%d shadowMapped=%d stream=%d overlays=%d overlayDraws=%d ambient=%d ambientDraws=%d translucent=%d skinned=%d decline=%s singlePass=%d/%d(%s) deferFog=%d deferGrid=%d ambientStream=%d deformStream=%d guiStream=%d\n",
+	common->Printf( "Modern classic lighting: ready=%d executed=%d primitives=%d extent=%dx%d lights=%d stencilLights=%d shadowMapped=%d stream=%d overlays=%d overlayDraws=%d ambient=%d ambientDraws=%d translucent=%d skinned=%d decline=%s singlePass=%d/%d(%s) deferFog=%d deferGrid=%d ambientStream=%d deformStream=%d guiStream=%d direct=%d/%d\n",
 		rg_modernClassicView != NULL ? 1 : 0, rg_modernClassicExecuted ? 1 : 0,
-		rg_modernClassicPrimitives.Num(), rg_modernClassicWidth, rg_modernClassicHeight,
+		rg_modernClassicPrimitives.Num(),
+		rg_modernClassicDirect ? rg_modernClassicDirectWidth : rg_modernClassicWidth,
+		rg_modernClassicDirect ? rg_modernClassicDirectHeight : rg_modernClassicHeight,
 		rg_modernClassicLights.Num(), rg_modernClassicStencilLights,
 		rg_modernClassicView != NULL ? rg_modernClassicShadowMappedLights : 0,
 		rg_modernClassicView != NULL && rg_modernClassicStreamConsumed ? 1 : 0,
@@ -14906,7 +14959,7 @@ void R_ModernGLExecutor_PrintGfxInfo( void ) {
 		rg_modernClassicDeferFogBlend ? 1 : 0, rg_modernClassicDeferBakedGrid ? 1 : 0,
 		rg_modernClassicAmbientStreamConsumed ? 1 : 0,
 		rg_modernClassicDeformStreamConsumed ? 1 : 0,
-		rg_modernClassicGuiStreamConsumed ? 1 : 0 );
+		rg_modernClassicGuiStreamConsumed ? 1 : 0, rg_modernClassicDirect ? 1 : 0, rg_modernClassicDirectSurfaces );
 	common->Printf( "Modern GL timing(us): total=%d side(pkt=%d graph=%d res=%d mat=%d dom=%d) drawPlan=%d submitPlan=%d ownership=%d shadowPlan=%d shadowPrep=%d finalizeSp=%d clusterPrep=%d depthSub=%d classicSub=%d forwardSub=%d restore=%d compose=%d staticIbo(hit=%d miss=%d)\n",
 		rg_modernGLTimingUs.totalPrepareUs, rg_modernGLSideTimingUs.pktUs, rg_modernGLSideTimingUs.graphUs,
 		rg_modernGLSideTimingUs.resUs, rg_modernGLSideTimingUs.matUs, rg_modernGLSideTimingUs.domUs,

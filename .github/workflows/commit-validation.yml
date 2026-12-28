@@ -141,6 +141,7 @@ jobs:
             tools/validation/release_qualification.py \
             tools/validation/run_parallel_commands.py \
             tools/validation/stock_asset_baseline.py \
+            tools/tests/renderer_modern_lit_frame.py \
             tools/tests/renderer_validation_matrix.py \
             tools/tests/aas_compiler_contract.py \
             tools/tests/aas_routing_capacity.py \
