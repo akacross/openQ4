@@ -1374,6 +1374,12 @@ static idImage *VK_Post_EnsureImage( idImage *&image, const char *name, void ( *
 	if ( image == NULL && globalImages != NULL ) {
 		image = globalImages->ImageFromFunction( name, generator );
 	}
+	// These generators only give the image a format and storage. The image loader
+	// skips them on the render thread while the front end overlaps it
+	// (r_vkRenderThread 2), and an image without a format takes no copy.
+	if ( image != NULL && !image->IsLoaded() ) {
+		generator( image );
+	}
 	return image;
 }
 

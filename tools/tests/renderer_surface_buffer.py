@@ -206,6 +206,10 @@ def captures(cases, pose, settle: int) -> list[str]:
     body = []
     for name, settings, shifted in cases:
         target = moved(pose) if shifted else pose
+        if shifted and name in SETTLE:
+            # The capture before this one can end the history on its own. Let
+            # it build up again, so only the step itself is measured.
+            body += ['wait 24']
         body += ['setviewpos ' + ' '.join(map(str, target))] if target else []
         body += [*assign(settings), f'wait {SETTLE.get(name, settle)}', f'echo {marker(name)}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
     return body
@@ -214,6 +218,18 @@ def captures(cases, pose, settle: int) -> list[str]:
 def load(result: dict, name: str, mode: str = 'L') -> np.ndarray | None:
     path = result['save'] / f'baseoq4/screenshots/{name}.tga'
     return np.asarray(Image.open(path).convert(mode), dtype=np.float64) if path.is_file() else None
+
+
+def state(result: dict, name: str) -> str:
+    """What surfaceBufferInfo printed right before the capture."""
+    return re.split(rf'(?m)^{marker(name)}\s*$', result['log'], maxsplit=1)[-1].strip().split('Wrote ', 1)[0].strip()
+
+
+def undrawn(result: dict, name: str, history: bool = False) -> list[str]:
+    text = state(result, name)
+    if not re.match(r'surface buffer: \w+: drawn', text) or (history and 'history on' not in text):
+        return [f'{name}: the view had no surface buffer{" with a history" if history else ""}: {text[:200]!r}']
+    return []
 
 
 def digest(result: dict, name: str) -> str | None:
@@ -234,6 +250,7 @@ def run_identity(args, backend: str, pose_name: str) -> dict:
     for name, value in hashes.items():
         if name.endswith('-again') and value != hashes[name[:-len('-again')]]:
             failures.append(f'{name} differs from the frame before the buffer was on')
+    failures += undrawn(result, 'on-lit')
     if hashes['on-lit'] == hashes['gtao-lit']:
         failures.append('the buffer changed nothing')
     if args.baseline_root:
@@ -265,6 +282,9 @@ def run_quality(args, backend: str, pose_name: str) -> dict:
     missing = [name for name, image in images.items() if image is None]
     if missing:
         return {'failures': failures + [f'missing captures: {", ".join(missing)}']}
+    for name, settings, _ in QUALITY_CASES:
+        if settings['r_surfaceBuffer'] == '1':
+            failures += undrawn(result, name, history=settings['r_gtaoTemporal'] == '1')
     surface, depth = images['surface-reference'], images['reference']
     covered = (surface < 254.5) | (depth < 254.5) | (images['gtao-ultra'] < 254.5) | (images['surface-ultra'] < 254.5)
     band = ao.silhouette_band(images['off']) & covered
@@ -324,8 +344,11 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
         if image is None or first is None:
             failures.append(f'missing capture {name}')
             continue
-        block = re.split(rf'(?m)^{marker(name)}\s*$', result['log'], maxsplit=1)[-1].strip().split('\n')[:4]
-        report[name] = {'size': image.shape[1::-1], 'state': block}
+        report[name] = {'size': image.shape[1::-1], 'state': state(result, name).split('\n')}
+        if name != 'off':
+            failures += undrawn(result, name, history=True)
+        elif 'drawn' in state(result, name) or ' 0 bytes' not in state(result, name):
+            failures.append(f'{name}: the buffer kept its images: {state(result, name)[:200]!r}')
         if name in ('restart', 'resized', 'unscaled', 'on', 'taa-off'):
             difference = float(np.abs(image - first).mean()) if image.shape == first.shape else 255.0
             report[name]['meanAbsAgainstFirst'] = round(difference, 3)
