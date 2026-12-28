@@ -2098,7 +2098,7 @@ typedef struct {
 	GLint			specularMap;
 	GLint			pointShadowMap;
 	GLint			pointShadowMoversMap;	// the split variant's three; -1 in the others
-	GLint			pointShadowMoversCone;
+	GLint			pointShadowMoversCones;
 	GLint			pointShadowMoversParams;
 	GLint			translucentShadowMap[3];
 	GLint			shadowBlueNoiseMap;
@@ -2308,7 +2308,7 @@ static idRenderTexture *	g_pointShadowMapRenderTexture = NULL;
 typedef struct {
 	idImage *				depthImage;		// NULL = the selected cube holds every caster
 	int						faceSize;
-	float					cone[4];		// the directions they cover, PointShadowCone_Pack
+	float					cones[4][POINT_SHADOW_SPLIT_CONES];	// the directions they cover, PointShadowCones_Pack
 } pointShadowMovers_t;
 static pointShadowMovers_t	g_pointShadowMovers;
 // One lazily-allocated scratch cube per power-of-two tier (128..2048) so mixed
@@ -6956,7 +6956,7 @@ static const char *programBaseName = "glprogs/shadow_point_interaction";
 	g_pointShadowMapProgram.specularMap = glGetUniformLocationARB( programObject, "uSpecularMap" );
 	g_pointShadowMapProgram.pointShadowMap = glGetUniformLocationARB( programObject, "uPointShadowMap" );
 	g_pointShadowMapProgram.pointShadowMoversMap = glGetUniformLocationARB( programObject, "uPointShadowMoversMap" );
-	g_pointShadowMapProgram.pointShadowMoversCone = glGetUniformLocationARB( programObject, "uPointShadowMoversCone" );
+	g_pointShadowMapProgram.pointShadowMoversCones = glGetUniformLocationARB( programObject, "uPointShadowMoversCones" );
 	g_pointShadowMapProgram.pointShadowMoversParams = glGetUniformLocationARB( programObject, "uPointShadowMoversParams" );
 	g_pointShadowMapProgram.translucentShadowMap[0] = glGetUniformLocationARB( programObject, "uPointTranslucentShadowMapR" );
 	g_pointShadowMapProgram.translucentShadowMap[1] = glGetUniformLocationARB( programObject, "uPointTranslucentShadowMapG" );
@@ -13493,7 +13493,7 @@ static bool RB_PointShadowMapLoadSplitVariant( const bool pbr ) {
 	g_receiverProgramVertexLibrary = NULL;
 	g_receiverProgramFragmentLibrary = NULL;
 	split.program.programValid = loaded && split.program.pointShadowMoversMap >= 0
-		&& split.program.pointShadowMoversCone >= 0 && split.program.pointShadowMoversParams >= 0;
+		&& split.program.pointShadowMoversCones >= 0 && split.program.pointShadowMoversParams >= 0;
 	split.attempted = true;
 	split.attemptGeneration = tr.videoRestartCount;
 	split.attemptParallax = parallax;
@@ -14039,7 +14039,7 @@ static bool RB_GLSLPointShadowMap_CreateDrawInteractions( const drawSurf_t *surf
 			pointFaceSize, moversSize );
 		const float moversParams[4] = { movers.texelScale, movers.texelBias, movers.ownKernel ? 1.0f : 0.0f, 0.0f };
 		glUniform1iARB( g_pointShadowMapProgram.pointShadowMoversMap, 6 );
-		glUniform4fvARB( g_pointShadowMapProgram.pointShadowMoversCone, 1, g_pointShadowMovers.cone );
+		glUniform4fvARB( g_pointShadowMapProgram.pointShadowMoversCones, 4, g_pointShadowMovers.cones[0] );
 		glUniform4fvARB( g_pointShadowMapProgram.pointShadowMoversParams, 1, moversParams );
 		GL_SelectTextureNoClient( 6 );
 		g_pointShadowMovers.depthImage->Bind();
@@ -14846,12 +14846,12 @@ static bool RB_ShadowMapDrawPointMovers( const viewLight_t *vLight, pointShadowM
 			pointShadowMovers_t movers;
 			movers.depthImage = g_pointShadowMapDepthImage;
 			movers.faceSize = moversSize;
-			pointShadowCone_t cone;
-			PointShadowCone_Clear( cone );
-			R_ShadowMapAddCastersToCone( vLight, tertiaryCasters, cone );
-			R_ShadowMapAddCastersToCone( vLight, quaternaryCasters, cone );
-			PointShadowCone_Pack( cone, PointShadowSplit_FilterReach(
-				r_shadowMapPointFilterRadius.GetFloat(), 2.0f / moversSize ), movers.cone );
+			pointShadowCones_t cones;
+			PointShadowCones_Clear( cones );
+			R_ShadowMapAddCastersToCones( vLight, tertiaryCasters, cones );
+			R_ShadowMapAddCastersToCones( vLight, quaternaryCasters, cones );
+			PointShadowCones_Pack( cones, PointShadowSplit_FilterReach(
+				r_shadowMapPointFilterRadius.GetFloat(), 2.0f / moversSize ), movers.cones );
 			RB_ShadowMapSelectPointCacheEntry( entry );
 			g_pointShadowMovers = movers;
 			g_shadowMapStats.pointSplitPasses++;

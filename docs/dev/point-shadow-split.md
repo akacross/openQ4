@@ -29,9 +29,13 @@ cube's. Its kernel spans the same number of texels as the static one (so twice
 or four times the angle), and its receiver depth bias is the one the light's
 settings give a cube of that size. The distance fade is applied once.
 
-One cone around the light bounds every direction a live caster can cover.
-A receiver outside it, widened by the filter's reach, never reads the movers
-cube.
+Up to four cones from the light bound the directions the live casters can
+cover, each around the corners of one or more casters' world boxes. Casters
+whose cones nearly coincide share one; past four, the two whose merge adds the
+fewest directions are joined. A receiver outside every cone, widened by the
+filter's reach, runs the filter on the static cube alone and never reads the
+movers cube. A box around or beside the light, or one without usable bounds,
+covers every direction.
 
 Local and global ownership is kept by construction: each receiver pass has its
 own resident cube and draws only its own live chains into its movers cube, so a
@@ -105,7 +109,7 @@ translucent moments, name the movers cube.
 
 | Harness | Covers |
 |---|---|
-| `tools/tests/native/PointShadowSplitCoreTest.cpp` | Movers size and bias, the cone against sampled directions, face keys under added, moved, reordered and removed casters. |
+| `tools/tests/native/PointShadowSplitCoreTest.cpp` | Movers size and bias, the cones against sampled points of every box in many orders, face keys under added, moved, reordered and removed casters. |
 | `tools/tests/renderer_point_shadow_split.py` | Doors, a character, a projectile and a `noSelfShadow` crate through one lamp, split against fresh renders; every filter mode, volumetrics and each named fallback; per-face refreshes against six-face renders; resize, `vid_restart`, map change and the Vulkan render threads; defaults against another runtime; GPU cost. |
 | `tools/tests/renderer_shadow_motion_qualification.py --cases split` | The outdoor motion tour with both options on: warm frames against fresh ones at every pose. |
 

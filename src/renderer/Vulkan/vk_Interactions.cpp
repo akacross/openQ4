@@ -327,6 +327,14 @@ typedef struct vkPointShadowBlock_s {
 	float			momentParams[ 4 ];	// x: density, y: min variance, z: bleed reduction, w: filter radius
 } vkPointShadowBlock_t;
 
+// The block of a light whose live casters are in a cube of their own
+// (r_shadowMapPointSplit). It has no moments: momentRect holds the movers
+// texel scale, its depth bias and whether it is filtered by itself.
+typedef struct vkPointShadowSplitBlock_s {
+	vkPointShadowBlock_t	point;
+	float			moversCones[ 4 ][ 4 ];	// PointShadowCones_Pack
+} vkPointShadowSplitBlock_t;
+
 // VK_Exec_ShadowUniformAlloc rejects anything past its 512-byte ring
 // slice, which the projected block now fills exactly. Growing it further
 // needs a larger slice, not just a bigger struct.
@@ -334,6 +342,8 @@ static_assert( sizeof( vkShadowBlock_t ) == 512,
 		"projected shadow std140 block must remain 32 vec4s" );
 static_assert( sizeof( vkPointShadowBlock_t ) == 160,
 		"point shadow std140 block must remain 10 vec4s" );
+static_assert( sizeof( vkPointShadowSplitBlock_t ) == 224,
+		"split point shadow std140 block must remain 14 vec4s" );
 static_assert( sizeof( vkInteractionBlock_t ) == 256,
 		"interaction std140 block must remain 16 vec4s" );
 static_assert( sizeof( vkShadowBlock_t ) <= 512 &&
@@ -4363,10 +4373,9 @@ static void VK_Inter_PrepareShadowBlockTemplate( void ) {
 			const pointShadowSplitReceiver_t movers = PointShadowSplit_Receiver(
 					R_ShadowMapPointReceiverSettings( state->pointFar, passState->moversSize ).texelBiasScale,
 					state->tileSize, passState->moversSize );
-			memcpy( pointBlock.momentRect, passState->moversCone, sizeof( pointBlock.momentRect ) );
-			pointBlock.momentParams[ 0 ] = movers.texelScale;
-			pointBlock.momentParams[ 1 ] = movers.texelBias;
-			pointBlock.momentParams[ 2 ] = movers.ownKernel ? 1.0f : 0.0f;
+			pointBlock.momentRect[ 0 ] = movers.texelScale;
+			pointBlock.momentRect[ 1 ] = movers.texelBias;
+			pointBlock.momentRect[ 2 ] = movers.ownKernel ? 1.0f : 0.0f;
 		} else if ( passState->momentValid ) {
 			memcpy( pointBlock.momentRect, passState->momentAtlas, sizeof( pointBlock.momentRect ) );
 			VK_Inter_MomentParams( pointBlock.momentParams, pointBlock.filterParams[ 0 ] );
@@ -4467,6 +4476,12 @@ static int VK_Inter_WriteShadowSlice( const viewEntity_t *space ) {
 			pointBlock.modelRow0[ i ] = m[ i * 4 + 0 ];
 			pointBlock.modelRow1[ i ] = m[ i * 4 + 1 ];
 			pointBlock.modelRow2[ i ] = m[ i * 4 + 2 ];
+		}
+		if ( passState->splitMovers ) {
+			vkPointShadowSplitBlock_t splitBlock;
+			splitBlock.point = pointBlock;
+			memcpy( splitBlock.moversCones, passState->moversCones, sizeof( splitBlock.moversCones ) );
+			return VK_Exec_ShadowUniformAlloc( &splitBlock, sizeof( splitBlock ) );
 		}
 		return VK_Exec_ShadowUniformAlloc( &pointBlock,
 				sizeof( pointBlock ) );

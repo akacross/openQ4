@@ -15,8 +15,8 @@
 	  then keep the nearer of the two depths. The movers cube may be one or two
 	  power-of-two tiers smaller; its filter radius stays the same number of its
 	  own texels and its texel depth bias grows with the texel.
-	- The directions the live casters can shadow are bounded by one cone around
-	  the light, so a receiver outside it never reads the movers cube.
+	- The directions the live casters can shadow are bounded by a few cones from
+	  the light, so a receiver outside them never reads the movers cube.
 	- A resident cube remembers which static casters reach each face. When the
 	  set changes, only the faces whose set changed are rendered again.
 
@@ -113,109 +113,196 @@ static inline float PointShadowSplit_FilterReach( float filterRadius, float texe
 	return texel * ( radius + 4.0f );
 }
 
-// A cone from the light around every direction a live caster can cover.
+// A cone of directions from the light. Half a turn or more is every direction.
 typedef struct pointShadowCone_s {
 	float	axis[3];
-	float	halfAngle;		// radians, < 0 while empty
-	bool	full;			// every direction
+	float	halfAngle;		// radians
 } pointShadowCone_t;
 
 static const float POINT_SHADOW_CONE_PI = 3.14159265358979f;
 
-static inline void PointShadowCone_Clear( pointShadowCone_t &cone ) {
-	cone.axis[0] = 1.0f;
-	cone.axis[1] = 0.0f;
-	cone.axis[2] = 0.0f;
-	cone.halfAngle = -1.0f;
-	cone.full = false;
+static inline pointShadowCone_t PointShadowCone_Full( void ) {
+	const pointShadowCone_t cone = { { 1.0f, 0.0f, 0.0f }, POINT_SHADOW_CONE_PI };
+	return cone;
 }
 
-// Adds a sphere given by its centre relative to the light. A sphere that
-// holds the light, or a value that is not a number, makes the cone full.
-static inline void PointShadowCone_AddSphere( pointShadowCone_t &cone, const float center[3], float radius ) {
-	if ( cone.full ) {
-		return;
+static inline bool PointShadowCone_IsFull( const pointShadowCone_t &cone ) {
+	return !( cone.halfAngle < POINT_SHADOW_CONE_PI );
+}
+
+// The part of all directions the cone holds, 0 to 1.
+static inline double PointShadowCone_Share( const pointShadowCone_t &cone ) {
+	return PointShadowCone_IsFull( cone ) ? 1.0 : 0.5 - 0.5 * std::cos( static_cast<double>( cone.halfAngle ) );
+}
+
+// The directions a box covers, given its centre relative to the light and its
+// half extents. A cone under a quarter turn is convex, so one that holds the
+// corners holds the box. A box around or beside the light, or a value that is
+// not a number, covers all.
+static inline pointShadowCone_t PointShadowCone_FromBox( const double center[3], const double extent[3] ) {
+	const double distance = std::sqrt( center[0] * center[0] + center[1] * center[1] + center[2] * center[2] );
+	if ( !std::isfinite( distance ) || !( distance > 0.0 ) ) {
+		return PointShadowCone_Full();
 	}
-	const double x = center[0];
-	const double y = center[1];
-	const double z = center[2];
-	const double distance = std::sqrt( x * x + y * y + z * z );
-	if ( !std::isfinite( distance ) || !std::isfinite( static_cast<double>( radius ) )
-			|| radius < 0.0f || distance <= static_cast<double>( radius ) * 1.0001 ) {
-		cone.full = true;
-		return;
-	}
-	const double direction[3] = { x / distance, y / distance, z / distance };
-	const double angle = std::asin( static_cast<double>( radius ) / distance );
-	if ( cone.halfAngle < 0.0f ) {
+	double least = 1.0;
+	for ( int corner = 0; corner < 8; ++corner ) {
+		double along = 0.0;
+		double square = 0.0;
 		for ( int i = 0; i < 3; ++i ) {
-			cone.axis[i] = static_cast<float>( direction[i] );
+			const double point = center[i] + ( ( corner >> i ) & 1 ? extent[i] : -extent[i] );
+			along += point * center[i];
+			square += point * point;
 		}
-		cone.halfAngle = static_cast<float>( angle );
-		return;
+		const double cosine = along / ( distance * std::sqrt( square ) );
+		if ( !( cosine > 1.0e-3 ) ) {
+			return PointShadowCone_Full();
+		}
+		least = cosine < least ? cosine : least;
 	}
-	double cosine = cone.axis[0] * direction[0] + cone.axis[1] * direction[1] + cone.axis[2] * direction[2];
+	pointShadowCone_t cone;
+	for ( int i = 0; i < 3; ++i ) {
+		cone.axis[i] = static_cast<float>( center[i] / distance );
+	}
+	cone.halfAngle = static_cast<float>( std::acos( least ) );
+	return cone;
+}
+
+// The smallest cone around two others.
+static inline pointShadowCone_t PointShadowCone_Merge( const pointShadowCone_t &a, const pointShadowCone_t &b ) {
+	if ( PointShadowCone_IsFull( a ) || PointShadowCone_IsFull( b ) ) {
+		return PointShadowCone_Full();
+	}
+	const pointShadowCone_t &wide = a.halfAngle >= b.halfAngle ? a : b;
+	const pointShadowCone_t &narrow = a.halfAngle >= b.halfAngle ? b : a;
+	double cosine = static_cast<double>( wide.axis[0] ) * narrow.axis[0]
+		+ static_cast<double>( wide.axis[1] ) * narrow.axis[1] + static_cast<double>( wide.axis[2] ) * narrow.axis[2];
 	cosine = cosine < -1.0 ? -1.0 : ( cosine > 1.0 ? 1.0 : cosine );
 	const double between = std::acos( cosine );
-	const double current = cone.halfAngle;
-	if ( between + angle <= current ) {
-		return;
+	if ( between + narrow.halfAngle <= wide.halfAngle ) {
+		return wide;
 	}
-	if ( between + current <= angle ) {
-		for ( int i = 0; i < 3; ++i ) {
-			cone.axis[i] = static_cast<float>( direction[i] );
-		}
-		cone.halfAngle = static_cast<float>( angle );
-		return;
-	}
-	const double merged = ( between + angle + current ) * 0.5;
+	const double merged = ( between + narrow.halfAngle + wide.halfAngle ) * 0.5;
 	const double sine = std::sin( between );
-	if ( merged >= POINT_SHADOW_CONE_PI || sine < 1.0e-4 ) {
-		// opposite directions leave the axis between them undefined
-		if ( merged >= POINT_SHADOW_CONE_PI || between > 1.0 ) {
-			cone.full = true;
-		} else if ( between + angle > current ) {
-			cone.halfAngle = static_cast<float>( between + angle );
-		}
-		return;
+	pointShadowCone_t cone = wide;
+	if ( merged >= POINT_SHADOW_CONE_PI ) {
+		return PointShadowCone_Full();
 	}
-	// turn the axis toward the new sphere until both edges are covered
-	const double turn = merged - current;
+	if ( sine < 1.0e-4 ) {
+		// The axis between opposite directions is undefined; between nearly
+		// equal ones it hardly turns.
+		if ( between > 1.0 ) {
+			return PointShadowCone_Full();
+		}
+		cone.halfAngle = static_cast<float>( between + narrow.halfAngle );
+		return cone;
+	}
+	// turn the wide axis toward the narrow one until both far edges are covered
+	const double turn = merged - wide.halfAngle;
 	const double keep = std::sin( between - turn ) / sine;
 	const double take = std::sin( turn ) / sine;
-	double length = 0.0;
 	double axis[3];
+	double length = 0.0;
 	for ( int i = 0; i < 3; ++i ) {
-		axis[i] = cone.axis[i] * keep + direction[i] * take;
+		axis[i] = wide.axis[i] * keep + narrow.axis[i] * take;
 		length += axis[i] * axis[i];
 	}
 	length = std::sqrt( length );
 	if ( !( length > 1.0e-6 ) ) {
-		cone.full = true;
-		return;
+		return PointShadowCone_Full();
 	}
 	for ( int i = 0; i < 3; ++i ) {
 		cone.axis[i] = static_cast<float>( axis[i] / length );
 	}
 	cone.halfAngle = static_cast<float>( merged );
+	return cone;
 }
 
-// The receiver's test, dot( v, xyz ) >= w * length( v ), with the filter's
-// reach and a little rounding room added. An empty cone passes no direction.
-static inline void PointShadowCone_Pack( const pointShadowCone_t &cone, float reach, float packed[4] ) {
-	packed[0] = cone.axis[0];
-	packed[1] = cone.axis[1];
-	packed[2] = cone.axis[2];
-	if ( cone.full ) {
-		packed[3] = -2.0f;
+// What a merge adds to the directions the two cones hold apart. Not above
+// zero, one cone is no worse than two.
+static inline double PointShadowCone_MergeGrowth( const pointShadowCone_t &a, const pointShadowCone_t &b ) {
+	return PointShadowCone_Share( PointShadowCone_Merge( a, b ) ) - PointShadowCone_Share( a ) - PointShadowCone_Share( b );
+}
+
+// The directions a light's live casters can shadow, in no more cones than a
+// receiver tests at once. Casters far apart keep cones of their own, so the
+// receivers between them read one cube.
+static const int POINT_SHADOW_SPLIT_CONES = 4;
+
+typedef struct pointShadowCones_s {
+	pointShadowCone_t	cone[POINT_SHADOW_SPLIT_CONES];
+	int					count;
+} pointShadowCones_t;
+
+static inline void PointShadowCones_Clear( pointShadowCones_t &cones ) {
+	cones.count = 0;
+}
+
+static inline void PointShadowCones_SetFull( pointShadowCones_t &cones ) {
+	cones.cone[0] = PointShadowCone_Full();
+	cones.count = 1;
+}
+
+static inline void PointShadowCones_Add( pointShadowCones_t &cones, pointShadowCone_t next ) {
+	if ( cones.count == 1 && PointShadowCone_IsFull( cones.cone[0] ) ) {
 		return;
 	}
-	if ( cone.halfAngle < 0.0f ) {
-		packed[3] = 2.0f;
+	// a merged cone may reach another one in turn
+	for ( int i = 0; i < cones.count; ) {
+		if ( PointShadowCone_IsFull( next ) || PointShadowCone_MergeGrowth( cones.cone[i], next ) > 0.0 ) {
+			++i;
+			continue;
+		}
+		next = PointShadowCone_Merge( cones.cone[i], next );
+		cones.cone[i] = cones.cone[--cones.count];
+		i = 0;
+	}
+	if ( !PointShadowCone_IsFull( next ) && cones.count == POINT_SHADOW_SPLIT_CONES ) {
+		// One too many: join the two whose merge adds least. Index
+		// cones.count stands for the new one.
+		int first = 0;
+		int second = cones.count;
+		double least = 2.0;
+		for ( int i = 0; i < cones.count; ++i ) {
+			for ( int j = i + 1; j <= cones.count; ++j ) {
+				const double growth = PointShadowCone_MergeGrowth( cones.cone[i], j < cones.count ? cones.cone[j] : next );
+				if ( growth < least ) {
+					least = growth;
+					first = i;
+					second = j;
+				}
+			}
+		}
+		if ( second == cones.count ) {
+			next = PointShadowCone_Merge( cones.cone[first], next );
+			cones.cone[first] = cones.cone[--cones.count];
+		} else {
+			cones.cone[first] = PointShadowCone_Merge( cones.cone[first], cones.cone[second] );
+			cones.cone[second] = cones.cone[--cones.count];
+			if ( PointShadowCone_IsFull( cones.cone[first] ) ) {
+				next = cones.cone[first];
+			}
+		}
+	}
+	if ( PointShadowCone_IsFull( next ) ) {
+		PointShadowCones_SetFull( cones );
 		return;
 	}
-	const float angle = cone.halfAngle + ( reach > 0.0f ? reach : 0.0f ) + 0.002f;
-	packed[3] = angle >= POINT_SHADOW_CONE_PI ? -2.0f : std::cos( angle );
+	cones.cone[cones.count++] = next;
+}
+
+// The receiver's test for all the cones together, one component a cone:
+// x * packed[0] + y * packed[1] + z * packed[2] >= length * packed[3]. The
+// filter's reach and a little rounding room are added. An unused component
+// passes no direction.
+static inline void PointShadowCones_Pack( const pointShadowCones_t &cones, float reach, float packed[4][POINT_SHADOW_SPLIT_CONES] ) {
+	for ( int i = 0; i < POINT_SHADOW_SPLIT_CONES; ++i ) {
+		const bool used = i < cones.count;
+		for ( int axis = 0; axis < 3; ++axis ) {
+			packed[axis][i] = used ? cones.cone[i].axis[axis] : 0.0f;
+		}
+		const float angle = used ? cones.cone[i].halfAngle + ( reach > 0.0f ? reach : 0.0f ) + 0.002f : 0.0f;
+		packed[3][i] = !used ? 2.0f : ( angle >= POINT_SHADOW_CONE_PI ? -2.0f : std::cos( angle ) );
+	}
 }
 
 // The static casters that reach each face of a point light's cube. Hashes are

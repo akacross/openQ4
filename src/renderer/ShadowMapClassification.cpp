@@ -1090,8 +1090,8 @@ bool R_ShadowMapCasterOutsidePointFace( const viewLight_t *vLight,
 	return false;
 }
 
-void R_ShadowMapAddCastersToCone( const viewLight_t *vLight,
-		const drawSurf_t *surf, pointShadowCone_t &cone ) {
+void R_ShadowMapAddCastersToCones( const viewLight_t *vLight,
+		const drawSurf_t *surf, pointShadowCones_t &cones ) {
 	for ( ; surf != NULL; surf = surf->nextOnLight ) {
 		const srfTriangles_t *tri = surf->geo;
 		if ( tri != NULL && tri->ambientSurface != NULL ) {
@@ -1101,15 +1101,14 @@ void R_ShadowMapAddCastersToCone( const viewLight_t *vLight,
 		if ( tri == NULL || surf->space == NULL || tri->bounds.IsCleared()
 				|| !R_ShadowMapCasterWorldBox( vLight, surf->space->modelMatrix,
 					tri->bounds[0].ToFloatPtr(), tri->bounds[1].ToFloatPtr(), delta, worldExtent ) ) {
-			cone.full = true;
+			PointShadowCones_SetFull( cones );
 			return;
 		}
-		const float center[3] = { static_cast<float>( delta[0] ),
-			static_cast<float>( delta[1] ), static_cast<float>( delta[2] ) };
 		// a unit of slack, as the face test gives
-		const float radius = static_cast<float>( std::sqrt( worldExtent[0] * worldExtent[0]
-			+ worldExtent[1] * worldExtent[1] + worldExtent[2] * worldExtent[2] ) ) + 1.0f;
-		PointShadowCone_AddSphere( cone, center, radius );
+		for ( int axis = 0; axis < 3; ++axis ) {
+			worldExtent[axis] += 1.0;
+		}
+		PointShadowCones_Add( cones, PointShadowCone_FromBox( delta, worldExtent ) );
 	}
 }
 

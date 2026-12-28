@@ -61,7 +61,7 @@ uniform float uTranslucentShadowBleedReduction;
 // cubes named by gPointShadowSource. The texel scale and texel bias it works
 // with are globals, so the same filter can run on a smaller movers cube.
 uniform samplerCubeShadow uPointShadowMoversMap;
-uniform vec4 uPointShadowMoversCone;	// directions the live casters cover: xyz axis, w cosine
+uniform vec4 uPointShadowMoversCones[4];	// directions the live casters cover, a component a cone: axis x, y, z, cosine
 uniform vec4 uPointShadowMoversParams;	// x: texel scale, y: texel depth bias, z: 1 = filtered on its own
 const int kPointShadowStatic = 0;
 const int kPointShadowMovers = 1;
@@ -706,19 +706,24 @@ float SamplePointShadow() {
 #ifdef OPENQ4_POINT_SHADOW_SPLIT
 #undef SamplePointShadow
 float SamplePointShadow() {
-	bool reached = dot( vPointShadowVector, uPointShadowMoversCone.xyz )
-		>= uPointShadowMoversCone.w * length( vPointShadowVector );
+	vec4 along = vPointShadowVector.x * uPointShadowMoversCones[0]
+		+ vPointShadowVector.y * uPointShadowMoversCones[1] + vPointShadowVector.z * uPointShadowMoversCones[2];
+	bool reached = any( greaterThanEqual( along, length( vPointShadowVector ) * uPointShadowMoversCones[3] ) );
 	bool ownKernel = uPointShadowMoversParams.z > 0.5;
-	float lit = 1.0;
+	float lit;
 	// Cubes of one size are combined texel by texel inside one filter. A
 	// smaller movers cube has texels of its own to filter, so the filter runs
-	// again on it, and the two answers multiply.
-	for ( int i = 0; i < 2; i++ ) {
-		SelectPointShadowSource( i == 1 ? kPointShadowMovers
-			: ( reached && !ownKernel ? kPointShadowBoth : kPointShadowStatic ) );
-		lit *= SamplePointShadowSource();
-		if ( !reached || !ownKernel || lit <= 0.0 ) {
-			break;
+	// again on it, and the two answers multiply. Each branch names its source
+	// outright: a filter compiled for one cube costs what the ordinary one does.
+	if ( reached && !ownKernel ) {
+		SelectPointShadowSource( kPointShadowBoth );
+		lit = SamplePointShadowSource();
+	} else {
+		SelectPointShadowSource( kPointShadowStatic );
+		lit = SamplePointShadowSource();
+		if ( reached && lit > 0.0 ) {
+			SelectPointShadowSource( kPointShadowMovers );
+			lit *= SamplePointShadowSource();
 		}
 	}
 	return ApplyPointShadowFade( lit );

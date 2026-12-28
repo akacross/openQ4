@@ -4275,14 +4275,14 @@ static bool VK_ShadowMap_ClaimPointDynamicTarget( const viewLight_t *vLight,
 			pass.cubeIndex = cubeIndex;
 			pass.pointSet = splitSet;
 			pass.moversSize = moversSize;
-			pointShadowCone_t cone;
-			PointShadowCone_Clear( cone );
-			R_ShadowMapAddCastersToCone( vLight, vLight->globalShadowMapDynamicCasters, cone );
+			pointShadowCones_t cones;
+			PointShadowCones_Clear( cones );
+			R_ShadowMapAddCastersToCones( vLight, vLight->globalShadowMapDynamicCasters, cones );
 			if ( receiverPass == VK_SHADOW_RECEIVER_GLOBAL ) {
-				R_ShadowMapAddCastersToCone( vLight, vLight->localShadowMapDynamicCasters, cone );
+				R_ShadowMapAddCastersToCones( vLight, vLight->localShadowMapDynamicCasters, cones );
 			}
-			PointShadowCone_Pack( cone, PointShadowSplit_FilterReach(
-				r_shadowMapPointFilterRadius.GetFloat(), 2.0f / moversSize ), pass.moversCone );
+			PointShadowCones_Pack( cones, PointShadowSplit_FilterReach(
+				r_shadowMapPointFilterRadius.GetFloat(), 2.0f / moversSize ), pass.moversCones );
 			return true;
 		}
 		if ( cubeIndex >= 0 ) {

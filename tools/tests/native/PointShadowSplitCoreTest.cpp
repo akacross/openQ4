@@ -50,80 +50,164 @@ static void TestReceiverScaling( void ) {
 		"an invalid radius counts as none" );
 }
 
-static bool Inside( const float packed[4], float x, float y, float z ) {
-	return x * packed[0] + y * packed[1] + z * packed[2] >= packed[3] * std::sqrt( x * x + y * y + z * z );
+typedef float packedCones_t[4][POINT_SHADOW_SPLIT_CONES];
+
+// the receiver shaders' test
+static bool Inside( const packedCones_t packed, float x, float y, float z ) {
+	const float length = std::sqrt( x * x + y * y + z * z );
+	for ( int i = 0; i < POINT_SHADOW_SPLIT_CONES; ++i ) {
+		if ( x * packed[0][i] + y * packed[1][i] + z * packed[2][i] >= length * packed[3][i] ) {
+			return true;
+		}
+	}
+	return false;
 }
 
-// Every point of every sphere must stay inside the merged cone.
-static bool CoversSphere( const float packed[4], const float center[3], float radius ) {
-	for ( int i = 0; i < 64; ++i ) {
-		const float z = 1.0f - 2.0f * ( static_cast<float>( i ) + 0.5f ) / 64.0f;
-		const float ring = std::sqrt( 1.0f - z * z );
-		for ( int j = 0; j < 64; ++j ) {
-			const float phi = 6.2831853f * static_cast<float>( j ) / 64.0f;
-			if ( !Inside( packed, center[0] + radius * ring * std::cos( phi ),
-					center[1] + radius * ring * std::sin( phi ), center[2] + radius * z ) ) {
-				return false;
+typedef struct {
+	double	center[3];
+	double	extent[3];
+} box_t;
+
+static box_t Cube( double x, double y, double z, double extent ) {
+	const box_t box = { { x, y, z }, { extent, extent, extent } };
+	return box;
+}
+
+static pointShadowCone_t ConeOf( const box_t &box ) {
+	return PointShadowCone_FromBox( box.center, box.extent );
+}
+
+// Every point of the box must stay inside the cones.
+static bool Covers( const packedCones_t packed, const box_t &box ) {
+	const int STEPS = 12;
+	for ( int axis = 0; axis < 3; ++axis ) {
+		for ( int side = -1; side <= 1; side += 2 ) {
+			for ( int i = 0; i <= STEPS; ++i ) {
+				for ( int j = 0; j <= STEPS; ++j ) {
+					double offset[3];
+					offset[axis] = side;
+					offset[( axis + 1 ) % 3] = 2.0 * i / STEPS - 1.0;
+					offset[( axis + 2 ) % 3] = 2.0 * j / STEPS - 1.0;
+					if ( !Inside( packed, static_cast<float>( box.center[0] + offset[0] * box.extent[0] ),
+							static_cast<float>( box.center[1] + offset[1] * box.extent[1] ),
+							static_cast<float>( box.center[2] + offset[2] * box.extent[2] ) ) ) {
+						return false;
+					}
+				}
 			}
 		}
 	}
 	return true;
 }
 
-static void TestCone( void ) {
-	pointShadowCone_t cone;
-	float packed[4];
-	PointShadowCone_Clear( cone );
-	PointShadowCone_Pack( cone, 0.1f, packed );
-	Expect( !Inside( packed, 1.0f, 0.0f, 0.0f ) && !Inside( packed, 0.0f, -1.0f, 0.0f ), "an empty cone passes nothing" );
+// the light inside the box: every direction
+static bool CoversEverything( const packedCones_t packed ) {
+	return Covers( packed, Cube( 0.0, 0.0, 0.0, 1.0 ) );
+}
 
-	const float first[3] = { 100.0f, 0.0f, 0.0f };
-	PointShadowCone_AddSphere( cone, first, 20.0f );
-	PointShadowCone_Pack( cone, 0.0f, packed );
-	Expect( CoversSphere( packed, first, 20.0f ), "one caster is covered" );
+static void TestConeMerge( void ) {
+	// a cube's near corners are the farthest from its axis
+	const pointShadowCone_t wide = ConeOf( Cube( 100.0, 0.0, 0.0, 30.0 ) );
+	const pointShadowCone_t narrow = ConeOf( Cube( 100.0, 0.0, 0.0, 3.0 ) );
+	const pointShadowCone_t side = ConeOf( Cube( 0.0, 100.0, 0.0, 30.0 ) );
+	const float angle = std::atan2( 30.0f * 1.4142136f, 70.0f );
+	Expect( Near( wide.halfAngle, angle, 1.0e-5f ) && wide.axis[0] == 1.0f, "a box spans the angle to its corners" );
+	Expect( PointShadowCone_Merge( wide, narrow ).halfAngle == wide.halfAngle
+		&& PointShadowCone_Merge( narrow, wide ).halfAngle == wide.halfAngle, "a cone inside another adds nothing" );
+	const pointShadowCone_t merged = PointShadowCone_Merge( wide, side );
+	Expect( Near( merged.halfAngle, 0.7853982f + angle, 1.0e-5f ), "a merge reaches both far edges and no further" );
+	Expect( Near( merged.axis[0], 0.7071068f, 1.0e-5f ) && Near( merged.axis[1], 0.7071068f, 1.0e-5f ), "its axis lies between" );
+	Expect( PointShadowCone_IsFull( PointShadowCone_Merge( narrow, ConeOf( Cube( -100.0, 0.0, 0.0, 3.0 ) ) ) ),
+		"opposite cones have no cone between them" );
+	Expect( Near( static_cast<float>( PointShadowCone_Share( wide ) ), 0.5f - 0.5f * std::cos( angle ), 1.0e-6f )
+		&& PointShadowCone_Share( PointShadowCone_Full() ) == 1.0, "a cone's share of all directions" );
+	Expect( PointShadowCone_MergeGrowth( wide, narrow ) <= 0.0 && PointShadowCone_MergeGrowth( narrow, side ) > 0.0,
+		"only a merge that costs no receiver is free" );
+}
+
+static void TestCones( void ) {
+	pointShadowCones_t cones;
+	packedCones_t packed;
+	PointShadowCones_Clear( cones );
+	PointShadowCones_Pack( cones, 0.1f, packed );
+	Expect( !Inside( packed, 1.0f, 0.0f, 0.0f ) && !Inside( packed, 0.0f, -1.0f, 0.0f ), "no caster passes nothing" );
+
+	const box_t first = Cube( 100.0, 0.0, 0.0, 14.0 );
+	PointShadowCones_Add( cones, ConeOf( first ) );
+	PointShadowCones_Pack( cones, 0.0f, packed );
+	Expect( cones.count == 1 && Covers( packed, first ), "one caster is covered" );
 	Expect( !Inside( packed, 0.0f, 1.0f, 0.0f ) && !Inside( packed, -1.0f, 0.0f, 0.0f ), "one small caster leaves most directions out" );
+	Expect( !Inside( packed, 100.0f, 24.0f, 0.0f ), "a direction just past the caster is out" );
+	PointShadowCones_Pack( cones, 0.1f, packed );
+	Expect( Inside( packed, 100.0f, 24.0f, 0.0f ), "the filter's reach brings it in" );
 
-	const float reachOnly[3] = { 100.0f, 24.0f, 0.0f };
-	Expect( !Inside( packed, reachOnly[0], reachOnly[1], reachOnly[2] ), "a direction just past the caster is out" );
-	PointShadowCone_Pack( cone, 0.1f, packed );
-	Expect( Inside( packed, reachOnly[0], reachOnly[1], reachOnly[2] ), "the filter's reach brings it in" );
+	// casters apart keep the directions between them out
+	const box_t behind = Cube( -100.0, 0.0, 0.0, 14.0 );
+	PointShadowCones_Add( cones, ConeOf( behind ) );
+	PointShadowCones_Pack( cones, 0.0f, packed );
+	Expect( cones.count == 2 && Covers( packed, first ) && Covers( packed, behind ), "opposite casters are both covered" );
+	Expect( !Inside( packed, 0.0f, 1.0f, 0.0f ) && !Inside( packed, 0.0f, 0.0f, -1.0f ), "nothing between opposite casters is" );
+	PointShadowCones_Add( cones, ConeOf( Cube( 200.0, 2.0, 1.0, 1.0 ) ) );
+	Expect( cones.count == 2, "a caster behind another takes no cone of its own" );
 
 	// a set of casters in every arrangement the merge distinguishes
-	const float centers[7][3] = {
-		{ 100.0f, 0.0f, 0.0f }, { 90.0f, 60.0f, 10.0f }, { 50.0f, -80.0f, 30.0f }, { 100.0f, 0.001f, 0.0f },
-		{ 200.0f, 2.0f, 1.0f }, { 20.0f, 90.0f, -70.0f }, { -10.0f, 100.0f, 40.0f }
+	const int COUNT = 9;
+	const box_t boxes[COUNT] = {
+		Cube( 100.0, 0.0, 0.0, 4.0 ), { { 90.0, 60.0, 10.0 }, { 2.0, 12.0, 6.0 } }, { { 50.0, -80.0, 30.0 }, { 20.0, 4.0, 18.0 } },
+		Cube( 100.0, 0.001, 0.0, 25.0 ), Cube( 200.0, 2.0, 1.0, 1.0 ), Cube( 20.0, 90.0, -70.0, 5.0 ),
+		{ { -10.0, 100.0, 40.0 }, { 0.0, 3.0, 3.0 } }, Cube( -100.0, 0.0, 0.0, 2.0 ), { { 0.0, 0.0, 90.0 }, { 4.0, 1.0, 0.0 } }
 	};
-	const float radii[7] = { 5.0f, 12.0f, 30.0f, 40.0f, 1.0f, 8.0f, 3.0f };
 	bool covered = true;
-	for ( int start = 0; start < 7; ++start ) {
-		PointShadowCone_Clear( cone );
-		for ( int i = 0; i < 7; ++i ) {
-			PointShadowCone_AddSphere( cone, centers[( start + i ) % 7], radii[( start + i ) % 7] );
-			PointShadowCone_Pack( cone, 0.0f, packed );
-			for ( int j = 0; j <= i; ++j ) {
-				covered &= CoversSphere( packed, centers[( start + j ) % 7], radii[( start + j ) % 7] );
-			}
+	bool bounded = true;
+	bool open = true;
+	for ( int step = 1; step < COUNT; ++step ) {
+		if ( step % 3 == 0 ) {
+			continue;	// would not visit every caster
 		}
-		Expect( !cone.full, "casters on one side of the light do not make the cone full" );
+		for ( int start = 0; start < COUNT; ++start ) {
+			PointShadowCones_Clear( cones );
+			for ( int i = 0; i < COUNT; ++i ) {
+				PointShadowCones_Add( cones, ConeOf( boxes[( start + i * step ) % COUNT] ) );
+				PointShadowCones_Pack( cones, 0.0f, packed );
+				bounded &= cones.count >= 1 && cones.count <= POINT_SHADOW_SPLIT_CONES;
+				for ( int j = 0; j <= i; ++j ) {
+					covered &= Covers( packed, boxes[( start + j * step ) % COUNT] );
+				}
+			}
+			open &= !Inside( packed, -50.0f, -50.0f, -50.0f );
+		}
 	}
 	Expect( covered, "every caster stays covered in any order" );
+	Expect( bounded, "never more cones than a receiver tests" );
+	Expect( open, "a side with no caster stays out" );
 
-	const float behind[3] = { -100.0f, 0.0f, 0.0f };
-	PointShadowCone_Clear( cone );
-	PointShadowCone_AddSphere( cone, first, 20.0f );
-	PointShadowCone_AddSphere( cone, behind, 20.0f );
-	PointShadowCone_Pack( cone, 0.0f, packed );
-	Expect( CoversSphere( packed, first, 20.0f ) && CoversSphere( packed, behind, 20.0f ), "opposite casters are both covered" );
+	PointShadowCones_Clear( cones );
+	PointShadowCones_Add( cones, ConeOf( behind ) );
+	PointShadowCones_Add( cones, ConeOf( Cube( 100.0, 0.0, 0.0, 101.0 ) ) );
+	PointShadowCones_Pack( cones, 0.0f, packed );
+	Expect( cones.count == 1 && CoversEverything( packed ), "a caster around the light covers every direction" );
+	PointShadowCones_Add( cones, ConeOf( first ) );
+	Expect( cones.count == 1 && PointShadowCone_IsFull( cones.cone[0] ), "and stays so" );
 
-	PointShadowCone_Clear( cone );
-	PointShadowCone_AddSphere( cone, first, 100.0f );
-	PointShadowCone_Pack( cone, 0.0f, packed );
-	Expect( cone.full && Inside( packed, -1.0f, 0.0f, 0.0f ) && Inside( packed, 0.0f, 0.0f, 1.0f ), "a caster around the light covers every direction" );
+	// a long wall beside the light: its bounding sphere would hold the light
+	const box_t wall = { { 0.0, 60.0, 0.0 }, { 200.0, 4.0, 60.0 } };
+	PointShadowCones_Clear( cones );
+	PointShadowCones_Add( cones, ConeOf( wall ) );
+	PointShadowCones_Pack( cones, 0.0f, packed );
+	Expect( Covers( packed, wall ) && !Inside( packed, 0.0f, -1.0f, 0.0f ), "a wall beside the light leaves the other side out" );
 
-	const float invalid[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
-	PointShadowCone_Clear( cone );
-	PointShadowCone_AddSphere( cone, invalid, 1.0f );
-	Expect( cone.full, "an invalid caster covers every direction" );
+	const double invalid = std::numeric_limits<double>::quiet_NaN();
+	const double unbounded = std::numeric_limits<double>::infinity();
+	Expect( PointShadowCone_IsFull( ConeOf( Cube( invalid, 0.0, 0.0, 1.0 ) ) )
+		&& PointShadowCone_IsFull( ConeOf( Cube( 100.0, 0.0, 0.0, invalid ) ) )
+		&& PointShadowCone_IsFull( ConeOf( Cube( 100.0, 0.0, 0.0, unbounded ) ) )
+		&& PointShadowCone_IsFull( ConeOf( Cube( 0.0, 0.0, 0.0, 1.0 ) ) ), "a caster nothing can be said of covers every direction" );
+
+	// a reach past half a turn must not wrap around
+	PointShadowCones_Clear( cones );
+	PointShadowCones_Add( cones, ConeOf( wall ) );
+	PointShadowCones_Pack( cones, 3.0f, packed );
+	Expect( CoversEverything( packed ), "a wide reach passes every direction" );
 }
 
 static void TestFaceKeys( void ) {
@@ -199,7 +283,8 @@ static void TestReasonNames( void ) {
 int main( void ) {
 	TestMoversSize();
 	TestReceiverScaling();
-	TestCone();
+	TestConeMerge();
+	TestCones();
 	TestFaceKeys();
 	TestReasonNames();
 	if ( g_failures != 0 ) {

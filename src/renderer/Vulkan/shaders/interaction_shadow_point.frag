@@ -77,8 +77,9 @@ layout(set = 7, binding = 1, std140) uniform ShadowBlock {
     vec4 samplingParams; // x: hardware compare enabled, y: blue-noise temporal phase [0..1), z: shadow distance fade [0..1]
     vec4 debugParams;    // x: r_shadowMapDebugMode, y: receiver fallback reason
 #ifdef VK_POINT_SHADOW_SPLIT
-    vec4 moversCone;     // directions the live casters cover: xyz axis, w cosine
     vec4 moversParams;   // x: movers texel scale, y: movers texel depth bias, z: 1 = filtered on its own
+    vec4 moversUnused;
+    vec4 moversCones[4]; // directions the live casters cover, a component a cone: axis x, y, z, cosine
 #else
     vec4 momentRect;     // xy: face-block origin UV, z: face tile UV size (<= 0: no moments), w: 1 / moment atlas size
     vec4 momentParams;   // x: density, y: min variance, z: bleed reduction, w: filter radius in texels
@@ -744,19 +745,24 @@ void SelectPointShadowSource(int source) {
 }
 
 float SampleShadowFactor() {
-    bool reached = dot(vPointShadowVector, shadow.moversCone.xyz)
-        >= shadow.moversCone.w * length(vPointShadowVector);
+    vec4 along = vPointShadowVector.x * shadow.moversCones[0]
+        + vPointShadowVector.y * shadow.moversCones[1] + vPointShadowVector.z * shadow.moversCones[2];
+    bool reached = any(greaterThanEqual(along, length(vPointShadowVector) * shadow.moversCones[3]));
     bool ownKernel = shadow.moversParams.z > 0.5;
-    float lit = 1.0;
+    float lit;
     // Cubes of one size are combined texel by texel inside one filter. A
     // smaller movers cube has texels of its own to filter, so the filter runs
-    // again on it, and the two answers multiply.
-    for (int i = 0; i < 2; i++) {
-        SelectPointShadowSource(i == 1 ? kPointShadowMovers
-            : (reached && !ownKernel ? kPointShadowBoth : kPointShadowStatic));
-        lit *= SampleShadowSource();
-        if (!reached || !ownKernel || lit <= 0.0) {
-            break;
+    // again on it, and the two answers multiply. Each branch names its source
+    // outright: a filter compiled for one cube costs what the ordinary one does.
+    if (reached && !ownKernel) {
+        SelectPointShadowSource(kPointShadowBoth);
+        lit = SampleShadowSource();
+    } else {
+        SelectPointShadowSource(kPointShadowStatic);
+        lit = SampleShadowSource();
+        if (reached && lit > 0.0) {
+            SelectPointShadowSource(kPointShadowMovers);
+            lit *= SampleShadowSource();
         }
     }
     return ApplyPointShadowFade(lit);

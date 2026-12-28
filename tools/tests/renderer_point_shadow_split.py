@@ -38,6 +38,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 MAP = "airdefense2"
 VIEW = "-1000 1568 84 0 -90 0"
+STILL_VIEW = "-940 1510 100 12 178 0"
 LAMP = "168"  # 'lights/round' in the airdefense2 corridor, cube centre (-1000 1504 136)
 LIVE = "textures/terminal/square_hole"
 CRATE = "models/mapobjects/strogg/crates/crate1_small.lwo"
@@ -454,66 +455,110 @@ def case_lifetime(binary: Path, api: str, out: Path) -> dict:
     return {"problems": problems, "counters": counters, "save": saves}
 
 
+BASELINE_TURNS = 6
+
+
 def case_baseline(binary: Path, api: str, out: Path, baseline: Path) -> dict:
     """The options' defaults draw what the other runtime draws, and what they
-    drew before being turned on and off again."""
+    drew before being turned on and off again.
+
+    The lamp's pictures hold live and static casters that stand still, seen
+    through a narrow view of the wall between the corridor's animated screen
+    and its moving door: every launch of either runtime must draw the same
+    bytes. The same view under every light of the map is not steady that way, a
+    runtime alone draws one of a few pictures of it. Both runtimes are launched
+    again until they have drawn the same one."""
     script = Script()
-    mover_scene(script)
+    script.add("r_shadowMapStaticCutouts 0", f"r_singleLight {LAMP}", f"setviewpos {STILL_VIEW}", "g_fov 40",
+               crate("base_static0", "-1050 1480 33"), crate("base_static1", "-1050 1545 85"),
+               crate("base_live0", "-1040 1530 33") + f" shader {LIVE}",
+               crate("base_live1", "-1050 1490 90") + f" noselfshadows 1 shader {LIVE}",
+               "wait 90", "g_stopTime 1", "waitMsec 700")
     for mode, command in FILTERS:
         script.capture(f"point_{mode}", command)
-    script.add("reset r_shadowMapPointFilterMode", "r_singleLight -1")
+    script.add("reset r_shadowMapPointFilterMode")
+    script.capture("point_unshadowed", "r_shadows 0")
+    script.add("r_shadows 1", "r_singleLight -1", "wait 20")
     script.capture("whole_view", settle=30)
     common = list(script.lines), list(script.labels)
     script.add(f"r_singleLight {LAMP}")
     script.capture("default_before")
     script.capture("on", f"{SPLIT} 1", f"{TIER} 2", "r_shadowMapPointFaceCache 1", settle=30)
     script.capture("default_after", f"{SPLIT} 0", f"{TIER} 0", "r_shadowMapPointFaceCache 0", settle=30)
-    save, reference = out / f"{api}-default", out / f"{api}-reference"
-    code, text = run_client(binary, api, save, script.finish())
-    problems = log_problems(code, text)
-    base_script = Script()
-    base_script.lines, base_script.labels = common
-    code, base_text = run_client(baseline, api, reference, base_script.finish())
-    problems += [f"reference: {p}" for p in log_problems(code, base_text)]
-    hashes = {}
-    for label in common[1]:
-        hashes[label] = (digest(save, label), digest(reference, label))
-        if hashes[label][0] != hashes[label][1]:
-            detail = "" if any(h.startswith("missing") for h in hashes[label]) else \
-                f" {difference(image(save, label), image(reference, label))}"
-            problems.append(f"{label} differs from the reference runtime{detail}")
-    hashes["live on/off"] = (digest(save, "default_before"), digest(save, "default_after"))
-    if hashes["live on/off"][0] != hashes["live on/off"][1]:
+    problems = []
+    hashes = {label: {"default": [], "reference": []} for label in common[1]}
+    for turn in range(BASELINE_TURNS):
+        for name, exe in (("default", binary), ("reference", baseline)):
+            run = script if turn == 0 and name == "default" else Script()
+            if run is not script:
+                run.lines, run.labels = list(common[0]), list(common[1])
+            save = out / f"{api}-{name}{turn}"
+            code, text = run_client(exe, api, save, run.finish())
+            problems += [f"{save.name}: {p}" for p in log_problems(code, text)]
+            for label in common[1]:
+                hashes[label][name].append(digest(save, label))
+        if turn and set(hashes["whole_view"]["default"]) & set(hashes["whole_view"]["reference"]):
+            break
+    first = out / f"{api}-default0"
+    for label, drawn in hashes.items():
+        both = drawn["default"] + drawn["reference"]
+        if any(value.startswith("missing") for value in both):
+            problems.append(f"{label}: missing capture")
+        elif label == "whole_view":
+            if not set(drawn["default"]) & set(drawn["reference"]):
+                problems.append(f"{label}: no launch drew a picture of the reference runtime's, "
+                                f"{difference(image(first, label), image(out / f'{api}-reference0', label))}")
+        elif len(set(both)) > 1:
+            problems.append(f"{label} is not the reference runtime's picture on every launch, "
+                            f"{difference(image(first, label), image(out / f'{api}-reference0', label))}")
+    if not problems and difference(image(first, "point_fixed"), image(first, "point_unshadowed"))["mae"] < 0.05:
+        problems.append("the lamp shows no shadow to compare")
+    live = [digest(first, "default_before"), digest(first, "default_after")]
+    if live[0] != live[1] or live[0].startswith("missing"):
         problems.append("turning the options off again did not restore the image")
-    return {"problems": problems, "hashes": hashes, "save": str(save)}
+    return {"problems": problems, "hashes": hashes, "liveOnOff": live, "save": str(first)}
 
 
-def timing_lamps(live: bool) -> list[str]:
-    """Eight lamps in the open hall, each over a crate and, live, a mover."""
+def timing_lamps(live: bool, apart: bool = False) -> list[str]:
+    """Eight lamps in the open hall, each over a crate and, live, a mover.
+
+    The wide lamps overlap, and each has the movers of its neighbours on every
+    side: most receivers read both cubes. Apart, a lamp reaches its own mover."""
+    radius, height = (100, 85) if apart else (260, 120)
+    mover = (8, 6, 45) if apart else (45, 20, 60)
     lines = []
     for index in range(8):
         x, y = 1240 - 130 * (index % 4), 2090 - 170 * (index // 4)
-        lines += [f'testPointLight 260 origin "{x} {y} 120" _color "0.25 0.22 0.18"',
+        lines += [f'testPointLight {radius} origin "{x} {y} {height}" _color "0.25 0.22 0.18"',
                   crate(f"time_static{index}", f"{x - 40} {y} 20")]
         if live:
-            lines.append(f'spawn func_static name time_live{index} model {CRATE} origin "{x + 45} {y + 20} 60" '
-                         f"shader {LIVE}")
+            lines.append(f'spawn func_static name time_live{index} model {CRATE} '
+                         f'origin "{x + mover[0]} {y + mover[1]} {mover[2]}" shader {LIVE}')
     return lines
 
 
-def gpu_samples(text: str, api: str, label: str) -> list[float]:
-    part = between(text, label)
-    pattern = (r"SM timings: .*?gpuQuery\(map=([0-9.]+)/(\d+)" if api == "gl"
-               else r"Vulkan shadow timings: gpuQuery=[0-9.]+/\d+.*?map=([0-9.]+)/(\d+)")
+def gpu_samples(part: str, api: str, scope: str = "map") -> list[float]:
+    pattern = (rf"SM timings: .*?gpuQuery\(.*?\b{scope}=([0-9.]+)/(\d+)" if api == "gl"
+               else rf"Vulkan shadow timings: gpuQuery=[0-9.]+/\d+.*?\b{scope}=([0-9.]+)/(\d+)")
     return [float(ms) for ms, count in re.findall(pattern, part) if int(count)]
 
 
+def median(values: list[float]) -> float | None:
+    return round(statistics.median(values), 4) if values else None
+
+
+TURNS = 8
+
+
 def case_timing(binary: Path, api: str, out: Path) -> dict:
+    """The cost of a view with live casters, in the maps and in the whole frame
+    (receivers read two cubes where they read one), and of the refresh when a
+    static caster joins or leaves each of eight lamps."""
     result = {"problems": [], "timing": {}}
-    for name, live in (("movers", True), ("refresh", False)):
+    for name, live, apart in (("movers", True, False), ("apart", True, True), ("refresh", False, False)):
         script = Script()
         script.lines[6] = "setviewpos 1336 2200 68 0 225 0"
-        script.add("r_shadowMapStaticCutouts 0", "g_stopTime 0", *timing_lamps(live), "waitMsec 1500")
+        script.add("r_shadowMapStaticCutouts 0", "g_stopTime 0", *timing_lamps(live, apart), "waitMsec 1500")
         if live:
             script.add("g_stopTime 1", "waitMsec 700")
             phases = (("compose", f"{SPLIT} 0", f"{TIER} 0"), ("split", f"{SPLIT} 1", f"{TIER} 0"),
@@ -523,35 +568,56 @@ def case_timing(binary: Path, api: str, out: Path) -> dict:
             phases = (("six", "r_shadowMapPointFaceCache 0"), ("dirty", "r_shadowMapPointFaceCache 1"),
                       ("six_again", "r_shadowMapPointFaceCache 0"))
         for phase, *settings in phases:
-            script.add(*settings, "wait 60", f"echo PSPLIT_BEGIN_{phase}")
             if live:
-                script.add("wait 240", "rendererBenchmarkCapture")
-            else:
-                # a crate appears beside every lamp, settles into its map, and goes
-                for turn in range(6):
-                    script.add(*(crate(f"turn{index}", f"{1240 - 130 * (index % 4) + 40} "
-                                                       f"{2090 - 170 * (index // 4)} 20") for index in range(8)),
-                               "waitMsec 500", *(f"remove turn{index}" for index in range(8)), "waitMsec 500")
-            script.add(f"echo PSPLIT_END_{phase}")
+                # the frame timing keeps 256 frames
+                script.add(*settings, "wait 60", f"echo PSPLIT_BEGIN_{phase}", "wait 270", "rendererBenchmarkCapture",
+                           f"echo PSPLIT_END_{phase}")
+                continue
+            script.add(*settings)
+            for turn in range(TURNS):
+                # The new crates are live at first and then settle into the
+                # maps, and all eight lamps are drawn again in that one frame.
+                # Taking them away does the same, unless the cubes from before
+                # they came are still resident.
+                script.add(f"echo PSPLIT_BEGIN_{phase}{turn}",
+                           *(crate(f"turn{index}", f"{1240 - 130 * (index % 4) + 40} {2090 - 170 * (index // 4)} 20")
+                             for index in range(8)), "waitMsec 700", "wait 5",
+                           *(f"remove turn{index}" for index in range(8)), "waitMsec 200", "wait 5",
+                           f"echo PSPLIT_END_{phase}{turn}")
+        if live:
+            script.capture("view_split", f"{SPLIT} 1")
+            script.capture("view_compose", f"{SPLIT} 0")
         save = out / f"{api}-timing-{name}"
         code, text = run_client(binary, api, save, script.finish(), validation=0, size=(1280, 720),
-                                cvars={"com_maxfps": 0, "com_hiddenWindowCap": 0, "r_rendererMetrics": 1,
+                                cvars={"com_maxfps": 0, "com_hiddenWindowCap": 0, "r_rendererMetrics": 1 if live else 0,
                                        "r_ignoreGLErrors": 1})
         result["problems"] += [f"{name}: {p}" for p in log_problems(code, text)]
+        if live:
+            result["timing"][f"{name}/image"] = difference(image(save, "view_split"), image(save, "view_compose"))
         for phase, *_ in phases:
-            samples = gpu_samples(text, api, phase)
-            rows = section(text, phase)
             key = f"{name}/{phase}"
-            result["timing"][key] = {
-                "samples": len(samples),
-                "medianMapMs": round(statistics.median(samples), 4) if samples else None,
-                "meanMapMs": round(statistics.mean(samples), 4) if samples else None,
-                "sumMapMs": round(sum(samples), 2),
-                "staticCopies": sum(row["staticCopies"] for row in rows),
-                "splitPasses": sum(row["splitPasses"] for row in rows),
-                "faceRefreshes": sum(row["faceRefreshes"] for row in rows),
-                "facesRendered": sum(row["facesRendered"] for row in rows),
-                "facesKept": sum(row["facesKept"] for row in rows)}
+            parts = [between(text, phase)] if live else [between(text, f"{phase}{turn}") for turn in range(TURNS)]
+            rows = [row for part in parts for row in reports(part)]
+            entry = {field: sum(row[field] for row in rows) for field in
+                     ("staticCopies", "splitPasses", "faceRefreshes", "facesRendered", "facesKept")}
+            if live:
+                samples = gpu_samples(parts[0], api)
+                frame = re.search(r"^OPENQ4_FRAME_TIMING_V1 .*?gpuAvailable=1 gpuSamples=(\d+) gpuP50Us=(\d+) gpuP95Us=(\d+)",
+                                  parts[0], re.M)
+                entry.update(samples=len(samples), medianMapMs=median(samples),
+                             medianReuseMs=median(gpu_samples(parts[0], api, "reuse")),
+                             frameGpuP50Ms=int(frame[2]) / 1000 if frame else None,
+                             frameGpuP95Ms=int(frame[3]) / 1000 if frame else None)
+                if frame is None:
+                    result["problems"].append(f"{key}: no frame GPU time")
+            else:
+                turns = [gpu_samples(part, api) for part in parts]
+                samples = [max(turn) - statistics.median(turn) for turn in turns if turn]
+                entry.update(samples=len(samples), medianRefreshFrameMs=median(samples),
+                             perTurnMs=[round(value, 3) for value in samples])
+                if phase == "dirty" and not entry["faceRefreshes"]:
+                    result["problems"].append(f"{key}: nothing was refreshed")
+            result["timing"][key] = entry
             if not samples:
                 result["problems"].append(f"{key}: no GPU samples")
     return result

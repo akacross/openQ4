@@ -93,7 +93,7 @@ typedef struct vkShadowPassState_s {
 									// copy. cubeIndex holds the live casters alone, and
 									// pointSet names it beside cacheEntry's cube
 	int					moversSize;		// its face size, the static cube's or a tier below
-	float				moversCone[ 4 ];	// the directions they cover, PointShadowCone_Pack
+	float				moversCones[ 4 ][ 4 ];	// the directions they cover, PointShadowCones_Pack
 	int					keptFaces;		// r_shadowMapPointFaceCache: faces of the cube an update
 									// starts from that already hold its static depth
 	VkDescriptorSet		residentSet;	// projected exact hit read where it lives: the cache
