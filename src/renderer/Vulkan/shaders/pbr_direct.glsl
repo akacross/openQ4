@@ -15,7 +15,7 @@
 #include "../../ParallaxOcclusion.h"
 
 // Automatic PBR materials (REN-28) are single-layer: data flag 8192 marks one,
-// whose albedo is the classic diffuse image as stored, flag 4096 lets its AO
+// whose albedo is the classic diffuse image as stored, flag 16384 lets its AO
 // shade direct light, and inter.flatDiffuseParams.x, which a PBR draw does not
 // use otherwise, is its reflection value.
 #ifndef VK_PBR_BLEND_LAYER
@@ -447,7 +447,7 @@ vec3 EvaluatePBRDirect(vec3 localNormal, vec2 albedoTexCoord,
     if ((dataFlags & 8192) != 0) {
         // The occlusion map's own relief shades the direct terms; what the
         // surroundings send back is already occluded inside its kernel.
-        float microVis = (dataFlags & 4096) != 0 ? AutoPBRMicroShadow(aoValue, ndotl) : 1.0;
+        float microVis = (dataFlags & 16384) != 0 ? AutoPBRMicroShadow(aoValue, ndotl) : 1.0;
         diffuse *= microVis;
         specular = specular * microVis + PBRAutoSurroundings(f0, ndotv, roughness, aoValue);
     }

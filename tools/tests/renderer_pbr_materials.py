@@ -1486,7 +1486,18 @@ def test_vulkan_production_baked_contract() -> None:
     require(interactions,
             "&& !( VK_HDRScene_Accumulating() && VK_LightGrid_SurfaceRequestsBakedDiffuse( viewDef, surf ) )",
             "only the linear laboratory scene withholds a grid receiver's plain environment draw")
-    effects = function_body(read(ROOT / "src/renderer/Vulkan/vk_SceneEffects.cpp"), "static bool VK_LightGrid_DrawSurface(")
+    require(interactions, "const int grids = VK_LightGrid_PrepareReceiver( viewDef, surf, images, params );",
+            "the production receiver takes the view weapon and both sides of a portal")
+    scene_effects = read(ROOT / "src/renderer/Vulkan/vk_SceneEffects.cpp")
+    receiver = function_body(scene_effects, "int VK_LightGrid_PrepareReceiver(")
+    for token in ("!VK_LightGrid_SurfaceHasViewWeaponGrid( view, surf, grid )",
+                  "blend.neighborLightGrid == grid",
+                  "params[i][8][3] = i == 1 ? blend.blendDistance : -blend.blendDistance;"):
+        require(receiver, token, "a declined receiver would lose its grid light: the classic pass skips it")
+    require(read(ROOT / "src/renderer/Vulkan/shaders/pbr_environment.glsl"),
+            "return PBRDisplayOutput(diffuse + mirrored * vertexTint)\n        * ModernBakedPortalWeight(vLightProjectionTexCoord.xyw);",
+            "the portal weight splits the whole baked contribution")
+    effects = function_body(scene_effects, "static bool VK_LightGrid_DrawSurface(")
     require(effects, "if ( VK_PBR_GridOwned( pass.viewDef, surf ) ) {",
             "the classic grid pass leaves native PBR receivers to their environment pass")
     environment = read(ROOT / "src/renderer/Vulkan/shaders/pbr_environment.glsl")

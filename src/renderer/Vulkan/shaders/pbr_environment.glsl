@@ -155,7 +155,10 @@ vec3 EvaluatePBREnvironment() {
             * baked.rgb * 3.14159265, baked.w));
     }
 #endif
-    return PBRDisplayOutput(diffuse + mirrored * vertexTint);
+    // The weight splits the whole additive contribution, so a reflection is
+    // counted once at the seam.
+    return PBRDisplayOutput(diffuse + mirrored * vertexTint)
+        * ModernBakedPortalWeight(vLightProjectionTexCoord.xyw);
 #else
     return PBRDisplayOutput((diffuse + specular) * pc.c.z * vertexTint);
 #endif

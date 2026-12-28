@@ -131,7 +131,9 @@ static idCVar r_vkPBRBakedFailureAfter( "r_vkPBRBakedFailureAfter", "0", CVAR_RE
 #include <unordered_map>
 bool VK_PostProcess_SSAOField( const viewDef_t *viewDef, idImage **image, bool *flip );
 bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
-    idImage *images[3], float params[7][4] );
+    idImage *images[3], float params[10][4] );
+int VK_LightGrid_PrepareReceiver( const viewDef_t *view, const drawSurf_t *surf,
+    idImage *images[2][3], float params[2][10][4] );
 void VK_PBR_PrepareBakedView( const viewDef_t *view );
 bool VK_PBR_BakedViewReady( const viewDef_t *view );
 bool VK_PBR_RetargetBakedView( const viewDef_t *view );
@@ -2438,7 +2440,7 @@ typedef struct vkPBRDirectInteraction_s {
 	idImage *	metallicImage;
 	idImage *	aoImage;		// separate AO map, NULL with ORM or scalar AO
 	// 1 packed ORM, 2 separate metallic, 4 separate roughness, 16 AO in slot 5,
-	// 4096 AO micro-shadow, 8192 automatic material (REN-28)
+	// 8192 automatic material, 16384 its AO micro-shadow (REN-28)
 	int			dataFlags;
 	int			normalFormat;	// 0 flat; otherwise pbrNormalFormat_t + 1
 	float		metallic;
@@ -2772,7 +2774,7 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 	out.aoImage = info.ao.present ? info.ao.image : NULL;
 	out.dataFlags = ( info.orm.present ? 1 : 0 ) | ( info.metallic.present ? 2 : 0 ) | ( info.roughness.present ? 4 : 0 );
 	if ( info.autoClassified ) {
-		out.dataFlags |= 8192 | ( info.autoMicroShadow && info.orm.present ? 4096 : 0 );
+		out.dataFlags |= 8192 | ( info.autoMicroShadow && info.orm.present ? 16384 : 0 );
 		out.reflection = idMath::ClampFloat( 0.0f, 1.0f, info.autoReflection );
 	}
 	out.normalFormat = info.normal.present ? (int)info.normalFormat + 1 : 0;
@@ -2851,7 +2853,7 @@ bool VK_PBR_DepthCoverage( const drawSurf_t *surf ) {
 
 struct vkPBRBakedInput_t {
 	idImage *images[3];
-	float params[7][4];
+	float params[10][4];	// the grid; 7..9 its portal blend, zero for one grid
 	int failure;
 };
 
@@ -3306,23 +3308,31 @@ static bool VK_PBR_DrawProductionBaked( VkCommandBuffer cmd, const viewDef_t *vi
 		vkPBRProductionGridView = viewDef;
 		vkPBRProductionGridFrame = backEnd.frameCount;
 	}
-	vkPBRBakedInput_t baked = {};
-	if ( !VK_LightGrid_PrepareModern( viewDef, surf, baked.images, baked.params ) ) {
-		return false;
+	idImage *images[2][3] = {};
+	float params[2][10][4];
+	const int grids = VK_LightGrid_PrepareReceiver( viewDef, surf, images, params );
+	// Every draw is prepared before the first is submitted: preparation can
+	// reopen the scope, and half of a portal blend must not stand alone.
+	vkPBRPreparedDraw_t prepared[2];
+	for ( int i = 0; i < grids; ++i ) {
+		vkPBRBakedInput_t baked = {};
+		memcpy( baked.images, images[i], sizeof( baked.images ) );
+		memcpy( baked.params, params[i], sizeof( baked.params ) );
+		if ( !VK_PBR_PrepareEnvironment( cmd, viewDef, surf, tri, mvp, 0.0f, false, prepared[i], &baked ) ) {
+			return false;
+		}
+		prepared[i].pipeline = prepared[i].blendLayer
+			? VK_Exec_PBRBlendBakedEnvironmentPipeline( prepared[i].bakedProbes )
+			: VK_Exec_BakedEnvironmentPipeline( prepared[i].bakedProbes );
+		if ( prepared[i].pipeline == VK_NULL_HANDLE ) {
+			return false;
+		}
 	}
-	vkPBRPreparedDraw_t prepared;
-	if ( !VK_PBR_PrepareEnvironment( cmd, viewDef, surf, tri, mvp, 0.0f, false, prepared, &baked ) ) {
-		return false;
+	for ( int i = 0; i < grids; ++i ) {
+		VK_PBR_SubmitPrepared( cmd, prepared[i], mvp, 0.0f, false );
 	}
-	prepared.pipeline = prepared.blendLayer
-		? VK_Exec_PBRBlendBakedEnvironmentPipeline( prepared.bakedProbes )
-		: VK_Exec_BakedEnvironmentPipeline( prepared.bakedProbes );
-	if ( prepared.pipeline == VK_NULL_HANDLE ) {
-		return false;
-	}
-	VK_PBR_SubmitPrepared( cmd, prepared, mvp, 0.0f, false );
-	++vkPBRBakedView.production;
-	return true;
+	vkPBRBakedView.production += grids > 0 ? 1 : 0;
+	return grids > 0;
 }
 
 bool VK_PBR_DrawEnvironment( VkCommandBuffer cmd, const viewDef_t *viewDef,

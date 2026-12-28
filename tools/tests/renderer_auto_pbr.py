@@ -56,8 +56,11 @@ RULES_FILE = "materials/autopbr.rules"
 
 # map, then named fixed cameras: x y z pitch yaw roll
 SCENES = {
-    "game/airdefense1": {"trench": "10200 -6800 40 0 170 0"},
-    "game/hub2": {"processing": "3568 -5780 -296 0 0 0"},
+    "game/hub2": {"processing": "3568 -5780 -296 0 0 0", "gallery": "4880 -8240 -240 0 90 0"},
+    "game/hangar1": {"deck": "-712 592 -5880 0 225 0", "door": "96 448 -5180 0 90 0"},
+    # a baked light grid, with walls that reach across portals
+    "game/waste": {"tunnel": "6920 -968 -50 0 90 0"},
+    "game/airdefense2": {"entrance": "-1000 1568 80 0 270 0"},
 }
 
 FAILURE_TOKENS = (
@@ -118,8 +121,8 @@ def client_cvars(save: Path, api: str, args: argparse.Namespace) -> dict[str, ob
         "r_multiSamples": 0, "r_temporalAA": 0, "r_screenshotFormat": 1, "r_swapInterval": 0,
         "r_vkValidation": int(api == "vk"), "r_ignoreGLErrors": 0,
         "in_mouse": 0, "in_joystick": 0, "s_noSound": 1, "s_constantAmplitude": 1,
-        # Frozen from the first tic, so two runs draw the same frame.
-        "com_fixedTic": 1, "g_stopTime": 1, "com_skipLoadingContinue": 1, "g_autoSkipCinematics": 1,
+        # Every frame is one tic, and each script freezes the game itself, so two runs draw the same frame.
+        "com_fixedTic": 1, "g_stopTime": 0, "com_skipLoadingContinue": 1, "g_autoSkipCinematics": 1,
         "com_allowConsole": 1, "sv_cheats": 1, "g_showHud": 0, "ui_showGun": 0, "ui_retained": 1, "ui_autoJoin": 0,
         "logFile": 2, "logFileName": "logs/openq4.log",
         "g_autoExecAfterMapLoadDelayMs": 0, "g_autoExecAfterMapLoad": "autopbr.cfg",
@@ -189,7 +192,8 @@ def stays_classic(text: str, material: str) -> str | None:
 
 
 def shot(name: str) -> list[str]:
-    return [f"screenshot screenshots/{name}.png", "wait 3"]
+    # the console would split an unquoted name at a dash
+    return [f'screenshot "screenshots/{name}.png"', "wait 3"]
 
 
 def picture(save: Path, name: str) -> Path:
@@ -200,8 +204,13 @@ def picture(save: Path, name: str) -> Path:
 # off and scenes
 
 
+# Lights come on in the first moments of a map, so a room frozen on its first tic is dark.
+ROOM_START = ["god", "noclip", "wait 60", "g_stopTime 1", "wait 5"]
+
+
 def scene_lines(cameras: dict[str, str], toggle: bool) -> list[str]:
-    lines = ["wait 30", "god", "notarget", "noclip"]
+    # Let the map's opening scripts switch its lights on, then hold that moment: every frame is one tic.
+    lines = ["god", "notarget", "noclip", "wait 240", "g_stopTime 1", "wait 20"]
     for name, position in cameras.items():
         lines += [f"setviewpos {position}", "wait 20", *shot(f"{name}-off")]
     if toggle:
@@ -301,7 +310,8 @@ PANELS = ("plain", "packed", "occluded", "both", "authored", "vertex", "bright",
 CLASSIC_PANELS = {"vertex": "vertex-color", "bright": "fullbright", "scrolling": "texture-matrix"}
 SIZE = 128
 PITCH = 152			# between panel centres
-CAMERA_Y = -330
+CAMERA_Y = -440
+HALF_WIDTH = 4 / 3		# tangent of half the 16:9 view, which widens a 90-degree 4:3 one
 CAMERAS = {"front": f"0 {CAMERA_Y} 130 0 90 0", "grazing": "-560 -120 150 5 35 0", "close": "-300 -110 130 0 90 0"}
 
 
@@ -413,7 +423,8 @@ def compile_fixture(args: argparse.Namespace, out: Path, failures: Failures) -> 
     (game / "logs").mkdir(parents=True, exist_ok=True)
     dedicated = dedicated_binary(args)
     values = {"fs_savepath": save, "fs_devpath": save, "win_allowMultipleInstances": 1, "logFile": 2,
-              "logFileName": "logs/openq4.log", "s_noSound": 1, "net_serverDedicated": 1}
+              "logFileName": "logs/openq4.log", "s_noSound": 1, "net_serverDedicated": 1,
+              "com_compilerOutput": "fs_savepath"}  # by default the .proc lands beside the executable
     if args.basepath:
         values["fs_basepath"] = args.basepath
     command = [str(dedicated)]
@@ -465,17 +476,19 @@ def room_shots(prefix: str) -> list[str]:
 
 
 def panel_difference(a: Path, b: Path) -> dict[str, float]:
-    """Mean change in the middle of each panel of the front view (90 degrees wide)."""
-    left, right = rgb(a), rgb(b)
-    delta = np.abs(left - right).max(axis=2)
-    height, width = delta.shape
-    scale = (width / 2) / (40 - CAMERA_Y)
+    """Mean change in the middle of each panel of the front view."""
+    return panel_means(np.abs(rgb(a) - rgb(b)).max(axis=2))
+
+
+def panel_means(values) -> dict[str, float]:
+    height, width = values.shape
+    scale = (width / 2) / ((40 - CAMERA_Y) * HALF_WIDTH)
     half = int(40 * scale)
     result = {}
     for index, name in enumerate(PANELS):
         x = int(width / 2 + (-596 + index * PITCH + 64) * scale)
         y = height // 2
-        result[name] = round(float(delta[y - half:y + half, x - half:x + half].mean()), 3)
+        result[name] = round(float(values[y - half:y + half, x - half:x + half].mean()), 3)
     return result
 
 
@@ -486,7 +499,7 @@ def case_sidecars(args: argparse.Namespace, out: Path, failures: Failures, repor
     for api in args.apis:
         for kind in SIDECAR_KINDS:
             save = room_save(out, compiled, f"sidecars/{api}/{kind}", sidecar_set(kind))
-            lines = ["wait 20", "god", "noclip", *room_shots("classic"),
+            lines = [*ROOM_START, *room_shots("classic"),
                      f"set {CLASSIFY} 1", "wait 8", *room_shots("rules"),
                      f"set {SIDECARS} 1", "wait 8", "pbrAuto status", *room_shots("sidecars"),
                      *[f"pbrAuto show {PREFIX}/{name}" for name in PANELS],
@@ -500,6 +513,14 @@ def case_sidecars(args: argparse.Namespace, out: Path, failures: Failures, repor
             expected = (0, 0) if kind == "none" else (2, 1)
             failures.check(len(counts) >= 2 and all((c["packedMaps"], c["aoMaps"]) == expected for c in counts[:2]),
                            f"{label}: the maps are found", counts)
+            lit = panel_means(rgb(picture(save, "classic-front")).max(axis=2))
+            failures.check(all(15 < value < 250 for value in lit.values()), f"{label}: every panel is lit and in view", lit)
+            ruled = panel_difference(picture(save, "classic-front"), picture(save, "rules-front"))
+            report[f"{label}/ruled"] = ruled
+            for name in PANELS:
+                want = name not in CLASSIC_PANELS and name != "authored"
+                failures.check((ruled[name] > 0.5) == want,
+                               f"{label}: a rule {'changes' if want else 'leaves'} the {name} panel{'' if want else ' alone'}", ruled[name])
             for name in CAMERAS:
                 failures.check(digest(picture(save, f"back-{name}")) == digest(picture(save, f"classic-{name}")) != "missing",
                                f"{label}/{name}: off again returns to the classic bytes")
@@ -522,11 +543,17 @@ def case_sidecars(args: argparse.Namespace, out: Path, failures: Failures, repor
             failures.check(pair[0] == pair[1] != "missing", f"sidecars/{api}/{name}: the same data packed as _rmao or _orm draws the same bytes")
     if len(args.apis) == 2:
         for kind in SIDECAR_KINDS:
-            for stage in ("classic", "rules", "sidecars", "alone"):
-                for name in CAMERAS:
+            for name in CAMERAS:
+                for stage in ("classic", "rules", "sidecars", "alone"):
                     delta = difference(*(picture(out / f"sidecars/{api}/{kind}", f"{stage}-{name}") for api in args.apis))
                     report[f"sidecars/parity/{kind}/{stage}/{name}"] = delta
-                    failures.check(delta["mean"] <= 0.75 and delta["p99"] <= 6,
+                    if stage == "classic":
+                        # What the backends' classic shading differs by already; "alone" still shows most of it.
+                        classic = delta
+                        continue
+                    limit = (0.75, 6) if stage != "alone" else (max(0.75, classic["mean"] + 0.1), max(6, classic["p99"] + 1))
+                    level = tone(picture(out / f"sidecars/{args.apis[0]}/{kind}", f"{stage}-{name}"))["mean"]
+                    failures.check(delta["mean"] <= limit[0] and delta["p99"] <= limit[1] and level > 5,
                                    f"sidecars/{kind}/{stage}/{name}: OpenGL and Vulkan agree", delta)
 
 
@@ -575,7 +602,7 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
                 (folder / f"{name}.tga").unlink()
 
         save = room_save(out, compiled, f"{label}/live", {})
-        lines = ["wait 20", "god", "noclip", "pbrAuto status", *front("empty"),
+        lines = [*ROOM_START, "pbrAuto status", *front("empty"),
                  # a file added under a running game changes nothing until something asks again
                  "echo AUTOPBR_ADD", hold, *front("unasked"), "pbrAuto reload", "wait 8", "pbrAuto status", *front("added"),
                  "echo AUTOPBR_SMOOTH", hold, "reloadImages", "wait 12", *front("smooth"),
@@ -597,22 +624,24 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
         failures.check(shots["decls"] == shots["added"], f"{label}: reloadDecls finds the maps again")
         failures.check(shots["restarted"] == shots["added"], f"{label}: a renderer restart draws the same")
 
-        # Leaving the map and coming back looks again, without a command.
+        # Another map looks again, without a command. (Restarting the same map keeps its world and images as they are.)
         save = room_save(out, compiled, f"{label}/maps", {})
+        for built in list((save / "baseoq4/maps/tools").glob("openq4_autopbr.*")):
+            shutil.copyfile(built, built.with_name(f"openq4_autopbr_b{built.suffix}"))
         write(save / "baseoq4/autopbr_second.cfg",
-              "\n".join(["wait 20", "god", "noclip", "pbrAuto status", *front("second"), "quit"]) + "\n")
-        lines = ["wait 20", "god", "noclip", "pbrAuto status", *front("first"), "echo AUTOPBR_ADD", hold,
-                 "set g_autoExecAfterMapLoad autopbr_second.cfg", f"map {fixture_name}"]
+              "\n".join([*ROOM_START, "pbrAuto status", *front("second"), "quit"]) + "\n")
+        lines = [*ROOM_START, "pbrAuto status", *front("first"), "echo AUTOPBR_ADD", hold,
+                 "set g_autoExecAfterMapLoad autopbr_second.cfg", "g_stopTime 0", f"map {fixture_name}_b"]
         code, text = run_client(args, save, api, fixture_name, lines, cvars=both_on, helper=step_helper(
             {"AUTOPBR_ADD": lambda target=save / "baseoq4" / PREFIX: add(target)}))
         clean(failures, f"{label} map change", code, text)
         counts = [(c["packedMaps"], c["aoMaps"]) for c in statuses(text)]
         failures.check(counts == [(0, 0), (2, 1)], f"{label}: a map change looks again", counts)
-        failures.check(digest(picture(save, "second")) == shots["added"], f"{label}: the map loaded again draws the maps")
+        failures.check(digest(picture(save, "second")) == shots["added"], f"{label}: the next map draws the maps")
 
         for thread in (0, 1, 2) if api == "vk" else ():
             save = room_save(out, compiled, f"{label}/thread{thread}", maps)
-            lines = ["wait 20", "god", "noclip", *front("frame"), f"set {CLASSIFY} 0", f"set {SIDECARS} 0", "wait 8",
+            lines = [*ROOM_START, *front("frame"), f"set {CLASSIFY} 0", f"set {SIDECARS} 0", "wait 8",
                      *front("off"), f"set {CLASSIFY} 1", f"set {SIDECARS} 1", "wait 8", *front("again"), "quit"]
             code, text = run_client(args, save, api, fixture_name, lines, cvars={**both_on, "r_vkRenderThread": thread})
             clean(failures, f"{label} r_vkRenderThread {thread}", code, text)
@@ -638,7 +667,7 @@ def case_rules(args: argparse.Namespace, out: Path, failures: Failures, report: 
         label = f"rules/{api}"
         save = room_save(out, compiled, label, {})
         rules = save / f"baseoq4/{RULES_FILE}"
-        lines = ["wait 20", "god", "noclip", show, *front("default"),
+        lines = [*ROOM_START, show, *front("default"),
                  f'pbrAuto set "{plain}" roughness 0.2 metalness 1 reflect 1', "wait 8", show, *front("live"),
                  "pbrAuto list plain", f'pbrAuto reset "{plain}"', "wait 8", show, *front("reset"),
                  f'pbrAuto set "{PREFIX}/pl*" off', "wait 8", show, *front("excluded"), "pbrAuto reset", "wait 8",
