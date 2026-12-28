@@ -105,7 +105,7 @@ def launch_args(options: argparse.Namespace, profile: Path, extra: dict[str, obj
         "in_mouse": 0, "in_nograb": 1, "in_joystick": 0,
         "win_allowMultipleInstances" if os.name == "nt" else "sys_allowMultipleInstances": 1,
         "com_skipLoadingContinue": 1, "com_loadingContinueAutoAdvance": 1, "com_allowConsole": 1,
-        "g_autoSkipCinematics": 1, "g_autoScreenshot": 0, "sv_cheats": 1, "ui_autoJoin": 1,
+        "g_showHud": 0, "g_autoSkipCinematics": 1, "g_autoScreenshot": 0, "sv_cheats": 1, "ui_autoJoin": 1,
         # no audio device; sound-reactive shaders hold one level
         "s_noSound": 1, "s_constantAmplitude": 1,
         "r_shadows": 1, "r_temporalAA": 0, "r_multiSamples": 0,

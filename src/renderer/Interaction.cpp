@@ -1271,14 +1271,6 @@ static void R_ReserveInteractionScratch( interactionScratch_t &scratch, const sr
 	R_ReserveInteractionScratch( scratch, tri->numIndexes, tri->numVerts, tri->numSilEdges );
 }
 
-void R_FreeInteractionPrepMemory( void ) {
-	R_FreeInteractionScratch( r_mainInteractionScratch );
-	R_FreeInteractionScratch( r_verifyInteractionScratch );
-	for ( interactionScratch_t &scratch : r_workerInteractionScratch ) {
-		R_FreeInteractionScratch( scratch );
-	}
-}
-
 static bool R_LightIncludesBackFaces( const idRenderEntityLocal *ent,
 		const idRenderLightLocal *light, const idMaterial *shader ) {
 	return r_lightAllBackFaces.GetBool() || light->lightShader->LightEffectsBackSides()
@@ -2185,6 +2177,8 @@ typedef struct interactionPrep_s {
 	const surfacePrep_t *	surfaces;
 } interactionPrep_t;
 
+static idList<interactionPrep_t>	r_interactionPrepList;
+static idList<int>			r_interactionPrepCosts;
 static interactionPrep_t *	r_interactionPreps = NULL;
 static int					r_numInteractionPreps = 0;
 static int					r_interactionPrepWave = 0;
@@ -2496,8 +2490,8 @@ R_PrepareViewInteractions
 ===============
 */
 void R_PrepareViewInteractions( viewEntity_t **sortedEntities, int numViewEntities ) {
-	static idList<interactionPrep_t> preps;
-	static idList<int> costs;
+	idList<interactionPrep_t> &preps = r_interactionPrepList;
+	idList<int> &costs = r_interactionPrepCosts;
 
 	r_interactionPrepsReady = false;
 	r_numInteractionPreps = 0;
@@ -2589,6 +2583,25 @@ void R_FinishViewInteractions( void ) {
 	r_interactionPrepsReady = false;
 	r_interactionPreps = NULL;
 	r_numInteractionPreps = 0;
+}
+
+/*
+===============
+R_FreeInteractionPrepMemory
+
+Every array is empty afterwards, so nothing is left for the static destructors
+to free once the heap is gone.
+===============
+*/
+void R_FreeInteractionPrepMemory( void ) {
+	R_FinishViewInteractions();
+	r_interactionPrepList.Clear();
+	r_interactionPrepCosts.Clear();
+	R_FreeInteractionScratch( r_mainInteractionScratch );
+	R_FreeInteractionScratch( r_verifyInteractionScratch );
+	for ( interactionScratch_t &scratch : r_workerInteractionScratch ) {
+		R_FreeInteractionScratch( scratch );
+	}
 }
 
 /*

@@ -388,7 +388,6 @@ static void R_Digest_Surf( frontEndDigest_t &digest, const drawSurf_t *surf ) {
 		R_Digest_Bytes( hash, &surf->space->scissorRect, sizeof( surf->space->scissorRect ) );
 	}
 	if ( surf->material != NULL ) {
-		R_Digest_Bytes( hash, &surf->sort, sizeof( surf->sort ) );
 		R_Digest_Bytes( hash, surf->material->GetName(), strlen( surf->material->GetName() ) );
 		if ( surf->shaderRegisters != NULL ) {
 			R_Digest_Bytes( hash, surf->shaderRegisters, surf->material->GetNumRegisters() * sizeof( surf->shaderRegisters[0] ) );
@@ -417,6 +416,8 @@ void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
 	frontEndDigest_t ambient = { seed, 0, 0 };
 	for ( int i = 0; i < viewDef->numDrawSurfs; ++i ) {
 		R_Digest_Surf( ambient, viewDef->drawSurfs[i] );
+		// light surfaces have none
+		R_Digest_Bytes( ambient.hash, &viewDef->drawSurfs[i]->sort, sizeof( viewDef->drawSurfs[i]->sort ) );
 	}
 
 	frontEndDigest_t lit = { seed, 0, 0 };

@@ -8849,9 +8849,14 @@ def validate_live_cutout_and_point_culling_contract() -> None:
         (
             "if ( !newTri || !ac || newTri->numVerts <= 0 ) {",
             "SIMDProcessor->MinMax( newTri->bounds[0], newTri->bounds[1], ac, newTri->numVerts );",
-            "drawSurf->geo = newTri;",
+            "geo.result = DEFORM_BUILT;",
         ),
         "deformed casters are culled by the bounds of their deformed vertices",
+    )
+    require_order(
+        braced_body(read("src/renderer/tr_deform.cpp"), "void R_PublishDeformGeo(", "deform publish"),
+        ("if ( geo.result != DEFORM_BUILT ) {", "drawSurf->geo = newTri;"),
+        "a finished deform replaces the surface's geometry",
     )
     for gate_name in ("VK_ShadowMap_StaticCacheable", "VK_ShadowMap_StaticCacheableReadOnly"):
         gate = braced_body(vk, "static bool " + gate_name + "(", gate_name)

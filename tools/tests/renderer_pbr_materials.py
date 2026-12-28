@@ -1375,7 +1375,7 @@ def test_gl_classic_loop_native_pbr_contract() -> None:
     require(common, "RB_GLPBR_DepthCoverageImage( surf, pStage );", "perforated coverage uses the PBR albedo")
     require(common, "RB_SHARED_WORLD_AMBIENT_GL_REJECT_NATIVE_PBR", "the shared ambient phase yields")
     interaction = read(ROOT / "src/renderer/Interaction.cpp")
-    require(interaction, "#if !defined( OPENQ4_RENDERER_GLES_MODULE )\n\tneedsPBR = sint->shader->HasPBR()",
+    require(interaction, "#if !defined( OPENQ4_RENDERER_GLES_MODULE )\n\treturn shader->HasPBR()",
             "OpenGL builds the PBR light triangles too")
     backend = read(ROOT / "src/renderer/tr_backend.cpp")
     for token in ("R_MaterialResourceTable_PrepareFrame( *scenePackets );\n\t\t\tRB_GLPBR_PrepareFrame( *scenePackets );",):

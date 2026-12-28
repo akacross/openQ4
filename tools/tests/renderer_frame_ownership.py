@@ -49,6 +49,7 @@ bool R_RenderThread_InFlight(){return inFlight;}
 bool R_RenderThread_OnRenderThread(){return backEndFrameData!=nullptr;}
 void R_RenderThread_Sync(const char*){assert(!inFlight);}
 void R_RenderThread_SyncFrontEnd(const char*){}
+void R_FrontEndPrep_Shutdown(){}
 struct Cvar {bool GetBool(){return false;}} r_lockSurfaces;
 static int retiredSurfaces=0;
 static bool requireCombinedRetirement=false;
