@@ -124,13 +124,13 @@ only ray tracing needs are resolved in `RayTracingScene.cpp`.
 | OpenGL ES, and Apple's OpenGL 2.1 | Declined by name; the light keeps its own image | Same |
 
 The OpenGL modern executor looks a point light's profile up in programs of its own.
-They are built behind the loading screen of a level with such a light, or for the first
-frame that shows one that a script adds later. A driver may take most of a minute over
-them once; the program cache keeps them after that. Every frame without such a light
-draws with the ordinary programs. The lookup is not a branch of those, so stock lights compile from the text they always
-had and pay nothing for it. A classic
-surface under several lights is drawn in a single pass over the lights with planes;
-a point light with a profile goes to the accumulator beside it.
+They are built behind the loading screen of a level with such a light, or for the
+first frame that shows one that a script adds later. A driver may take most of a
+minute over them once; the program cache keeps them after that. The lookup is not a
+branch of the ordinary programs, so every frame without such a light draws with
+programs compiled from the text they always had. A classic surface under several
+lights is drawn in a single pass over the lights with planes; a point light with a
+profile goes to the accumulator beside it.
 
 ## Cache, memory and rules
 
