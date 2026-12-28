@@ -25,6 +25,8 @@ static constexpr int TRANSPARENCY_PARALLEL_PRIMS = 1536;
 static constexpr int TRANSPARENCY_MAX_GOVERNED_VIEWS = 8;
 // A governor whose view was not drawn for this long starts over.
 static constexpr int TRANSPARENCY_GOVERNOR_STALE_FRAMES = 30;
+// A view that is left to the classic path is looked at this often.
+static constexpr int TRANSPARENCY_PROBE_FRAMES = 8;
 
 struct batchStateKey_t {
 	const idMaterial *							material;
@@ -89,6 +91,7 @@ struct candidateSurfInfo_t {
 	int											stageIndex;
 	uint32_t									stateIndex;
 	uint64_t									stateHash;
+	uint32_t									firstPrim;
 	const float *								modelMatrix;
 	bool										identityMatrix;
 	bool										foldStageColor;
@@ -124,6 +127,8 @@ struct viewGovernor_t {
 	bool											inUse;
 	int												viewID;
 	int												lastFrame;
+	double											savedNs;	// the last estimates
+	double											costNs;
 	openq4::transparency::TransparencyCapGovernor_t	governor;
 };
 
@@ -184,6 +189,8 @@ static std::vector<primSource_t> g_primSources;
 static std::vector<openq4::transparency::PrimAttributes_t> g_primAttributes;
 static std::vector<openq4::transparency::PrimPositions_t> g_primPositions;
 static std::vector<drawSurf_t *> g_rebuiltSurfs;
+static std::vector<uint32_t> g_bandBreaks;				// for PrimitiveSet_t::breaks
+static std::vector<drawSurf_t *> g_bandBreakSurfs;		// the surfaces at those places
 static viewGovernor_t g_viewGovernors[TRANSPARENCY_MAX_GOVERNED_VIEWS];
 static viewGovernor_t *g_mainGovernor = NULL;	// of the main view drawn last
 static transparencyFrameStats_t g_lastStats = {};
@@ -748,6 +755,8 @@ static viewGovernor_t &FindViewGovernor( const viewDef_t *viewDef ) {
 		slot->inUse = true;
 		slot->viewID = viewID;
 		slot->lastFrame = tr.frameCount - 1;
+		slot->savedNs = 0.0;
+		slot->costNs = 0.0;
 		slot->governor.Clear();
 	}
 	return *slot;
@@ -921,6 +930,7 @@ static void ListViewPrims( bool batchingEnabled, bool smokeActive ) {
 		if ( band.process ) {
 			AssignBandStates( batchingEnabled, smokeActive, band );
 			for ( int c = band.firstCandidate; c < band.endCandidate; ++c ) {
+				g_viewCandidates[static_cast<size_t>( c )].firstPrim = static_cast<uint32_t>( g_primSources.size() );
 				AppendSurfacePrimitives( static_cast<uint32_t>( c ) );
 			}
 		}
@@ -1003,11 +1013,34 @@ static bool EmitBandGeometry( const engineParallelFor_t &parallelExec, bandGeome
 	return true;
 }
 
-// Appends one draw surface per planned run.
-static void EmitBandSurfaces( viewDef_t *viewDef, const bandGeometry_t &geo, float baseSort, transparencyFrameStats_t &st ) {
+// Lists the surfaces of a band that are drawn between its candidates but not
+// batched. The classic order has them there, the depth order draws them last.
+static void ListBandBreaks( const viewDef_t *viewDef, const sortBand_t &band ) {
+	g_bandBreaks.clear();
+	g_bandBreakSurfs.clear();
+	int candidate = band.firstCandidate;
+	for ( int i = band.surfBegin; i < band.surfEnd && candidate < band.endCandidate; ++i ) {
+		const candidateSurfInfo_t &next = g_viewCandidates[static_cast<size_t>( candidate )];
+		if ( next.drawSurfIndex == i ) {
+			++candidate;
+		} else if ( candidate > band.firstCandidate ) {
+			g_bandBreaks.push_back( next.firstPrim );
+			g_bandBreakSurfs.push_back( viewDef->drawSurfs[i] );
+		}
+	}
+}
+
+// Appends one draw surface per planned run, and the listed breaks at the places
+// that the plan gives them. Returns the number of breaks it appended.
+static size_t EmitBandSurfaces( viewDef_t *viewDef, const bandGeometry_t &geo, float baseSort, transparencyFrameStats_t &st ) {
 	const std::vector<openq4::transparency::BatchRun_t> &runs = g_batchWorkspace.outRuns;
+	size_t breaks = 0;
 	for ( size_t r = 0; r < runs.size(); ++r ) {
 		const openq4::transparency::BatchRun_t &run = runs[r];
+		for ( ; breaks < run.breaksBefore && breaks < g_bandBreakSurfs.size(); ++breaks ) {
+			g_rebuiltSurfs.push_back( g_bandBreakSurfs[breaks] );
+			st.passthroughSurfs++;
+		}
 		glIndex_t *streamBase = geo.indexes[run.stream];
 		if ( run.indexCount == 0 || run.stateIndex >= g_viewStates.size() || streamBase == NULL ) {
 			continue;
@@ -1057,6 +1090,7 @@ static void EmitBandSurfaces( viewDef_t *viewDef, const bandGeometry_t &geo, flo
 				state.sourceSurfCount, static_cast<int>( run.emittedTriCount ) );
 		}
 	}
+	return breaks;
 }
 
 static void RecordViewStats( unsigned long long startUs, transparencyFrameStats_t &viewStats ) {
@@ -1206,6 +1240,43 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 		viewDef->transparencyOverdrawOverlay = overlay;
 	}
 
+	// Who decides about capping. The second eye and all subviews do what the
+	// first main view of the frame does: only a view that is drawn every frame
+	// can fade the cap.
+	const int capSkip = r_transparencyCapSkip.GetInteger();
+	const bool governed = overdrawCapEnabled && capSkip != 0 && overlay == NULL;
+	viewGovernor_t *slot = NULL;
+	bool decides = false;
+	bool capping = false;
+	if ( governed ) {
+		slot = mainView ? &FindViewGovernor( viewDef ) : g_mainGovernor;
+		decides = mainView && slot->lastFrame != tr.frameCount;
+		capping = slot != NULL && ( decides || slot->lastFrame == tr.frameCount ) && slot->governor.capping;
+		if ( mainView ) {
+			slot->lastFrame = tr.frameCount;
+			g_mainGovernor = slot;
+			if ( capSkip == 2 ) {
+				slot->governor.Clear();
+				slot->governor.onScreen = true;		// so that going to 1 fades the cap in
+				decides = false;
+				capping = false;
+			}
+			viewStats.estimatedSavedNs = slot->savedNs;
+			viewStats.estimatedCostNs = slot->costNs;
+		}
+	}
+	// Without batching an uncapped view is left to the classic path. It is still
+	// looked at from time to time, and at once when no earlier frame showed it.
+	const bool idleIsClassic = governed && !batchingEnabled;
+	if ( idleIsClassic && !capping
+			&& ( !decides || ( slot->governor.onScreen && ( tr.frameCount % TRANSPARENCY_PROBE_FRAMES ) != 0 ) ) ) {
+		viewStats.passthroughSurfs = viewStats.totalTranslucentSurfs;
+		if ( mainView ) {
+			RecordViewStats( startUs, viewStats );
+		}
+		return;
+	}
+
 	g_viewCandidates.clear();
 	g_viewBands.clear();
 
@@ -1265,13 +1336,10 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 		WriteCapture( viewDef, worldViewProj, cfg );
 	}
 
-	// Decide whether to cap. A view that is not capped is still sorted, because
-	// going back to the classic draw order would show.
+	// Decide whether to cap. With batching an uncapped view is still sorted.
 	int capFade = overdrawCapEnabled ? 0 : -1;
-	const int capSkip = r_transparencyCapSkip.GetInteger();
-	if ( overdrawCapEnabled && capSkip != 0 && overlay == NULL ) {
-		viewGovernor_t *slot = mainView ? &FindViewGovernor( viewDef ) : g_mainGovernor;
-		if ( mainView && slot->lastFrame != tr.frameCount ) {
+	if ( governed ) {
+		if ( decides ) {
 			CapEstimate_t estimate;
 			estimate.Clear();
 			for ( size_t b = 0; b < g_viewBands.size(); ++b ) {
@@ -1279,26 +1347,22 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 					EstimateTransparencyCap( g_viewBands[b].firstPrim, g_viewBands[b].endPrim, g_batchWorkspace, estimate );
 				}
 			}
+			slot->savedNs = estimate.savedAreaPx * GpuNanosecondsPerPixel();
+			slot->costNs = idleIsClassic ? EstimateUnbatchedCapCostNs( estimate ) : EstimateCapCostNs( estimate );
 			viewStats.estimatedPeakLayers = estimate.peakLayers;
-			viewStats.estimatedSavedNs = estimate.savedAreaPx * GpuNanosecondsPerPixel();
-			viewStats.estimatedCostNs = EstimateCapCostNs( estimate );
-			if ( capSkip == 1 ) {
-				capFade = StepTransparencyCapGovernor( slot->governor, estimate, viewStats.estimatedSavedNs, viewStats.estimatedCostNs );
-			} else {
-				slot->governor.Clear();
-				slot->governor.onScreen = true;		// so that going to 1 fades the cap in
-				capFade = -1;
-			}
-			slot->lastFrame = tr.frameCount;
-			g_mainGovernor = slot;
+			viewStats.estimatedSavedNs = slot->savedNs;
+			viewStats.estimatedCostNs = slot->costNs;
+			capFade = StepTransparencyCapGovernor( slot->governor, estimate, slot->savedNs, slot->costNs, idleIsClassic );
 		} else {
-			// The second eye and all subviews do what the first main view of the
-			// frame does: only a view that is drawn every frame can fade the cap.
-			const bool capping = slot != NULL && slot->lastFrame == tr.frameCount && slot->governor.capping;
 			capFade = capping ? slot->governor.capFade : -1;
+		}
+		if ( idleIsClassic && capFade < 0 ) {
+			viewStats.eligibleSurfs = 0;
+			viewStats.passthroughSurfs = viewStats.totalTranslucentSurfs;
 			if ( mainView ) {
-				g_mainGovernor = slot;
+				RecordViewStats( startUs, viewStats );
 			}
+			return;
 		}
 	}
 	viewStats.capRan = capFade >= 0;
@@ -1312,7 +1376,14 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 		bandGeometry_t geo;
 		bool replaceSurfs = false;
 		if ( band.process ) {
-			PlanTransparencyBatches( prims, band.firstPrim, band.endPrim, capFade, g_batchWorkspace,
+			PrimitiveSet_t bandPrims = prims;
+			g_bandBreakSurfs.clear();
+			if ( !batchingEnabled && capFade > 0 ) {
+				ListBandBreaks( viewDef, band );
+				bandPrims.breaks = g_bandBreaks.data();
+				bandPrims.breakCount = static_cast<int>( g_bandBreaks.size() );
+			}
+			PlanTransparencyBatches( bandPrims, band.firstPrim, band.endPrim, capFade, g_batchWorkspace,
 				[]( uint32_t primIndex, BatchVertex_t verts[4] ) {
 					const primSource_t &source = g_primSources[primIndex];
 					for ( int v = 0; v < 4; ++v ) {
@@ -1342,13 +1413,18 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 
 		anyBandModified = true;
 		int nextCandidate = band.firstCandidate;
+		size_t drawnBreaks = 0;
 		const int insertAt = g_viewCandidates[static_cast<size_t>( nextCandidate )].drawSurfIndex;
 		for ( int i = band.surfBegin; i < band.surfEnd; ++i ) {
 			if ( i == insertAt ) {
-				EmitBandSurfaces( viewDef, geo, drawSurfs[insertAt]->sort, viewStats );
+				drawnBreaks = EmitBandSurfaces( viewDef, geo, drawSurfs[insertAt]->sort, viewStats );
 			}
 			if ( nextCandidate < band.endCandidate && g_viewCandidates[static_cast<size_t>( nextCandidate )].drawSurfIndex == i ) {
 				++nextCandidate;	// drawn as part of a run
+				continue;
+			}
+			if ( i > insertAt && drawnBreaks > 0 ) {
+				--drawnBreaks;		// drawn between the runs
 				continue;
 			}
 			g_rebuiltSurfs.push_back( drawSurfs[i] );

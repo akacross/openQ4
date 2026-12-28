@@ -13,7 +13,7 @@ Both features are off by default and act on BSE particle surfaces only.
 | `r_transparencyTileSize` | `64` | tile edge in pixels; the default doubles at 1440p and triples at 4K |
 | `r_transparencyMinTileCoverage` | `0.20` | smaller particles are never dropped |
 | `r_transparencyOpacityCutoff` | `0.96` | smoke this opaque ends a tile early |
-| `r_transparencyCapSkip` | `1` | `1` leaves a view uncapped while capping it would not repay its CPU time; `0` always caps; `2` never caps and only sorts, which is the picture a fade starts from |
+| `r_transparencyCapSkip` | `1` | `1` leaves a view uncapped while capping it would not repay its CPU time; `0` always caps; `2` never caps, which is the picture a fade starts from |
 | `r_showTransparencyOverdraw` | `0` | `1` draws the tile heat map, `2` prints statistics |
 
 `rendererTransparencyStatus [verbose|capture]` prints the last view's numbers.
@@ -64,12 +64,15 @@ GPU class (`GpuNanosecondsPerPixel`), with the expected CPU cost
 (`EstimateCapCostNs`). Both prices were measured in running games. They only
 decide whether capping runs, never what it draws.
 
-- A view that is not capped is still sorted. Going back to the classic draw
-  order would show as a jump.
 - Capping starts when the saving is 1.5 times the cost, and stops after 60
   frames in a row below 0.75 times.
-- `canDrop == false` proves that capping would change nothing. Such a frame is
-  always skipped.
+- With `r_transparencyBatching 1` an uncapped view is still batched. The cost
+  counts only what capping adds to that. `canDrop == false` proves that capping
+  would change nothing, and such a frame is always skipped.
+- With `r_transparencyBatching 0` an uncapped view takes the classic path and is
+  only estimated every 8th frame, so a view that is not worth capping costs next
+  to nothing. The cost counts everything (`EstimateUnbatchedCapCostNs`): the
+  exact depth order also splits the emitters into many more draws.
 
 Capped and uncapped pictures differ, so a view that is on screen never changes
 from one to the other at once. For `CAP_FADE_STEPS` (64) frames the primitives
@@ -81,6 +84,14 @@ is the ordinary capped picture, and capping stops the same way in reverse. The
 strength scales vertex alpha or colour, whichever the material's blend needs. A
 stage that ignores vertex colour cannot fade: its primitives leave one by one,
 each when its strength passes one half.
+
+Without batching the fade also has to lead from the classic draw order to the
+depth order (`MixDrawOrders`). Step by step the nearest primitives leave their
+classic places and go in front in depth order, in proportion to the pixels they
+fill. The rest is still in the classic order and is what the cap fades out.
+Translucent surfaces that are not batched keep their place between the
+primitives, which `PrimitiveSet_t::breaks` and `BatchRun_t::breaksBefore` tell,
+and move behind all of them at an even pace.
 
 A view with no earlier frame, for example after a map load, starts capped.
 

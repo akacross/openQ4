@@ -342,12 +342,15 @@ FADES = {"both": ("r_transparencyBatching 1",), "cap": ("r_transparencyBatching 
 def case_fade(args, api: str, errors: list[str]) -> dict:
     """Captures every frame while the cap comes in, next to the frames of the moving scene."""
     frames, moving = 80, 65
-    lines = scene_lines("effects")
+    lines = scene_lines("effects") + [shot("classic")]
     for name, cvars in FADES.items():
         lines += [*RESET, *cvars, "r_transparencyOverdrawCap 1", "r_transparencyCapSkip 0", "wait 4", shot(f"{name}_capped"),
                   "r_transparencyCapSkip 2", "wait 4", shot(f"{name}_uncapped"), "r_transparencyCapSkip 1"]
         lines += [shot(f"{name}_{i:02d}") for i in range(frames)]
         lines += [f"echo TB_{name}", "rendererTransparencyStatus"]
+        # With this many layers nothing is worth capping, so the cap lets go.
+        lines += ["r_transparencyMaxLayers 64", "wait 150", f"echo TB_{name}_released", "rendererTransparencyStatus",
+                  shot(f"{name}_released")]
     for name, cvars in FADES.items():
         for cap in (0, 1):
             lines += [*RESET, *cvars, "r_transparencyOverdrawCap 1", f"r_transparencyCapSkip {0 if cap else 2}", "g_stopTime 0"]
@@ -367,7 +370,8 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
             motion[cap] = [difference(picture(out, a), picture(out, b))["mean"] for a, b in zip(names, names[1:])]
         fading = [step["mean"] for step in steps if step["mean"] > 0.0] or [0.0]
         row = {"frames": len(shots), "one_step": difference(uncapped, capped),
-               "ends_capped": sha(shots[-1]) == sha(capped), "end_difference": difference(shots[-1], capped),
+               "ends_capped": sha(shots[-1]) == sha(capped),
+               "released": sha(picture(out, f"{name}_released")) == sha(uncapped), "end_difference": difference(shots[-1], capped),
                "average_step": statistics.mean(fading), "largest_step": max(fading),
                "fade_top": sorted(fading)[-6:],
                **{f"motion_{kind}": {"average": statistics.mean(motion[cap]), "largest": max(motion[cap]),
@@ -379,22 +383,31 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
             errors.append(f"fade {api} {name}: the cap did not fade in, so nothing was measured")
         elif not row["ends_capped"]:
             errors.append(f"fade {api} {name}: the fade does not end on the capped picture")
+        elif not row["released"]:
+            errors.append(f"fade {api} {name}: a cap that lets go does not end on the uncapped picture")
         elif row["average_step"] > row["motion_uncapped"]["average"]:
             errors.append(f"fade {api} {name}: the fade changes more than the moving scene does")
         # Batching sorts whole groups, so its picture jumps now and then in any moving scene.
         elif name == "cap" and row["largest_step"] > row["motion_uncapped"]["largest"]:
             errors.append(f"fade {api} {name}: a step stands out from the moving scene")
 
-    lines = scene_lines("ordinary") + ["r_transparencyBatching 1", "wait 6", shot("batched"), "r_transparencyCapSkip 1",
-                                       "r_transparencyOverdrawCap 1", "wait 30", "echo TB_ordinary",
-                                       "rendererTransparencyStatus", shot("skipped")]
+    report["starts_classic"] = sha(picture(out, "classic")) == sha(picture(out, "cap_uncapped"))
+    if not report["starts_classic"]:
+        errors.append(f"fade {api} cap: without batching the uncapped picture is not the classic one")
+
+    lines = scene_lines("ordinary")
+    for name, cvars in FADES.items():
+        lines += [*RESET, *cvars, "wait 6", shot(f"{name}_plain"), "r_transparencyCapSkip 1", "r_transparencyOverdrawCap 1",
+                  "wait 30", f"echo TB_{name}", "rendererTransparencyStatus", shot(f"{name}_skipped")]
     out = args.out / f"skip_{api}"
     text = run_client(args.binary, api, out, lines, cvars=args.device)
     errors += log_errors(text, out.name)
-    report["ordinary"] = {"identical": sha(picture(out, "batched")) == sha(picture(out, "skipped")),
-                          "status": statuses(text).get("ordinary", {})}
-    if not report["ordinary"]["identical"] or report["ordinary"]["status"].get("capRan") != "0":
-        errors.append(f"fade {api}: the ordinary scene was not left uncapped")
+    for name in FADES:
+        row = {"identical": sha(picture(out, f"{name}_plain")) == sha(picture(out, f"{name}_skipped")),
+               "status": statuses(text).get(name, {})}
+        report[f"ordinary_{name}"] = row
+        if not row["identical"] or row["status"].get("capRan") != "0":
+            errors.append(f"fade {api} {name}: the ordinary scene was not left uncapped")
     return report
 
 

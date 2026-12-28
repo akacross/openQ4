@@ -100,10 +100,15 @@ struct PrimAttributes_t {
 	TransparencyFadeMode_t	fadeMode;		// FADE_AUTO / FADE_NONE / FADE_ALPHA / FADE_RGB
 };
 
+// One view's primitives in classic draw order.
 struct PrimitiveSet_t {
 	const PrimPositions_t *		positions;
 	const PrimAttributes_t *	attributes;
 	int							count;
+	// Ascending primitive indexes in front of which the classic order draws
+	// something that is not in the set. See BatchRun_t::breaksBefore.
+	const uint32_t *			breaks = nullptr;
+	int							breakCount = 0;
 };
 
 // Self-contained primitive for BuildTransparencyBatches.
@@ -142,6 +147,7 @@ struct BatchRun_t {
 	uint32_t				indexCount;
 	uint32_t				sourcePrimCount;
 	uint32_t				emittedTriCount;
+	uint32_t				breaksBefore;	// how many of the set's breaks are drawn before this run, the others follow the last run
 	float					boundsMin[3];
 	float					boundsMax[3];
 };
@@ -1410,6 +1416,12 @@ struct FlushedRun_t {
 	TransparencyStream_t	stream;
 	uint32_t				itemBegin;
 	uint32_t				itemCount;
+	uint32_t				breaksBefore;
+};
+
+struct OrderKey_t {
+	uint32_t	key;
+	uint32_t	survivor;
 };
 
 struct StreamEmitItem_t {
@@ -1467,6 +1479,9 @@ struct TransparencyBatchWorkspace_t {
 	std::vector<uint8_t>					featherTileClass;
 	std::vector<detail::ClipColumn_t>		clipColumns;
 
+	std::vector<uint32_t>					drawKeys;		// draw order during an unbatched fade, by primitive
+	std::vector<float>						breakPlaces;	// share of the primitives that are drawn before each break
+	std::vector<detail::OrderKey_t>			drawOrder;
 	std::vector<detail::SchedNode_t>		schedNodes;
 	std::vector<detail::OpenBucket_t>		openBuckets[2];	// by TransparencyStream_t, oldest first
 	std::vector<detail::FlushedRun_t>		flushedRuns;
@@ -1701,6 +1716,13 @@ static inline double EstimateCapCostNs( const CapEstimate_t &estimate ) {
 	return 20000.0 + 60.0 * estimate.prims;
 }
 
+// The same without batching, where the alternative is the classic path: capping
+// then also has to pay for reading, sorting and writing the primitives and for
+// the draws that the exact order splits.
+static inline double EstimateUnbatchedCapCostNs( const CapEstimate_t &estimate ) {
+	return 40000.0 + 250.0 * estimate.prims;
+}
+
 /*
 ===============================================================================
 
@@ -1736,9 +1758,10 @@ struct TransparencyCapGovernor_t {
 
 // Advances one frame. savedNs and costNs are the estimated nanoseconds that
 // capping saves and takes. Returns the capFade to plan this view with, or -1 to
-// leave it uncapped.
+// leave it uncapped. idleIsClassic says that an uncapped view takes the classic
+// path. Its draw order is another one, so only a whole fade leads there.
 static inline int StepTransparencyCapGovernor( TransparencyCapGovernor_t &gov, const CapEstimate_t &estimate,
-		double savedNs, double costNs ) {
+		double savedNs, double costNs, bool idleIsClassic ) {
 	const bool onScreen = gov.onScreen;
 	gov.onScreen = true;
 	if ( !gov.capping ) {
@@ -1754,7 +1777,7 @@ static inline int StepTransparencyCapGovernor( TransparencyCapGovernor_t &gov, c
 	gov.idleFrames = pays ? 0 : ( gov.idleFrames + 1 );
 	if ( gov.idleFrames >= CAP_RELEASE_FRAMES ) {
 		gov.capFade++;
-		if ( !estimate.canDrop || gov.capFade >= CAP_FADE_STEPS ) {
+		if ( gov.capFade >= CAP_FADE_STEPS || ( !estimate.canDrop && !idleIsClassic ) ) {
 			gov.Clear();
 			gov.onScreen = true;
 			return -1;
@@ -1763,7 +1786,7 @@ static inline int StepTransparencyCapGovernor( TransparencyCapGovernor_t &gov, c
 		gov.capFade--;
 	}
 	// Nothing to drop: the uncapped image is the same one, for less work.
-	return estimate.canDrop ? gov.capFade : -1;
+	return ( estimate.canDrop || idleIsClassic ) ? gov.capFade : -1;
 }
 
 namespace detail {
@@ -2393,6 +2416,19 @@ static inline void KeepAllPrims( int visibleCount, TransparencyBatchWorkspace_t 
 */
 static constexpr uint32_t INVALID_NODE = 0xFFFFFFFFu;
 
+static inline void SetEmitItem( const TransparencyBatchWorkspace_t &ws, const Survivor_t &s, StreamEmitItem_t &item ) {
+	item.primIndex = s.primIndex;
+	item.clipSlice = s.clipSlice;
+	item.strength = s.strength;
+	if ( s.clipSlice == NOT_CLIPPED ) {
+		item.vertCount = ws.prepared[s.primIndex].vertCount;
+		item.indexCount = ( item.vertCount == 4u ) ? 6u : 3u;
+	} else {
+		item.vertCount = ws.clipSlices[s.clipSlice].vertCount;
+		item.indexCount = ws.clipSlices[s.clipSlice].indexCount;
+	}
+}
+
 static inline void FlushOpenBucket( TransparencyBatchWorkspace_t &ws, int stream, size_t bucketIndex ) {
 	std::vector<OpenBucket_t> &open = ws.openBuckets[stream];
 	const OpenBucket_t b = open[bucketIndex];
@@ -2402,22 +2438,12 @@ static inline void FlushOpenBucket( TransparencyBatchWorkspace_t &ws, int stream
 	items.resize( static_cast<size_t>( itemBegin ) + b.count );
 	StreamEmitItem_t *item = items.data() + itemBegin;
 	for ( uint32_t n = b.headNode; n != INVALID_NODE; n = ws.schedNodes[n].nextNode, ++item ) {
-		const Survivor_t &s = ws.survivors[ws.schedNodes[n].survivor];
-		item->primIndex = s.primIndex;
-		item->clipSlice = s.clipSlice;
-		item->strength = s.strength;
-		if ( s.clipSlice == NOT_CLIPPED ) {
-			item->vertCount = ws.prepared[s.primIndex].vertCount;
-			item->indexCount = ( item->vertCount == 4u ) ? 6u : 3u;
-		} else {
-			item->vertCount = ws.clipSlices[s.clipSlice].vertCount;
-			item->indexCount = ws.clipSlices[s.clipSlice].indexCount;
-		}
+		SetEmitItem( ws, ws.survivors[ws.schedNodes[n].survivor], *item );
 	}
-	ws.flushedRuns.push_back( { b.stateKey, b.stateIndex, static_cast<TransparencyStream_t>( stream ), itemBegin, b.count } );
+	ws.flushedRuns.push_back( { b.stateKey, b.stateIndex, static_cast<TransparencyStream_t>( stream ), itemBegin, b.count, 0u } );
 }
 
-static inline void ScheduleSurvivors( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
+static inline void ScheduleBatches( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
 	const size_t count = ws.survivors.size();
 	for ( int s = 0; s < 2; ++s ) {
 		ws.streamItems[s].clear();
@@ -2426,7 +2452,6 @@ static inline void ScheduleSurvivors( const PrimitiveSet_t &set, TransparencyBat
 	}
 	EnsureSize( ws.schedNodes, count );
 	ws.flushedRuns.clear();
-	const bool batching = ws.config.enableBatching;
 
 	uint32_t node = 0u;
 	for ( size_t order = count; order-- > 0u; ++node ) {
@@ -2435,35 +2460,26 @@ static inline void ScheduleSurvivors( const PrimitiveSet_t &set, TransparencyBat
 		const PrimAttributes_t &a = set.attributes[primIndex];
 		const int stream = p.stream;
 
-		if ( !batching ) {
-			// Keep the exact order, merging only neighbours. One bucket is open.
-			for ( int s = 0; s < 2; ++s ) {
-				if ( !ws.openBuckets[s].empty() && ( s != stream || ws.openBuckets[s][0].stateIndex != a.stateIndex ) ) {
-					FlushOpenBucket( ws, s, 0u );
-				}
+		// Coalesce tightly co-located particles swirling inside the same emitter volume
+		// (within max(24 units, 10% of view depth)) while strictly flushing whenever a
+		// deeper overlapping layer sits meaningfully behind foreground smoke/fire!
+		// Emissive buckets never have to make way for an emissive primitive.
+		const float flushDepthTol = MaxF( 24.0f, 0.10f * p.viewDepth );
+		size_t at[2] = { 0u, ( stream == STREAM_ABSORBING ) ? 0u : ws.openBuckets[STREAM_EMISSIVE].size() };
+		for ( ;; ) {
+			const bool more[2] = { at[0] < ws.openBuckets[0].size(), at[1] < ws.openBuckets[1].size() };
+			if ( !more[0] && !more[1] ) {
+				break;
 			}
-		} else {
-			// Coalesce tightly co-located particles swirling inside the same emitter volume
-			// (within max(24 units, 10% of view depth)) while strictly flushing whenever a
-			// deeper overlapping layer sits meaningfully behind foreground smoke/fire!
-			// Emissive buckets never have to make way for an emissive primitive.
-			const float flushDepthTol = MaxF( 24.0f, 0.10f * p.viewDepth );
-			size_t at[2] = { 0u, ( stream == STREAM_ABSORBING ) ? 0u : ws.openBuckets[STREAM_EMISSIVE].size() };
-			for ( ;; ) {
-				const bool more[2] = { at[0] < ws.openBuckets[0].size(), at[1] < ws.openBuckets[1].size() };
-				if ( !more[0] && !more[1] ) {
-					break;
-				}
-				// In the order in which the buckets were opened.
-				const int s = ( more[0] && ( !more[1] || ws.openBuckets[0][at[0]].headNode < ws.openBuckets[1][at[1]].headNode ) ) ? 0 : 1;
-				const OpenBucket_t &ob = ws.openBuckets[s][at[s]];
-				if ( ( ob.maxDepth - p.viewDepth ) > flushDepthTol
-						&& !( ob.maxX < p.tileMinX || p.tileMaxX < ob.minX || ob.maxY < p.tileMinY || p.tileMaxY < ob.minY )
-						&& !( s == stream && ob.stateIndex == a.stateIndex ) ) {
-					FlushOpenBucket( ws, s, at[s] );	// the next bucket moves into this place
-				} else {
-					++at[s];
-				}
+			// In the order in which the buckets were opened.
+			const int s = ( more[0] && ( !more[1] || ws.openBuckets[0][at[0]].headNode < ws.openBuckets[1][at[1]].headNode ) ) ? 0 : 1;
+			const OpenBucket_t &ob = ws.openBuckets[s][at[s]];
+			if ( ( ob.maxDepth - p.viewDepth ) > flushDepthTol
+					&& !( ob.maxX < p.tileMinX || p.tileMaxX < ob.minX || ob.maxY < p.tileMinY || p.tileMaxY < ob.minY )
+					&& !( s == stream && ob.stateIndex == a.stateIndex ) ) {
+				FlushOpenBucket( ws, s, at[s] );	// the next bucket moves into this place
+			} else {
+				++at[s];
 			}
 		}
 
@@ -2497,6 +2513,83 @@ static inline void ScheduleSurvivors( const PrimitiveSet_t &set, TransparencyBat
 		const bool absorbingFirst = !ws.openBuckets[0].empty()
 			&& ( ws.openBuckets[1].empty() || ws.openBuckets[0][0].headNode < ws.openBuckets[1][0].headNode );
 		FlushOpenBucket( ws, absorbingFirst ? 0 : 1, 0u );
+	}
+}
+
+// Sets the draw order of an unbatched fade, which starts from the classic order.
+//
+// Step by step the nearest primitives leave their classic places and go in front
+// in depth order, in proportion to the pixels they fill, so that every step
+// changes about the same share of the picture. What is still in the classic
+// order is the far part, which the cap fades out at the same time. Every break
+// of the set moves back to front at an even pace, because the depth order draws
+// it last.
+static inline void MixDrawOrders( const PrimitiveSet_t &set, int begin, int end, int visibleCount, double visiblePixels,
+		TransparencyBatchWorkspace_t &ws ) {
+	const int capFade = ws.config.capFade;
+	EnsureSize( ws.drawKeys, static_cast<size_t>( end ) );
+	ws.breakPlaces.clear();
+	uint32_t rank = 0u;
+	int nextBreak = 0;
+	for ( int i = begin; i <= end; ++i ) {
+		for ( ; nextBreak < set.breakCount && ( i == end || set.breaks[nextBreak] <= static_cast<uint32_t>( i ) ); ++nextBreak ) {
+			ws.breakPlaces.push_back( ( static_cast<float>( rank ) * static_cast<float>( capFade ) / static_cast<float>( visibleCount )
+				+ static_cast<float>( CAP_FADE_STEPS - capFade ) ) / static_cast<float>( CAP_FADE_STEPS ) );
+		}
+		if ( i < end && ( ws.prepared[static_cast<size_t>( i )].flags & PRIM_FLAG_VISIBLE ) != 0u ) {
+			ws.drawKeys[static_cast<size_t>( i )] = rank++;
+		}
+	}
+	const double inFront = visiblePixels * static_cast<double>( CAP_FADE_STEPS - capFade ) / static_cast<double>( CAP_FADE_STEPS );
+	double pixels = 0.0;
+	for ( int order = visibleCount - 1; order >= 0; --order ) {
+		const uint32_t primIndex = ws.sortKeys[static_cast<size_t>( order )].primIndex;
+		pixels += ws.prepared[primIndex].uncappedAreaPx;
+		if ( pixels > inFront ) {
+			break;
+		}
+		ws.drawKeys[primIndex] = static_cast<uint32_t>( visibleCount + order );
+	}
+}
+
+// Without batching the exact order is kept and only neighbours are merged.
+static inline void ScheduleInOrder( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
+	const size_t count = ws.survivors.size();
+	for ( int s = 0; s < 2; ++s ) {
+		ws.streamItems[s].clear();
+		ws.streamItems[s].reserve( count );
+	}
+	ws.flushedRuns.clear();
+	const bool mixed = ws.config.capFade > 0;
+	if ( mixed ) {
+		EnsureSize( ws.drawOrder, count );
+		for ( size_t i = 0; i < count; ++i ) {
+			ws.drawOrder[i] = { ws.drawKeys[ws.survivors[i].primIndex], static_cast<uint32_t>( i ) };
+		}
+		std::sort( ws.drawOrder.begin(), ws.drawOrder.begin() + static_cast<std::ptrdiff_t>( count ),
+			[]( const OrderKey_t &a, const OrderKey_t &b ) {
+				return ( a.key != b.key ) ? ( a.key < b.key ) : ( a.survivor > b.survivor );
+			} );
+	}
+
+	uint32_t breaksBefore = 0u;
+	for ( size_t i = 0; i < count; ++i ) {
+		const Survivor_t &survivor = ws.survivors[mixed ? ws.drawOrder[i].survivor : ( count - 1u - i )];
+		while ( mixed && breaksBefore < ws.breakPlaces.size()
+				&& ws.breakPlaces[breaksBefore] * static_cast<float>( count ) <= static_cast<float>( i ) ) {
+			++breaksBefore;
+		}
+		const PrimAttributes_t &a = set.attributes[survivor.primIndex];
+		const TransparencyStream_t stream = static_cast<TransparencyStream_t>( ws.prepared[survivor.primIndex].stream );
+		std::vector<StreamEmitItem_t> &items = ws.streamItems[stream];
+		if ( ws.flushedRuns.empty() || ws.flushedRuns.back().stream != stream || ws.flushedRuns.back().stateIndex != a.stateIndex
+				|| ws.flushedRuns.back().breaksBefore != breaksBefore ) {
+			ws.flushedRuns.push_back( { a.stateKey, a.stateIndex, stream, static_cast<uint32_t>( items.size() ), 0u, breaksBefore } );
+		}
+		StreamEmitItem_t item = {};
+		SetEmitItem( ws, survivor, item );
+		items.push_back( item );
+		ws.flushedRuns.back().itemCount++;
 	}
 }
 
@@ -2544,6 +2637,7 @@ static inline void CompactRuns( const PrimitiveSet_t &set, TransparencyBatchWork
 		run.firstIndex = items[fr.itemBegin].baseIndex;
 		run.indexCount = 0u;
 		run.sourcePrimCount = end - fr.itemBegin;
+		run.breaksBefore = fr.breaksBefore;
 		typename V::F boundsMin = V::Set( 1e30f );
 		typename V::F boundsMax = V::Set( -1e30f );
 		for ( uint32_t i = fr.itemBegin; i < end; ++i ) {
@@ -2567,7 +2661,7 @@ static inline void CompactRuns( const PrimitiveSet_t &set, TransparencyBatchWork
 		// Neighbouring runs of one state can meet once the last buckets are flushed.
 		if ( !ws.outRuns.empty() ) {
 			BatchRun_t &prev = ws.outRuns.back();
-			if ( prev.stream == run.stream && prev.stateIndex == run.stateIndex
+			if ( prev.stream == run.stream && prev.stateIndex == run.stateIndex && prev.breaksBefore == run.breaksBefore
 					&& prev.firstIndex + prev.indexCount == run.firstIndex ) {
 				prev.indexCount += run.indexCount;
 				prev.sourcePrimCount += run.sourcePrimCount;
@@ -2651,6 +2745,10 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 	detail::SortByKey( ws.sortKeys.data(), ws.sortScratch.data(), visibleCount );
 	detail::OrderEqualDepths( ws.sortKeys.data(), visibleCount, set.attributes );
 
+	const bool batching = cfg.enableBatching;
+	if ( !batching && cfg.capFade > 0 ) {
+		detail::MixDrawOrders( set, begin, end, visibleCount, uncappedPixels, ws );
+	}
 	if ( capFade < 0 ) {
 		detail::KeepAllPrims( visibleCount, ws );
 	} else if ( cfg.simdLevel == SIMD_LEVEL_SCALAR ) {
@@ -2664,7 +2762,11 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 #endif
 		detail::CapTilesForGrid<detail::NativeVec4>( set, visibleCount, touchRows, ws, fetchVerts );
 	}
-	detail::ScheduleSurvivors( set, ws );
+	if ( batching ) {
+		detail::ScheduleBatches( set, ws );
+	} else {
+		detail::ScheduleInOrder( set, ws );
+	}
 	if ( cfg.simdLevel == SIMD_LEVEL_SCALAR ) {
 		detail::CompactRuns<detail::ScalarVec4>( set, ws );
 	} else {
