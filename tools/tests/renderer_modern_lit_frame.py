@@ -7,8 +7,13 @@ rolled back, and by ARB2 again, all in one process and from one game state. The
 weapon is shown, hidden, zoomed and fired. gfxInfo has to prove which path drew
 each capture: a modern capture that declined is a failure, not a match.
 
-  --baseline <client>  also draws every ARB2 capture with an unmodified client,
-                       whose captures must be byte-identical.
+  --baseline <client>  compares the client's frames without the modern path, before
+                       and after it was used, byte for byte with an unmodified
+                       client's. Effects are off, because their timing differs
+                       from run to run, and so can a flickering light's: each
+                       client runs --runs times, and every capture has to have a
+                       frame both clients drew. --set r_renderApi=vulkan compares
+                       the Vulkan renderer the same way.
   --timings            measures paired ARB2 / modern CPU and GPU frame times
                        instead of comparing images; --variant adds a modern run
                        with other CVar values to every round.
@@ -241,34 +246,98 @@ def report(name: str) -> list[str]:
     return [f"echo LITFRAME {name} BEGIN", "gfxInfo", f"echo LITFRAME {name} END"]
 
 
-def capture_script(views, weapons, modern: bool, shapes: int) -> list[str]:
+def freeze_commands(place: str, weapon: str) -> list[str]:
+    entity, raised, last = WEAPONS[weapon]
+    lines = ["g_stopTime 0", "openq4_testInput 0", "testWeaponScope 0", "cl_gunfov 0", "give ammo"]
+    if place:
+        lines.append(place)
+    return lines + [f"testWeaponScope {entity}", "wait 150", *raised, *last, "g_stopTime 1", "wait 12"]
+
+
+def capture_script(views, weapons, shapes: int) -> list[str]:
     lines = ["wait 90", "god", "notarget", "noclip", "give all", "wait 10"]
+    modern, classic = path_commands(True, shapes), path_commands(False, shapes)
     for view, place in views:
         for weapon in weapons:
-            entity, raised, last = WEAPONS[weapon]
             name = f"{view}_{weapon}"
-            lines += ["g_stopTime 0", "openq4_testInput 0", "testWeaponScope 0", "cl_gunfov 0", "give ammo"]
-            if place:
-                lines.append(place)
-            lines += [f"testWeaponScope {entity}", "wait 150", *raised, *last, "g_stopTime 1", "wait 12"]
-            lines += path_commands(False, shapes) + ["wait 6"]
+            # The modern path and ARB2 share the static shadow cache, and a map ARB2
+            # reuses from it has slightly different edges from one it draws for the
+            # view. "first" is the frame before the modern path touched the cache.
+            lines += freeze_commands(place, weapon) + classic + ["wait 6"] + shot(f"{name}_first")
+            lines += modern + ["wait 10"] + classic + ["wait 6"]
             lines += shot(f"{name}_arb2") + shot(f"{name}_arb2_again")
-            if modern:
-                lines += path_commands(True, shapes) + ["wait 10"] + shot(f"{name}_modern") + report(f"{name}_modern")
-                lines += [f"r_rendererModernClassicShapes {shapes & ~SHAPE_DEPTH_HACK}", "wait 6"]
-                lines += shot(f"{name}_rollback") + report(f"{name}_rollback")
-                lines += path_commands(False, shapes) + ["wait 6"] + shot(f"{name}_after")
-            lines += ["ui_showGun 0", "wait 8"] + shot(f"{name}_hidden")
-            if modern:
-                lines += path_commands(True, shapes) + ["wait 10"] + shot(f"{name}_hidden_modern") + report(f"{name}_hidden_modern")
-                lines += path_commands(False, shapes) + ["wait 4"]
-            lines += ["ui_showGun 1", "wait 8"]
+            lines += modern + ["wait 10"] + shot(f"{name}_modern") + report(f"{name}_modern")
+            lines += [f"r_rendererModernClassicShapes {shapes & ~SHAPE_DEPTH_HACK}", "wait 6"]
+            lines += shot(f"{name}_rollback") + report(f"{name}_rollback")
+            lines += classic + ["wait 6"] + shot(f"{name}_after")
+            lines += ["ui_showGun 0", "wait 8"] + modern + ["wait 10"] + classic + ["wait 6"] + shot(f"{name}_hidden")
+            lines += modern + ["wait 10"] + shot(f"{name}_hidden_modern") + report(f"{name}_hidden_modern")
+            lines += classic + ["wait 4", "ui_showGun 1", "wait 8"]
+    return lines + ["g_stopTime 0", "wait 4", "quit"]
+
+
+IDENTITY_SHOTS = ("off", "hidden", "after", "hidden_after")
+
+
+def identity_script(views, weapons, shapes: int) -> list[str]:
+    lines = ["wait 90", "god", "notarget", "noclip", "give all", "wait 10"]
+    toggle = path_commands(True, shapes) + ["wait 10"] + path_commands(False, shapes) + ["wait 6"]
+    # Everything is captured once before the modern path has drawn anything. It is
+    # then used with the weapon hidden, which both clients own, so that both leave
+    # the shared shadow cache in the same state.
+    for used in (False, True):
+        for view, place in views:
+            for weapon in weapons:
+                name = f"{view}_{weapon}"
+                lines += freeze_commands(place, weapon)
+                if used:
+                    lines += ["ui_showGun 0", "wait 8"] + toggle + ["ui_showGun 1", "wait 8"]
+                lines += shot(f"{name}_{'after' if used else 'off'}") + ["ui_showGun 0", "wait 8"]
+                lines += shot(f"{name}_{'hidden_after' if used else 'hidden'}") + ["ui_showGun 1", "wait 8"]
     return lines + ["g_stopTime 0", "wait 4", "quit"]
 
 
 def log_failures(log: str) -> list[str]:
     return list(dict.fromkeys(line.strip()[:220] for line in log.splitlines()
                               if any(token in line for token in FAILURE_TOKENS)))
+
+
+def run_identity(args, map_key: str, shadow: str) -> dict[str, object]:
+    map_name, views = VIEWS[map_key]
+    views = [view for view in views if not args.view or view[0] in args.view]
+    weapons = args.weapon or DEFAULT_WEAPONS[map_key]
+    cvars = {**SHADOW_MODES[shadow], "r_customWidth": args.width, "r_customHeight": args.height,
+             "r_windowWidth": args.width, "r_windowHeight": args.height, "bse_enabled": 0}
+    cvars.update(dict(item.split("=", 1) for item in args.set))
+    failures: list[str] = []
+    shots: dict[str, list[Path]] = {}
+    for role, binary in (("unmodified", args.baseline), ("tested", args.binary)):
+        for index in range(args.runs):
+            save = args.output / f"identity-{map_key}-{shadow}-{role}{index}"
+            code, log = run_client(binary, save, args.basepath, map_name, cvars,
+                                   identity_script(views, weapons, args.shapes), args.timeout)
+            if code != 0:
+                failures.append(f"{role} client run {index}: exit {code}")
+            if role == "tested":
+                failures += log_failures(log)
+            shots.setdefault(role, []).append(save / "baseoq4" / "screenshots")
+    identity = []
+    for view, _ in views:
+        for weapon in weapons:
+            for kind in IDENTITY_SHOTS:
+                name = f"{view}_{weapon}_{kind}"
+                files = {role: [folder / f"{name}.tga" for folder in folders] for role, folders in shots.items()}
+                if not all(path.is_file() for paths in files.values() for path in paths):
+                    failures.append(f"{name}: a capture is missing")
+                    continue
+                drawn = {role: sorted({digest(path) for path in paths}) for role, paths in files.items()}
+                same = bool(set(drawn["unmodified"]) & set(drawn["tested"]))
+                identity.append({"name": name, "same": same, "sha256": drawn})
+                if not same:
+                    closest = min((compare(a, b) for a in files["unmodified"] for b in files["tested"]),
+                                  key=lambda difference: difference["mean"])
+                    failures.append(f"{name}: no frame in common with the unmodified client, closest {closest}")
+    return {"case": f"identity-{map_key}-{shadow}", "exit": 0, "failures": failures, "identity": identity}
 
 
 def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
@@ -281,25 +350,17 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
     cvars.update(dict(item.split("=", 1) for item in args.set))
     save = args.output / f"{map_key}-{shadow}"
     code, log = run_client(args.binary, save, args.basepath, map_name, cvars,
-                           capture_script(views, weapons, True, args.shapes), args.timeout)
+                           capture_script(views, weapons, args.shapes), args.timeout)
     failures = log_failures(log)
     if code != 0:
         failures.append(f"client exit {code}")
     shots = save / "baseoq4" / "screenshots"
-    base_shots = None
-    if args.baseline:
-        base_save = args.output / f"{map_key}-{shadow}-baseline"
-        base_code, _ = run_client(args.baseline, base_save, args.basepath, map_name, cvars,
-                                  capture_script(views, weapons, False, args.shapes), args.timeout)
-        if base_code != 0:
-            failures.append(f"baseline client exit {base_code}")
-        base_shots = base_save / "baseoq4" / "screenshots"
     results = []
     for view, _ in views:
         for weapon in weapons:
             name = f"{view}_{weapon}"
             files = {key: shots / f"{name}_{key}.tga" for key in
-                     ("arb2", "arb2_again", "modern", "rollback", "after", "hidden", "hidden_modern")}
+                     ("first", "arb2", "arb2_again", "modern", "rollback", "after", "hidden", "hidden_modern")}
             missing = [key for key, path in files.items() if not path.is_file()]
             if missing:
                 failures.append(f"{name}: no capture for {', '.join(missing)}")
@@ -313,15 +374,12 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
             entry["owner"] = ownership(section(log, f"{name}_modern"))
             entry["ownerRollback"] = ownership(section(log, f"{name}_rollback"))
             entry["ownerHidden"] = ownership(section(log, f"{name}_hidden_modern"))
-            entry["rollbackIdentical"] = digest(files["arb2"]) == digest(files["rollback"])
-            entry["afterIdentical"] = digest(files["arb2"]) == digest(files["after"])
+            classic = {digest(files["arb2"])}
+            if shadow == "shadowmap":
+                classic.add(digest(files["first"]))
+            entry["rollbackIdentical"] = digest(files["rollback"]) in classic
+            entry["afterIdentical"] = digest(files["after"]) in classic
             write_difference(files["arb2"], files["modern"], shots / f"{name}_difference.png")
-            if base_shots is not None:
-                reference = base_shots / f"{name}_arb2.tga"
-                entry["baselineIdentical"] = reference.is_file() and digest(reference) == digest(files["arb2"])
-                if not entry["baselineIdentical"]:
-                    entry["baselineDifference"] = compare(reference, files["arb2"]) if reference.is_file() else None
-                    failures.append(f"{name}: ARB2 frame differs from the baseline client's: {entry['baselineDifference']}")
             results.append(entry)
             owner, rolled, hidden = entry["owner"], entry["ownerRollback"], entry["ownerHidden"]
             weapon_drawn = "scope" not in weapon
@@ -436,7 +494,12 @@ def print_case(result: dict[str, object]) -> None:
               f"hidden {entry['hidden']['mean']:.4f} max {entry['hidden']['max']:3d} | "
               f"viewmodel={entry['owner']['viewmodel']} lights={entry['owner']['lights']} "
               f"rollback={'same' if entry['rollbackIdentical'] else 'DIFFERS'} "
-              f"after={'same' if entry['afterIdentical'] else 'DIFFERS'} baseline={entry.get('baselineIdentical', 'not run')}")
+              f"after={'same' if entry['afterIdentical'] else 'DIFFERS'}")
+    if "identity" in result:
+        entries = result["identity"]
+        single = sum(len(entry["sha256"]["unmodified"]) == 1 for entry in entries)
+        print(f"  {sum(entry['same'] for entry in entries)} of {len(entries)} captures are byte-identical to the unmodified "
+              f"client's; {single} came out the same in every unmodified run")
     for row in result.get("rows", ()):
         print(f"  {row['view']} gun={row['gun']}")
         for path, sample in row.items():
@@ -454,7 +517,7 @@ def print_case(result: dict[str, object]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--binary", type=Path, required=True, help="staged client to test")
-    parser.add_argument("--baseline", type=Path, help="unmodified client whose ARB2 captures must be identical")
+    parser.add_argument("--baseline", type=Path, help="unmodified client; compares frames without the modern path byte for byte")
     parser.add_argument("--basepath", type=Path, default=Path("E:/SteamLibrary/steamapps/common/Quake 4"))
     parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "modern-lit-frame")
     parser.add_argument("--map", action="append", choices=sorted(VIEWS), help="default: all three")
@@ -469,6 +532,7 @@ def main() -> int:
     parser.add_argument("--gl-debug", action="store_true")
     parser.add_argument("--timings", action="store_true")
     parser.add_argument("--variant", action="append", default=[], type=parse_variant, metavar="NAME:CVAR=VALUE[,...]")
+    parser.add_argument("--runs", type=int, default=3, help="runs of each client for --baseline")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--frames", type=int, default=240)
     parser.add_argument("--timeout", type=int, default=900)
@@ -480,7 +544,8 @@ def main() -> int:
     results = []
     for map_key in args.map or list(VIEWS):
         for shadow in args.shadows or ("unshadowed", "shadowmap"):
-            results.append((run_timings if args.timings else run_images)(args, map_key, shadow))
+            run = run_timings if args.timings else run_identity if args.baseline else run_images
+            results.append(run(args, map_key, shadow))
             print_case(results[-1])
             sys.stdout.flush()
     (args.output / "results.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
