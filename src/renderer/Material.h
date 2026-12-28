@@ -676,7 +676,10 @@ public:
 		if (stage.newStage != NULL || stage.texture.cinematic != NULL || stage.texture.dynamic != DI_STATIC) {
 			return false;
 		}
-		stage.texture.image = image;
+		if (stage.texture.image != image) {
+			stage.texture.image = image;
+			runtimeRevision++;
+		}
 		return true;
 	}
 
@@ -843,10 +846,10 @@ public:
 	const char* GetRenderBump() const { return renderBump; };
 
 	// set specific material flag(s)
-	void				SetMaterialFlag(const int flag) const { materialFlags |= flag; }
+	void				SetMaterialFlag(const int flag) const { if ((materialFlags & flag) != flag) { materialFlags |= flag; runtimeRevision++; } }
 
 	// clear specific material flag(s)
-	void				ClearMaterialFlag(const int flag) const { materialFlags &= ~flag; }
+	void				ClearMaterialFlag(const int flag) const { if ((materialFlags & flag) != 0) { materialFlags &= ~flag; runtimeRevision++; } }
 
 	// test for existance of specific material flag(s)
 	bool				TestMaterialFlag(const int flag) const { return (materialFlags & flag) != 0; }
@@ -868,7 +871,11 @@ public:
 	// this is only used by the gui system to force sorting order
 	// on images referenced from tga's instead of materials. 
 	// this is done this way as there are 2000 tgas the guis use
-	void				SetSort(float s) const { sort = s; };
+	void				SetSort(float s) const { if (sort != s) { sort = s; runtimeRevision++; } }
+
+	// Moves when anything above is changed after the parse. Together with
+	// R_MaterialDeclGeneration() it tells a cached copy that it is out of date.
+	uint32_t			GetRuntimeRevision(void) const { return runtimeRevision; }
 
 	// DFRM_NONE, DFRM_SPRITE, etc
 	deform_t			Deform(void) const { return deform; }
@@ -1109,6 +1116,7 @@ private:
 	int					refCount;
 	bool				readsHighQualityHint;		// the parse resolved a non-forced quality hint
 	bool				parsedIgnoringHighQuality;	// image_ignoreHighQuality as that parse read it
+	mutable uint32_t	runtimeRevision = 0;		// sort, flags, gui or stage image changed outside the parse
 };
 
 // Parser-free regression hook for custom GLSL receiver compatibility helpers.

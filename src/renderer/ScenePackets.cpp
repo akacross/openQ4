@@ -895,7 +895,7 @@ int idScenePacketFrame::FindOrAddGeometryRecord( const drawSurf_t *drawSurf,
 		const idHashIndex &lookup = rg_scenePacketGeometryLookup[lookupSlot];
 		for ( int i = lookup.First( lookupKey ); i >= 0; i = lookup.Next( i ) ) {
 			if ( geometryRecords[i].legacyGeometry == geo
-					&& R_ClassicDeformDomain_SameProvenance(
+					&& R_ClassicDeformDomain_SameSealedProvenance(
 						geometryRecords[i].classicDeform, classicDeform ) ) {
 				return i;
 			}
@@ -903,7 +903,7 @@ int idScenePacketFrame::FindOrAddGeometryRecord( const drawSurf_t *drawSurf,
 	} else {
 		for ( int i = 0; i < stats.geometryRecords; ++i ) {
 			if ( geometryRecords[i].legacyGeometry == geo
-					&& R_ClassicDeformDomain_SameProvenance(
+					&& R_ClassicDeformDomain_SameSealedProvenance(
 						geometryRecords[i].classicDeform, classicDeform ) ) {
 				return i;
 			}
@@ -1277,9 +1277,9 @@ bool idScenePacketFrame::AddDrawPacket( const drawSurf_t *drawSurf,
 		? &packet.geometryRecord->classicDeform : NULL;
 	packet.hasClassicDeformRecord = packet.classicDeformRecord != NULL
 		&& packet.geometryRecord->hasClassicDeformRecord
-		&& R_ClassicDeformDomain_ValidateRecordForFrame(
+		&& R_ClassicDeformDomain_RecordFreshForFrame(
 			*packet.classicDeformRecord, deformFrameToken )
-		&& R_ClassicDeformDomain_SameProvenance(
+		&& R_ClassicDeformDomain_SameSealedProvenance(
 			*packet.classicDeformRecord, classicDeform );
 	R_ClassicDeformDomain_RecordPacket( classicDeform );
 	if ( drawSurf != NULL ) {

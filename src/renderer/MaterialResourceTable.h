@@ -403,7 +403,9 @@ typedef struct materialResourceTableStats_s {
 
 void R_MaterialResourceTable_Init( const renderBackendCaps_t &caps, const renderFeatureSet_t &features );
 void R_MaterialResourceTable_Shutdown( void );
-void R_MaterialResourceTable_PrepareFrame( const idScenePacketFrame &packetFrame );
+// reuseRecords lets r_rendererMaterialRecordReuse copy the records of materials
+// that have not changed since an earlier frame.
+void R_MaterialResourceTable_PrepareFrame( const idScenePacketFrame &packetFrame, bool reuseRecords = false );
 const materialResourceTableStats_t &R_MaterialResourceTable_Stats( void );
 const materialResourceTableRecord_t *R_MaterialResourceTable_RecordForIndex( int tableIndex );
 const materialResourceTableRecord_t *R_MaterialResourceTable_FindRecordForMaterial( const idMaterial *material );

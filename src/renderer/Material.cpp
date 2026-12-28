@@ -4564,6 +4564,7 @@ idMaterial::SetGui
 */
 void idMaterial::SetGui( const char *_gui ) const {
 	gui = uiManager->FindGui( _gui, true, false, true );
+	runtimeRevision++;
 }
 
 /*

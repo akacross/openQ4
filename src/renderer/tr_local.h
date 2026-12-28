@@ -1731,6 +1731,8 @@ const int SHARED_FAULT_INJECT_DETAIL = 9000;	// failure detail recorded for an i
 extern idCVar r_vkShadowFallbackTest;	// diagnostic-only forced Vulkan unshadowed receiver fallback
 extern idCVar r_rendererModernLightingParity;	// diagnostic override forcing lighting-ownership parity contracts proven
 extern idCVar r_rendererModernClassicShapes;	// REN-02 rollback mask for corridor-owned classic shapes
+extern idCVar r_rendererMaterialRecordReuse;	// keep compiled material records between modern frames
+extern idCVar r_rendererModernSceneTarget;	// always compose a modern frame into the FP16 scene target
 const int MODERN_CLASSIC_SHAPE_STAGES = 1;	// stage transforms on cutouts and baked-light receivers
 const int MODERN_CLASSIC_SHAPE_STENCIL_SHADOWS = 2;	// stencil-shadowed lights
 const int MODERN_CLASSIC_SHAPE_OVERLAYS = 4;	// additive ambient overlay stages, drawn by ARB2 over the composed frame
