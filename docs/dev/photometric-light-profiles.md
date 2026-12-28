@@ -146,7 +146,12 @@ only ray tracing needs are resolved in `RayTracingScene.cpp`.
 | `light_profile_reference.py --native <test>` | Baked images against an independent Python implementation, for each symmetry |
 | `light_profile_contract.py` | Lookup copies, light flags, the one reader and the cache limits |
 | `rendererLightProfileSelfTest` | The material keyword, in the running engine |
-| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, clustered, ray traced, PBR, mirror, haze, restarts, reloads and restricted files |
+| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, clustered, ray traced, PBR, mirror, haze, side by side stereo, restarts, reloads, map changes, restricted files and the editor's wireframe |
+
+The rooms leave two things out. A physically based wall is held to the correlation
+with its prediction rather than to every pixel, because the prediction has no
+specular highlight. The mirror room is not judged on the OpenGL modern visible path,
+which draws mirror surfaces black with any light.
 
 The test files in `tools/tests/data/light_profiles/` are synthetic. No
 manufacturer's data is included.
