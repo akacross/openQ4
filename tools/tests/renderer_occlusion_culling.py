@@ -48,7 +48,9 @@ SCENES = {
     "convoy1": ("game/convoy1", ["-20115 56796 700 12 0 0", "-20115 56796 300 0 315 0", "-9544 30672 -120 0 20 0"]),
     "mcc_1": ("game/mcc_1", ["848 -592 130 0 45 0", "848 -592 130 0 180 0", "848 -592 130 0 270 0"]),
     "hub2": ("game/hub2", ["3568 -5780 -296 0 0 0", "2688 -6024 1170 0 90 0", "4344 -3296 -240 0 200 0"]),
-    "q4dm1": ("mp/q4dm1", ["-4480 5440 70 0 270 0", "-3216 3760 260 0 90 0", "-4128 3480 480 0 90 0"]),
+    "q4dm1": ("mp/q4dm1", ["-4480 5440 70 0 270 0", "-3216 3760 260 0 90 0", "-4128 3480 480 0 90 0",
+                             # hidden lights around lamps in plain view
+                             "-4600 5524 94 -9 317 0", "-3136 3704 284 0 164 0", "-3100 3673 260 0 78 0"]),
     "m01_stranarus_trench1": ("game/m01_stranarus_trench1", ["-3584 -2700 -100 0 90 0", "-1288 -2368 -110 0 180 0", "-2196 -2300 -150 0 200 0"]),
 }
 
@@ -58,6 +60,10 @@ STAGES = {
     "gpu": {"r_occlusionSoftware": 0, "r_occlusionGpuDriven": 1, "r_occlusionTwoPhase": 1},
     "gpu1": {"r_occlusionSoftware": 0, "r_occlusionGpuDriven": 1, "r_occlusionTwoPhase": 0},
 }
+
+# An entity keeps the shadow it had for up to a thousand frames after it became
+# small and distant. The front end alone runs through them in a second.
+EXPIRE = ["r_skipBackEnd 1", "wait 1050", "r_skipBackEnd 0"]
 
 FAILURE_TOKENS = (
     "VUID-", "Validation Error", "Validation Warning", "SYNC-HAZARD", "GL_INVALID_", "GL_OUT_OF_MEMORY", "Unknown command", "ERROR:",
@@ -88,6 +94,10 @@ def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, objec
         "com_skipLoadingContinue": 1, "com_allowConsole": 1, "g_autoSkipCinematics": 1, "g_autoScreenshot": 0,
         "sv_cheats": 1, "ui_retained": 1, "si_pure": 0, "r_useShadowMap": int(opts.shadow_maps), "r_shadowMapCSM": int(opts.shadow_maps),
         "r_shadowMapPointLights": int(opts.shadow_maps), "r_occlusionCulling": 0,
+        # Left to itself, a slow machine picks a preset without shadows or
+        # effects. What is set here takes precedence over the preset.
+        "com_performancePreset": opts.preset,
+        "r_rendererFroxelVolumetrics": int(opts.haze > 0), "r_volumetricMaxLights": opts.haze,
         "g_autoExecAfterMapLoadDelayMs": 0, "g_autoExecAfterMapLoad": "ren16.cfg",
     }
     if scene.startswith("m0"):
@@ -211,12 +221,12 @@ def case_parity(opts, scene: str) -> list[str]:
     lines = prepare(opts)
     pairs = []
     for v, view in enumerate(views_of(opts, scene)):
-        lines += [f"setviewpos {view}", "r_occlusionCulling 0", "wait 20", shot(f"v{v}_off")]
+        lines += [f"setviewpos {view}", "r_occlusionCulling 0"] + EXPIRE + ["wait 20", shot(f"v{v}_off")]
         for stage, mode in [(s, 2) for s in opts.stages] + [("both", 1)]:
             name = f"v{v}_{stage}_m{mode}"
-            lines += select(stage, mode) + ["wait 40", "rendererOcclusionStatus reset", "wait 20"] + status(name) + [shot(name)]
+            lines += select(stage, mode) + EXPIRE + ["wait 40", "rendererOcclusionStatus reset", "wait 20"] + status(name) + [shot(name)]
             pairs.append((f"v{v}_off", name))
-        lines += ["r_occlusionCulling 0", "wait 4", shot(f"v{v}_off2")]
+        lines += ["r_occlusionCulling 0"] + EXPIRE + ["wait 20", shot(f"v{v}_off2")]
         pairs.append((f"v{v}_off", f"v{v}_off2"))
     game_dir, log, failures = launch(opts, f"parity-{opts.api}-{scene}", scene, lines, checks(opts))
     for line in statuses(log):
@@ -284,7 +294,9 @@ def case_sweep(opts, scene: str) -> list[str]:
     cvars = checks(opts) | {"fs_videoPath": "savepath", "com_videoFormat": "avi", "com_videoEncoder": "builtin", "com_videoQuality": 100, "com_videoAudio": 0,
                             "com_videoFPS": 60, "com_videoTiming": "fixed", "com_videoHeight": 0,
                             # the notice of a saved film would show in the next one
-                            "ui_retained": 0}
+                            "ui_retained": 0,
+                            # how long a distant entity keeps its shadow depends on the number of the frame
+                            "r_lod_shadows": 0}
     game_dir, log, failures = launch(opts, f"sweep-{opts.api}-{scene}", scene, lines, cvars)
     for line in statuses(log):
         print("    " + line)
@@ -499,6 +511,8 @@ def main() -> int:
     parser.add_argument("--sweep-camera", action="store_true", help="turn the camera and let the world run while timing")
     parser.add_argument("--multiplayer", action="store_true", help="start a listen server, in which time cannot be frozen")
     parser.add_argument("--shadow-maps", action="store_true")
+    parser.add_argument("--preset", default="enhanced", help="performance preset whose shadows and effects are drawn")
+    parser.add_argument("--haze", type=int, default=0, metavar="LIGHTS", help="volumetric haze of at most so many lights")
     parser.add_argument("--no-validation", dest="validate", action="store_false")
     parser.add_argument("--msaa", type=int, default=0)
     parser.add_argument("--set", action="append", default=[], metavar="CVAR=VALUE")
