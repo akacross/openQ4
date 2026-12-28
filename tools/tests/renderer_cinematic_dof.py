@@ -598,7 +598,9 @@ def compare_backends(args: argparse.Namespace, name: str, scene: Scene) -> tuple
         parity[shot.tag] = result
         print(f"  parity {shot.tag}: mean={result['mean']:.3f} off_mean={result['off_mean']:.3f} "
               f"dof_delta_mean={result['dof_delta_mean']:.3f} p95={result['p95']:.1f} max={result['max']}")
-        if result["dof_delta_mean"] > 1.5:
+        # Gunfire lights some scenes at random and dust drifts, and the lens
+        # spreads what already differs: allow a tenth of that difference.
+        if result["dof_delta_mean"] > max(1.5, 0.1 * result["off_mean"]):
             problems.append(f"{shot.tag}: depth of field differs between OpenGL and Vulkan: {result}")
         elif result["off_mean"] <= 1.5 and result["mean"] > 1.5:
             problems.append(f"{shot.tag}: OpenGL and Vulkan pictures differ: {result}")
