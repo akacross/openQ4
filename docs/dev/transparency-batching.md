@@ -62,8 +62,8 @@ needed for display and turns the early reject off, so it follows
 `r_transparencyCapSkip` compares the expected fill saving, priced per pixel by
 GPU class, with the expected CPU cost.
 
-- A view that is not being capped is judged from about 192 of its primitives.
-  Without batching its surface list stays untouched.
+- A view that is not capped is still sorted. Going back to the classic draw
+  order would show as a jump.
 - Capping starts when the saving is 1.5 times the cost, and stops after 60
   frames in a row below 0.75 times.
 - `canDrop == false` proves that capping would change nothing. Such a frame is

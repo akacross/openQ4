@@ -52,9 +52,11 @@ ARENA_VIEW = "setviewpos 9400 -6700 72 0 90 0"
 FIRES = ("effects/fire/column_128.fx", "effects/smoke/slowsmoke_256.fx", "effects/fire/wall_128.fx",
          "effects/smoke/air_defense_smokecolumn.fx", "effects/fire/columnshort_64.fx", "effects/smoke/slowsmoke_64.fx")
 
-# Lightning seeds the particles' shared random numbers from the clock. Comparing
-# two processes therefore needs a run in which no such effect ever plays.
-REPEATABLE = {"bse_singleEffect": "effects/fire/"}
+# Lightning seeds the particles' shared random numbers from the clock, and effects
+# out of view skip frames by the global frame number. Comparing two processes
+# needs a run without either. The filter is a substring of the effect name that
+# "effects/fire/..." and "effects/smoke/..." share.
+REPEATABLE = {"bse_singleEffect": "e/", "bse_skipCulledLoopService": 0}
 
 RESET = ("r_transparencyBatching 0", "r_transparencyOverdrawCap 0", "r_showTransparencyOverdraw 0",
          "r_transparencyMaxLayers 8", "r_transparencyTileSize 64")
@@ -277,40 +279,60 @@ def case_parity(args, api: str, errors: list[str]) -> dict:
     return report
 
 
+FADES = {"both": ("r_transparencyBatching 1", "r_transparencyMaxLayers 8"),
+         "cap": ("r_transparencyBatching 0", "r_transparencyMaxLayers 4")}
+
+
 def case_fade(args, api: str, errors: list[str]) -> dict:
-    """Captures every frame while the cap comes in, on a scene heavy enough to need it."""
-    frames = 48
-    lines = scene_lines("effects") + ["r_transparencyMaxLayers 4", shot("uncapped"), "r_transparencyCapSkip 0",
-                                      "r_transparencyOverdrawCap 1", "wait 4", shot("capped"),
-                                      "r_transparencyOverdrawCap 0", "wait 40", "r_transparencyCapSkip 1", "echo TB_fade",
-                                      "r_transparencyOverdrawCap 1"]
-    for i in range(frames):
-        lines += [shot(f"fade_{i:02d}")]
-    lines += ["wait 4", "rendererTransparencyStatus", shot("settled")]
+    """Captures every frame while the cap comes in and lets go, next to the frames of the moving scene."""
+    frames, moving = 64, 9
+    lines = scene_lines("effects")
+    for name, cvars in FADES.items():
+        lines += [*RESET, *cvars, "r_transparencyCapSkip 0", "wait 4", shot(f"{name}_uncapped"),
+                  "r_transparencyOverdrawCap 1", "wait 4", shot(f"{name}_capped"),
+                  "r_transparencyOverdrawCap 0", "wait 40", "r_transparencyCapSkip 1", "r_transparencyOverdrawCap 1"]
+        lines += [shot(f"{name}_{i:02d}") for i in range(frames)]
+        lines += [f"echo TB_{name}", "rendererTransparencyStatus"]
+    lines += [*RESET, "g_stopTime 0"]
+    for i in range(moving):
+        lines += ["wait 1", shot(f"moving_{i}")]
     out = args.out / f"fade_{api}"
     text = run_client(args.binary, api, out, lines, size=args.fade_size, cvars=args.device)
     errors += log_errors(text, out.name)
-    step = difference(picture(out, "uncapped"), picture(out, "capped"))
-    names = ["uncapped", *(f"fade_{i:02d}" for i in range(frames)), "settled"]
-    steps = [difference(picture(out, a), picture(out, b)) for a, b in zip(names, names[1:])]
-    report = {"one_step": step, "steps": steps, "status": statuses(text).get("fade", {}),
-              "first_identical": steps[0]["changed"] == 0,
-              "settled_is_capped": sha(picture(out, "settled")) == sha(picture(out, "capped")),
-              "largest_step_mean": max(s["mean"] for s in steps), "largest_step_max": max(s["max"] for s in steps)}
-    if report["status"].get("capRan") != "1":
-        errors.append(f"fade {api}: the cap never engaged, so nothing was measured")
-    elif not report["first_identical"] or not report["settled_is_capped"]:
-        errors.append(f"fade {api}: the fade does not start uncapped or end capped")
+    names = [f"moving_{i}" for i in range(moving)]
+    motion = [difference(picture(out, a), picture(out, b)) for a, b in zip(names, names[1:])]
+    report: dict[str, object] = {"motion_median_mean": statistics.median(m["mean"] for m in motion),
+                                 "motion_median_max": statistics.median(m["max"] for m in motion)}
+    for name in FADES:
+        names = [f"{name}_{i:02d}" for i in range(frames)]
+        steps = [difference(picture(out, a), picture(out, b)) for a, b in zip(names, names[1:])]
+        row = {"one_step": difference(picture(out, names[0]), picture(out, f"{name}_capped")),
+               "starts_uncapped": difference(picture(out, f"{name}_uncapped"), picture(out, names[0])),
+               "ends_capped": sha(picture(out, names[-1])) == sha(picture(out, f"{name}_capped")),
+               "largest_step_mean": max(step["mean"] for step in steps), "largest_step_max": max(step["max"] for step in steps),
+               "steps": [[step["changed"], step["max"], step["mean"]] for step in steps],
+               "status": statuses(text).get(name, {})}
+        report[name] = row
+        if row["status"].get("capRan") != "1":
+            errors.append(f"fade {api} {name}: the cap never engaged, so nothing was measured")
+        elif not row["ends_capped"]:
+            errors.append(f"fade {api} {name}: the fade does not end on the capped picture")
+        elif row["largest_step_mean"] > report["motion_median_mean"]:
+            errors.append(f"fade {api} {name}: a step changes more than the moving scene does between two frames")
+        # Without batching the uncapped picture has the classic draw order instead of the sorted one.
+        if name == "both" and row["starts_uncapped"]["changed"]:
+            errors.append(f"fade {api} {name}: the fade does not start on the uncapped picture")
 
-    lines = scene_lines("ordinary") + [shot("off"), "r_transparencyCapSkip 1", "r_transparencyOverdrawCap 1", "wait 30",
-                                       "echo TB_ordinary", "rendererTransparencyStatus", shot("skipped")]
+    lines = scene_lines("ordinary") + ["r_transparencyBatching 1", "wait 6", shot("batched"), "r_transparencyCapSkip 1",
+                                       "r_transparencyOverdrawCap 1", "wait 30", "echo TB_ordinary",
+                                       "rendererTransparencyStatus", shot("skipped")]
     out = args.out / f"skip_{api}"
     text = run_client(args.binary, api, out, lines, cvars=args.device)
     errors += log_errors(text, out.name)
-    report["ordinary"] = {"identical": sha(picture(out, "off")) == sha(picture(out, "skipped")),
+    report["ordinary"] = {"identical": sha(picture(out, "batched")) == sha(picture(out, "skipped")),
                           "status": statuses(text).get("ordinary", {})}
     if not report["ordinary"]["identical"] or report["ordinary"]["status"].get("capRan") != "0":
-        errors.append(f"fade {api}: the ordinary scene was not left alone")
+        errors.append(f"fade {api}: the ordinary scene was not left uncapped")
     return report
 
 

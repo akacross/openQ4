@@ -1631,11 +1631,8 @@ static inline bool SurelyExempt( const TileGrid_t &g, const BatchConfig_t &cfg, 
 
 // Adds primitives [begin, end), one independently capped sort band, to estimate.
 // A bounding box covers every tile its primitive touches, so peakLayers and
-// canDrop are upper bounds. When the range is a sample of the band, primWeight
-// is the number of primitives each one stands for; the result is then only a
-// guess and canDrop says nothing.
-inline void EstimateTransparencyCap( int begin, int end, TransparencyBatchWorkspace_t &ws, CapEstimate_t &estimate,
-		int primWeight = 1 ) {
+// canDrop are upper bounds.
+inline void EstimateTransparencyCap( int begin, int end, TransparencyBatchWorkspace_t &ws, CapEstimate_t &estimate ) {
 	const detail::TileGrid_t &g = ws.grid;
 	const int stride = g.tilesX + 1;
 	const size_t streamCells = static_cast<size_t>( stride ) * static_cast<size_t>( g.tilesY + 1 );
@@ -1647,19 +1644,19 @@ inline void EstimateTransparencyCap( int begin, int end, TransparencyBatchWorksp
 		if ( ( p.flags & detail::PRIM_FLAG_VISIBLE ) == 0u ) {
 			continue;
 		}
-		estimate.prims += primWeight;
-		estimate.visibleAreaPx += static_cast<double>( p.uncappedAreaPx ) * primWeight;
+		estimate.prims++;
+		estimate.visibleAreaPx += p.uncappedAreaPx;
 		if ( ( p.flags & detail::PRIM_FLAG_SMALL ) != 0u && detail::SurelyExempt( g, ws.config, p ) ) {
 			continue;
 		}
-		area[p.stream] += static_cast<double>( p.uncappedAreaPx ) * primWeight;
+		area[p.stream] += p.uncappedAreaPx;
 		int32_t *cells = &ws.layerCounts[streamCells * p.stream];
 		int32_t *top = cells + p.tileMinY * stride;
 		int32_t *bottom = cells + ( p.tileMaxY + 1 ) * stride;
-		top[p.tileMinX] += primWeight;
-		top[p.tileMaxX + 1] -= primWeight;
-		bottom[p.tileMinX] -= primWeight;
-		bottom[p.tileMaxX + 1] += primWeight;
+		top[p.tileMinX]++;
+		top[p.tileMaxX + 1]--;
+		bottom[p.tileMinX]--;
+		bottom[p.tileMaxX + 1]++;
 	}
 
 	const bool cutoffCanFire = detail::OpacityCutoffCanFire( ws.config );
@@ -1694,10 +1691,9 @@ inline void EstimateTransparencyCap( int begin, int end, TransparencyBatchWorksp
 	}
 }
 
-// Processing time that capping adds. When batching rebuilds the primitives in
-// any case, only the tile work counts.
-static inline double EstimateCapCostNs( const CapEstimate_t &estimate, bool batchingAnyway ) {
-	return batchingAnyway ? ( 2000.0 + 40.0 * estimate.prims ) : ( 15000.0 + 90.0 * estimate.prims );
+// Processing time that capping adds to sorting and writing the primitives.
+static inline double EstimateCapCostNs( const CapEstimate_t &estimate ) {
+	return 2000.0 + 60.0 * estimate.prims;
 }
 
 /*

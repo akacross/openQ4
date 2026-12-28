@@ -21,16 +21,10 @@ static constexpr float TRANSPARENCY_SMOKE_CELL_SIZE = 256.0f;
 // Primitives below this count are gathered and projected on the calling thread.
 static constexpr int TRANSPARENCY_PARALLEL_PRIMS = 512;
 
-// A view that is not being capped is judged from about this many of its
-// primitives, so that leaving it alone stays cheap.
-static constexpr int TRANSPARENCY_SAMPLE_PRIMS = 192;
-
 // Views that keep a cap governor: splitscreen seats plus a few spare ids.
 static constexpr int TRANSPARENCY_MAX_GOVERNED_VIEWS = 8;
 // A governor whose view was not drawn for this long starts over.
 static constexpr int TRANSPARENCY_GOVERNOR_STALE_FRAMES = 30;
-// Frames to wait after a sample promised a gain that the full set did not have.
-static constexpr int TRANSPARENCY_GOVERNOR_RETRY_FRAMES = 30;
 
 struct batchStateKey_t {
 	const idMaterial *							material;
@@ -130,7 +124,6 @@ struct viewGovernor_t {
 	bool											inUse;
 	int												viewID;
 	int												lastFrame;
-	int												retryFrame;		// not judged again before this frame
 	openq4::transparency::TransparencyCapGovernor_t	governor;
 };
 
@@ -611,8 +604,7 @@ static inline float VertexOpacity( const candidateSurfInfo_t &info, const idDraw
 }
 
 // Splits a surface into quads and triangles. Only its indexes are read here.
-// A stride above one takes about every stride-th quad.
-static void AppendSurfacePrimitives( uint32_t candidateIndex, int stride ) {
+static void AppendSurfacePrimitives( uint32_t candidateIndex ) {
 	const candidateSurfInfo_t &info = g_viewCandidates[candidateIndex];
 	const srfTriangles_t *tri = info.surf->geo;
 	const glIndex_t *indexes = tri->indexes;
@@ -668,7 +660,7 @@ static void AppendSurfacePrimitives( uint32_t candidateIndex, int stride ) {
 				}
 			}
 		}
-		k += ( isQuad ? 6 : 3 ) + ( stride - 1 ) * 6;
+		k += isQuad ? 6 : 3;
 
 		g_primSources.push_back( { tri->verts,
 			{ static_cast<int>( q0 ), static_cast<int>( q1 ), static_cast<int>( q2 ), static_cast<int>( q3 ) },
@@ -684,23 +676,6 @@ static void AppendSurfacePrimitives( uint32_t candidateIndex, int stride ) {
 		a.fadeMode = info.fadeMode;
 		g_primAttributes.push_back( a );
 	}
-}
-
-// Lists the primitives of every band that is processed.
-static void ListPrims( int stride ) {
-	g_primSources.clear();
-	g_primAttributes.clear();
-	for ( size_t b = 0; b < g_viewBands.size(); ++b ) {
-		sortBand_t &band = g_viewBands[b];
-		band.firstPrim = static_cast<int>( g_primSources.size() );
-		if ( band.process ) {
-			for ( int c = band.firstCandidate; c < band.endCandidate; ++c ) {
-				AppendSurfacePrimitives( static_cast<uint32_t>( c ), stride );
-			}
-		}
-		band.endPrim = static_cast<int>( g_primSources.size() );
-	}
-	openq4::transparency::detail::EnsureSize( g_primPositions, g_primSources.size() );
 }
 
 // Reads the corners of primitives [begin, end) into world space.
@@ -772,52 +747,9 @@ static viewGovernor_t &FindViewGovernor( const viewDef_t *viewDef ) {
 		slot->inUse = true;
 		slot->viewID = viewID;
 		slot->lastFrame = tr.frameCount - 1;
-		slot->retryFrame = tr.frameCount;
 		slot->governor.Clear();
 	}
 	return *slot;
-}
-
-/*
-====================
-SampledCapSaving
-
-Judges a view from a sample of its primitives. Returns true when capping looks
-worth starting.
-====================
-*/
-static bool SampledCapSaving( const viewDef_t *viewDef, const float worldViewProj[16],
-		const openq4::transparency::BatchConfig_t &cfg, transparencyFrameStats_t &st ) {
-	using namespace openq4::transparency;
-	int quads = 0;
-	for ( size_t c = 0; c < g_viewCandidates.size(); ++c ) {
-		quads += g_viewCandidates[c].surf->geo->numIndexes / 6;
-	}
-	if ( quads <= cfg.maxLayersPerTile ) {
-		return false;
-	}
-	const int stride = Max( 1, quads / TRANSPARENCY_SAMPLE_PRIMS );
-	ListPrims( stride );
-	const int count = static_cast<int>( g_primSources.size() );
-	const PrimitiveSet_t prims = { g_primPositions.data(), g_primAttributes.data(), count };
-	if ( !BeginTransparencyView( viewDef->worldSpace.modelViewMatrix, worldViewProj, cfg, count, g_batchWorkspace ) ) {
-		return false;
-	}
-	GatherPrims( 0, count );
-	ProjectTransparencyPrims( prims, 0, count, g_batchWorkspace );
-	CapEstimate_t estimate;
-	estimate.Clear();
-	for ( size_t b = 0; b < g_viewBands.size(); ++b ) {
-		if ( g_viewBands[b].endPrim > g_viewBands[b].firstPrim ) {
-			EstimateTransparencyCap( g_viewBands[b].firstPrim, g_viewBands[b].endPrim, g_batchWorkspace, estimate, stride );
-		}
-	}
-	st.inputPrims = quads;
-	st.uncappedScreenPixels = st.emittedScreenPixels = estimate.visibleAreaPx;
-	st.estimatedPeakLayers = estimate.peakLayers;
-	st.estimatedSavedNs = estimate.savedAreaPx * GpuNanosecondsPerPixel();
-	st.estimatedCostNs = EstimateCapCostNs( estimate, cfg.enableBatching );
-	return st.estimatedSavedNs >= st.estimatedCostNs * CAP_ENGAGE_RATIO;
 }
 
 /*
@@ -976,16 +908,24 @@ static void AssignBandStates( bool batchingEnabled, bool smokeActive, const sort
 	}
 }
 
-// Everything PlanTransparencyBatches needs to know about the view's primitives
-// except their corners, which GatherPrims reads.
+// Lists the states and primitives of every band that is processed. GatherPrims
+// reads the corners.
 static void ListViewPrims( bool batchingEnabled, bool smokeActive ) {
 	g_viewStates.clear();
+	g_primSources.clear();
+	g_primAttributes.clear();
 	for ( size_t b = 0; b < g_viewBands.size(); ++b ) {
-		if ( g_viewBands[b].process ) {
-			AssignBandStates( batchingEnabled, smokeActive, g_viewBands[b] );
+		sortBand_t &band = g_viewBands[b];
+		band.firstPrim = static_cast<int>( g_primSources.size() );
+		if ( band.process ) {
+			AssignBandStates( batchingEnabled, smokeActive, band );
+			for ( int c = band.firstCandidate; c < band.endCandidate; ++c ) {
+				AppendSurfacePrimitives( static_cast<uint32_t>( c ) );
+			}
 		}
+		band.endPrim = static_cast<int>( g_primSources.size() );
 	}
-	ListPrims( 1 );
+	openq4::transparency::detail::EnsureSize( g_primPositions, g_primSources.size() );
 }
 
 static void AccumulateBandStats( const openq4::transparency::BatchStats_t &bs, transparencyFrameStats_t &st ) {
@@ -1295,56 +1235,40 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 	float worldViewProj[16];
 	myGlMultMatrix( viewDef->worldSpace.modelViewMatrix, viewDef->projectionMatrix, worldViewProj );
 
-	if ( mainView && g_captureRequested && anyBandToProcess ) {
+	if ( !anyBandToProcess ) {
+		viewStats.passthroughSurfs = viewStats.totalTranslucentSurfs;
+		if ( mainView ) {
+			RecordViewStats( startUs, viewStats );
+		}
+		return;
+	}
+
+	// Read and project the primitives.
+	const engineParallelFor_t parallelExec = { R_TransparencyBatch_ParallelAllowed() };
+	ListViewPrims( batchingEnabled, smokeActive );
+	const PrimitiveSet_t prims = { g_primPositions.data(), g_primAttributes.data(), static_cast<int>( g_primSources.size() ) };
+	if ( BeginTransparencyView( viewDef->worldSpace.modelViewMatrix, worldViewProj, cfg, prims.count, g_batchWorkspace ) ) {
+		auto gatherAndProject = [&prims]( int begin, int end ) {
+			GatherPrims( begin, end );
+			ProjectTransparencyPrims( prims, begin, end, g_batchWorkspace );
+		};
+		if ( prims.count >= TRANSPARENCY_PARALLEL_PRIMS ) {
+			parallelExec( prims.count, gatherAndProject );
+		} else {
+			gatherAndProject( 0, prims.count );
+		}
+	}
+	if ( mainView && g_captureRequested ) {
 		g_captureRequested = false;
-		ListViewPrims( batchingEnabled, smokeActive );
-		GatherPrims( 0, static_cast<int>( g_primSources.size() ) );
 		WriteCapture( viewDef, worldViewProj, cfg );
 	}
 
-	// Decide whether to cap. Without batching, a view that is not capped keeps
-	// its surfaces exactly as they are.
+	// Decide whether to cap. A view that is not capped is still sorted, because
+	// going back to the classic draw order would show.
 	int capExtraLayers = overdrawCapEnabled ? 0 : -1;
-	TransparencyCapGovernor_t *stepGovernor = NULL;
-	bool leaveAlone = !anyBandToProcess;
-	if ( !leaveAlone && overdrawCapEnabled && r_transparencyCapSkip.GetBool() && overlay == NULL ) {
+	if ( overdrawCapEnabled && r_transparencyCapSkip.GetBool() && overlay == NULL ) {
 		viewGovernor_t *slot = mainView ? &FindViewGovernor( viewDef ) : g_mainGovernor;
-		if ( mainView ) {
-			// The second eye and all subviews do what the first main view of the
-			// frame does: only a view that is drawn every frame can fade the cap.
-			if ( slot->lastFrame != tr.frameCount ) {
-				stepGovernor = &slot->governor;
-			}
-			slot->lastFrame = tr.frameCount;
-			g_mainGovernor = slot;
-		}
-		const bool capping = slot != NULL && slot->lastFrame == tr.frameCount && slot->governor.capping;
-		capExtraLayers = capping ? slot->governor.extraLayers : -1;
-		if ( !batchingEnabled && !capping ) {
-			leaveAlone = stepGovernor == NULL || tr.frameCount < slot->retryFrame
-				|| !SampledCapSaving( viewDef, worldViewProj, cfg, viewStats );
-		}
-	}
-
-	const engineParallelFor_t parallelExec = { !leaveAlone && R_TransparencyBatch_ParallelAllowed() };
-	PrimitiveSet_t prims = {};
-	if ( !leaveAlone ) {
-		ListViewPrims( batchingEnabled, smokeActive );
-		prims.positions = g_primPositions.data();
-		prims.attributes = g_primAttributes.data();
-		prims.count = static_cast<int>( g_primSources.size() );
-		if ( BeginTransparencyView( viewDef->worldSpace.modelViewMatrix, worldViewProj, cfg, prims.count, g_batchWorkspace ) ) {
-			auto gatherAndProject = [&prims]( int begin, int end ) {
-				GatherPrims( begin, end );
-				ProjectTransparencyPrims( prims, begin, end, g_batchWorkspace );
-			};
-			if ( prims.count >= TRANSPARENCY_PARALLEL_PRIMS ) {
-				parallelExec( prims.count, gatherAndProject );
-			} else {
-				gatherAndProject( 0, prims.count );
-			}
-		}
-		if ( stepGovernor != NULL ) {
+		if ( mainView && slot->lastFrame != tr.frameCount ) {
 			CapEstimate_t estimate;
 			estimate.Clear();
 			for ( size_t b = 0; b < g_viewBands.size(); ++b ) {
@@ -1354,24 +1278,21 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 			}
 			viewStats.estimatedPeakLayers = estimate.peakLayers;
 			viewStats.estimatedSavedNs = estimate.savedAreaPx * GpuNanosecondsPerPixel();
-			viewStats.estimatedCostNs = EstimateCapCostNs( estimate, cfg.enableBatching );
-			capExtraLayers = StepTransparencyCapGovernor( *stepGovernor, estimate, cfg,
+			viewStats.estimatedCostNs = EstimateCapCostNs( estimate );
+			capExtraLayers = StepTransparencyCapGovernor( slot->governor, estimate, cfg,
 				viewStats.estimatedSavedNs, viewStats.estimatedCostNs );
-			if ( !stepGovernor->capping ) {
-				g_mainGovernor->retryFrame = tr.frameCount + TRANSPARENCY_GOVERNOR_RETRY_FRAMES;
-				leaveAlone = !batchingEnabled;
+			slot->lastFrame = tr.frameCount;
+			g_mainGovernor = slot;
+		} else {
+			// The second eye and all subviews do what the first main view of the
+			// frame does: only a view that is drawn every frame can fade the cap.
+			const bool capping = slot != NULL && slot->lastFrame == tr.frameCount && slot->governor.capping;
+			capExtraLayers = capping ? slot->governor.extraLayers : -1;
+			if ( mainView ) {
+				g_mainGovernor = slot;
 			}
 		}
 	}
-	if ( leaveAlone ) {
-		viewStats.passthroughSurfs = viewStats.totalTranslucentSurfs;
-		if ( mainView ) {
-			RecordViewStats( startUs, viewStats );
-		}
-		return;
-	}
-	viewStats.inputPrims = 0;
-	viewStats.uncappedScreenPixels = viewStats.emittedScreenPixels = 0.0;
 	viewStats.capRan = capExtraLayers >= 0;
 	viewStats.extraLayers = Max( capExtraLayers, 0 );
 
