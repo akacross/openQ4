@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "tr_local.h"
 #include "Model_local.h"
 #include "ShadowMapClassification.h"
+#include "FrontEndPrep.h"
 #include "../sound/sound.h"
 #include <atomic>
 #include <vector>
@@ -3916,11 +3917,16 @@ void R_AddDrawSurf( const srfTriangles_t *tri, const viewEntity_t *space, const 
 	drawSurf->shaderRegisters = R_SetupDrawSurfShaderRegisters( space, renderEntity, shader );
 	drawSurf->area = tr.viewDef->skipDrawSurfAreaResolve ? R_FallbackDrawSurfArea( space ) : R_ResolveDrawSurfArea( tri, space );
 
-	R_FinalizeDrawSurf( drawSurf );
+	const bool geometryPending = R_PendingSurfaces_Active() && R_DeformCanBuildParallel( drawSurf );
+	if ( geometryPending ) {
+		R_PendingSurfaces_AddDeform( drawSurf );
+	} else {
+		R_FinalizeDrawSurf( drawSurf );
+	}
 
 	// A material deform replaces geo with new frame geometry; only the posed
 	// surface itself matches its captured previous positions.
-	if ( drawSurf->geo == tri ) {
+	if ( !geometryPending && drawSurf->geo == tri ) {
 		drawSurf->previousPositionCache = R_TemporalPresentation_PreviousPositionCache( drawSurf );
 	}
 
@@ -5439,6 +5445,28 @@ static void R_PrewarmDynamicMD5ModelsParallel( viewEntity_t **sortedEntities, in
 	}
 	if ( numMeshWork >= 4 && totalSkinVerts >= 4096 ) {
 		R_RenderThread_SyncFrontEnd( "frame memory" );
+		if ( R_FrontEndPrep_StageEnabled( FRONTEND_PREP_INTERACTIONS ) ) {
+			// Interactions prepared on workers read face planes, which the walk
+			// would derive when it lights the surface. Only the memory for them
+			// has to come from here.
+			for ( int e = 0; e < numPrep; ++e ) {
+				const md5ParallelEntityPrep_t &entry = prepEntities[e];
+				if ( !R_EntityHasViewInteractions( entry.def ) ) {
+					continue;
+				}
+				for ( int wi = entry.firstMeshWork; wi < entry.firstMeshWork + entry.numMeshWork; ++wi ) {
+					srfTriangles_t *tri = meshWork[wi].tri;
+					if ( tri->numIndexes <= 0 || !R_SurfaceWantsInteractionFacePlanes( entry.def,
+							R_RemapShaderBySkin( meshWork[wi].shader, entry.def->parms.customSkin, entry.def->parms.customShader ) ) ) {
+						continue;
+					}
+					if ( tri->facePlanes == NULL ) {
+						R_AllocStaticTriSurfPlanes( tri, tri->numIndexes );
+					}
+					meshWork[wi].deriveFacePlanes = true;
+				}
+			}
+		}
 		common->RunFrameParallelForNamed( numMeshWork, R_ParallelMd5SkinJob, meshWork.Ptr(), 2, JOB_LANE_FOREGROUND, "MD5Skin", JOB_TRACE_CAT_RENDER );
 	} else if ( numMeshWork > 0 ) {
 		R_RenderThread_SyncFrontEnd( "frame memory" );
@@ -5696,6 +5724,18 @@ void R_AddModelSurfaces( void ) {
 		}
 	}
 
+	// Pass 4 (REN-31): work the walk below would do for the lights of these
+	// entities. It takes what still holds when it gets there.
+	struct surfaceWalkScope_t {
+		~surfaceWalkScope_t() {
+			// an error may have left the walk
+			R_PendingSurfaces_Abandon();
+			R_FinishViewInteractions();
+		}
+	} surfaceWalkScope;
+	R_PrepareViewInteractions( sortedEntities, scissorsAlreadyComputed ? static_cast<int>( numViewEntities ) : 0 );
+	R_PendingSurfaces_Begin();
+
 	for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
 		viewEntity_t *vEntity = sortedEntities[i];
 
@@ -5761,6 +5801,8 @@ void R_AddModelSurfaces( void ) {
 			inter->AddActiveInteraction();
 		}
 	}
+
+	R_PendingSurfaces_End();
 }
 
 /*

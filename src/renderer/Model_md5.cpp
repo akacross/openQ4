@@ -1752,6 +1752,11 @@ void idMD5Mesh::SkinPreparedSurface( md5MeshSkinWork_t &work ) const {
 		R_DeriveTangents( tri, false );
 	}
 
+	if ( work.deriveFacePlanes && !tri->facePlanesCalculated
+			&& ( tri->tangentsCalculated || work.gpuSkinningContractAttached ) ) {
+		R_DeriveFacePlanes( tri );
+	}
+
 	if ( work.backTri != NULL ) {
 		srfTriangles_t *backTri = work.backTri;
 		backTri->bounds = tri->bounds;
@@ -3061,6 +3066,8 @@ bool idRenderModelMD5::PrepareParallelSurfaces( const struct renderEntity_s *ent
 			work.entJoints = entJoints;
 			work.tri = frontTri;
 			work.backTri = backTri;
+			work.shader = mesh->shader;
+			work.deriveFacePlanes = false;
 			work.calculateTangents = true;
 			work.gpuSkinningContractAttached = gpuContractAttached;
 			work.useNewSkinning = useNewSkinning;

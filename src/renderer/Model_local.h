@@ -271,6 +271,8 @@ struct md5MeshSkinWork_t {
 	const idJointMat *			entJoints;
 	srfTriangles_t *			tri;
 	srfTriangles_t *			backTri;
+	const idMaterial *			shader;					// before any skin
+	bool						deriveFacePlanes;		// into planes tri already owns
 	bool						calculateTangents;
 	bool						gpuSkinningContractAttached;
 	bool						useNewSkinning;

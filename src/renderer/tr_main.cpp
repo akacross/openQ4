@@ -31,6 +31,7 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "tr_local.h"
 #include "FrameMemoryArena.h"
+#include "FrontEndPrep.h"
 #include "EmissiveFillLights.h"
 #include "OcclusionCulling.h"
 #include "TransparencyBatch.h"
@@ -353,6 +354,7 @@ void R_ShutdownFrameData( void ) {
 	R_RenderThread_Sync( "frame shutdown" );
 	R_ClearRetainedSnapshotStreams();
 	R_FreeDeferredFrameSurfaces();
+	R_FrontEndPrep_Shutdown();
 	frameData = NULL;
 	R_SetBackEndFrameData( NULL );
 	for ( int i = 0; i < 2; ++i ) {
@@ -1760,6 +1762,7 @@ void R_RenderView( viewDef_t *parms ) {
 
 	// sort all the ambient surfaces for translucency ordering
 	R_SortDrawSurfs();
+	R_FrontEndPrep_PrintViewDigest( tr.viewDef );
 	if ( R_TransparencyBatch_Active( tr.viewDef ) ) {
 		R_TransparencyBatch_ProcessView( tr.viewDef );
 	}

@@ -186,6 +186,18 @@ public:
 	// calls R_LinkLightSurf() for each one
 	void					AddActiveInteraction( void );
 
+	// Parallel preparation (FrontEndPrep.h). Gather fills in what a worker is to
+	// work out for this view, or returns false for nothing; Run does it, reading
+	// the interaction only.
+	bool					GatherPreparation( const struct interactionPrepEntity_s &entity, struct interactionPrep_s &prep ) const;
+	void					RunPreparation( struct interactionPrep_s &prep, struct interactionScratch_s &scratch ) const;
+	void					SetPreparation( int wave, int index ) { preparedWave = wave; preparedIndex = index; }
+	bool					HasDeferredLightTris( void ) const { return numDeferredLightTris > 0; }
+	bool					ModelReplaced( void ) const { return entityDef->dynamicModelFrameCount != dynamicModelFrameCount; }
+
+	// the geometry the preparation was made from has been replaced
+	void					ForgetPreparation( void ) { preparedWave = 0; }
+
 private:
 	enum {
 		FRUSTUM_UNINITIALIZED,
@@ -198,9 +210,16 @@ private:
 
 	int						dynamicModelFrameCount;	// so we can tell if a callback model animated
 
+	int						numDeferredLightTris;	// surfaces still at LIGHT_TRIS_DEFERRED
+	int						preparedWave;			// 0 = nothing prepared
+	int						preparedIndex;
+
 private:
 	// actually create the interaction
 	void					CreateInteraction( const idRenderModel *model );
+
+	// this view's preparation if there is one and its inputs still hold
+	const struct interactionPrep_s *Preparation( void ) const;
 
 	// unlink from entity and light lists
 	void					Unlink( void );

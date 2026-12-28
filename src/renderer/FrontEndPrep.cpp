@@ -1,0 +1,474 @@
+/*
+===========================================================================
+
+openQ4 parallel front-end geometry preparation (REN-31)
+
+Copyright (C) 2026 openQ4 contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+===========================================================================
+*/
+
+#include "tr_local.h"
+#include "Model_local.h"
+#include "FrontEndPrep.h"
+#include "FrameMemoryArena.h"
+#include "ClassicDeformDomain.h"
+#include "TemporalPresentation.h"
+#include "../framework/ParallelBatchPlan.h"
+
+#include <atomic>
+#include <chrono>
+
+idCVar r_parallelFrontEndStages( "r_parallelFrontEndStages", "3", CVAR_RENDERER | CVAR_INTEGER,
+	"front-end geometry prepared on foreground jobs while r_parallelFrontEnd is on: 1 = light interactions, 2 = material deforms and decals (bits add up)", 0, 3, idCmdSystem::ArgCompletion_Integer<0,3> );
+idCVar r_parallelFrontEndMinCost( "r_parallelFrontEndMinCost", "120", CVAR_RENDERER | CVAR_INTEGER,
+	"estimated microseconds of front-end geometry work below which one thread does it; 0 = always share it", 0, 100000 );
+idCVar r_parallelFrontEndVerify( "r_parallelFrontEndVerify", "0", CVAR_RENDERER | CVAR_BOOL,
+	"work out every shared light-interaction result again on the main thread and count differences (rendererFrontEndPrepStatus)" );
+
+idCVar r_showFrontEndDigest( "r_showFrontEndDigest", "0", CVAR_RENDERER | CVAR_BOOL,
+	"print a hash of every view's draw lists and of the front end's counters, for comparing two runs" );
+
+// A batch worth less than this costs more to hand over than to run.
+static const int FRONTEND_PREP_BATCH_NANOSECONDS = 20000;
+static const int FRONTEND_PREP_MAX_BATCHES = 96;
+
+static const char * const frontEndPrepStageNames[FRONTEND_PREP_STAGE_COUNT] = { "interactions", "surfaces" };
+static const char * const frontEndPrepJobNames[FRONTEND_PREP_STAGE_COUNT] = { "InterPrep", "SurfPrep" };
+
+typedef struct {
+	int64		waves;
+	int64		batches;
+	int64		items;
+	int64		keptSerial;			// waves too small to share
+	int64		used;
+	int64		verified;
+	int64		mismatched;
+	int64		estimated;			// nanoseconds from here on
+	int64		wall;
+	int64		mainThread;
+} frontEndPrepStats_t;
+
+static frontEndPrepStats_t frontEndPrepStats[FRONTEND_PREP_STAGE_COUNT];
+static std::atomic<int64> frontEndPrepBusy[FRONTEND_PREP_STAGE_COUNT];
+
+uint64 R_FrontEndPrep_Nanoseconds( void ) {
+	return static_cast<uint64>( std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::steady_clock::now().time_since_epoch() ).count() );
+}
+
+/*
+===============
+R_FrontEndPrep_StageEnabled
+===============
+*/
+bool R_FrontEndPrep_StageEnabled( frontEndPrepStage_t stage ) {
+	return ( r_parallelFrontEndStages.GetInteger() & ( 1 << stage ) ) != 0 && R_ParallelFrontEndEnabled();
+}
+
+typedef struct {
+	frontEndPrepStage_t				stage;
+	frontEndPrepFunc_t				func;
+	void *							data;
+	const openq4::parallelBatch_t *	batches;
+} frontEndPrepWave_t;
+
+static void R_FrontEndPrep_BatchJob( const idFrameJobContext &ctx ) {
+	idScopedFrameAllocWorker workerAlloc( ctx.workerIndex );
+	const frontEndPrepWave_t *wave = static_cast<const frontEndPrepWave_t *>( ctx.data );
+	const uint64 start = R_FrontEndPrep_Nanoseconds();
+	for ( int b = ctx.rangeStart; b < ctx.rangeEnd; ++b ) {
+		const openq4::parallelBatch_t &batch = wave->batches[b];
+		for ( int i = 0; i < batch.count; ++i ) {
+			wave->func( wave->data, batch.first + i, static_cast<int>( ctx.workerIndex ) );
+		}
+	}
+	frontEndPrepBusy[wave->stage].fetch_add( static_cast<int64>( R_FrontEndPrep_Nanoseconds() - start ), std::memory_order_relaxed );
+}
+
+/*
+===============
+R_FrontEndPrep_Run
+===============
+*/
+bool R_FrontEndPrep_Run( frontEndPrepStage_t stage, const int *costs, int numItems, frontEndPrepFunc_t func, void *data ) {
+	if ( numItems <= 0 || !R_FrontEndPrep_StageEnabled( stage ) ) {
+		return false;
+	}
+
+	frontEndPrepStats_t &stats = frontEndPrepStats[stage];
+	int64 total = 0;
+	for ( int i = 0; i < numItems; ++i ) {
+		total += costs[i];
+	}
+	const int minCost = r_parallelFrontEndMinCost.GetInteger();
+	if ( total < static_cast<int64>( minCost ) * 1000 ) {
+		stats.keptSerial++;
+		return false;
+	}
+
+	openq4::parallelBatch_t batches[FRONTEND_PREP_MAX_BATCHES];
+	const int maxBatches = openq4::ParallelBatch_MaxForWorkers(
+		common->GetParallelWorkerCountForLane( JOB_LANE_FOREGROUND ), FRONTEND_PREP_MAX_BATCHES );
+	const int numBatches = openq4::ParallelBatch_Plan( numItems, [costs]( int i ) { return costs[i]; },
+		minCost > 0 ? FRONTEND_PREP_BATCH_NANOSECONDS : 1, maxBatches, batches );
+	if ( numBatches < 2 && minCost > 0 ) {
+		stats.keptSerial++;
+		return false;
+	}
+
+	frontEndPrepWave_t wave;
+	wave.stage = stage;
+	wave.func = func;
+	wave.data = data;
+	wave.batches = batches;
+
+	R_RenderThread_SyncFrontEnd( "frame memory" );
+	const uint64 start = R_FrontEndPrep_Nanoseconds();
+	common->RunFrameParallelForNamed( numBatches, R_FrontEndPrep_BatchJob, &wave, 1, JOB_LANE_FOREGROUND,
+		frontEndPrepJobNames[stage], JOB_TRACE_CAT_RENDER );
+	stats.wall += static_cast<int64>( R_FrontEndPrep_Nanoseconds() - start );
+	stats.waves++;
+	stats.batches += numBatches;
+	stats.items += numItems;
+	stats.estimated += total;
+	return true;
+}
+
+void R_FrontEndPrep_CountUsed( frontEndPrepStage_t stage, int used ) {
+	frontEndPrepStats[stage].used += used;
+}
+
+void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same ) {
+	frontEndPrepStats[stage].verified++;
+	if ( !same ) {
+		frontEndPrepStats[stage].mismatched++;
+	}
+}
+
+void R_FrontEndPrep_AddMainThreadTime( frontEndPrepStage_t stage, uint64 nanoseconds ) {
+	frontEndPrepStats[stage].mainThread += static_cast<int64>( nanoseconds );
+}
+
+/*
+===============
+R_FrontEndPrepStatus_f
+===============
+*/
+void R_FrontEndPrepStatus_f( const idCmdArgs &args ) {
+	for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
+		const frontEndPrepStats_t &stats = frontEndPrepStats[i];
+		common->Printf( "frontEndPrep %s: waves=%lld batches=%lld items=%lld used=%lld keptSerial=%lld verified=%lld mismatched=%lld "
+			"estimatedUs=%lld busyUs=%lld wallUs=%lld mainUs=%lld\n",
+			frontEndPrepStageNames[i],
+			static_cast<long long>( stats.waves ), static_cast<long long>( stats.batches ),
+			static_cast<long long>( stats.items ), static_cast<long long>( stats.used ),
+			static_cast<long long>( stats.keptSerial ), static_cast<long long>( stats.verified ),
+			static_cast<long long>( stats.mismatched ), static_cast<long long>( stats.estimated / 1000 ),
+			static_cast<long long>( frontEndPrepBusy[i].load( std::memory_order_relaxed ) / 1000 ),
+			static_cast<long long>( stats.wall / 1000 ), static_cast<long long>( stats.mainThread / 1000 ) );
+	}
+	if ( args.Argc() > 1 && idStr::Icmp( args.Argv( 1 ), "reset" ) == 0 ) {
+		memset( frontEndPrepStats, 0, sizeof( frontEndPrepStats ) );
+		for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
+			frontEndPrepBusy[i].store( 0, std::memory_order_relaxed );
+		}
+	}
+}
+
+/*
+===============================================================================
+
+	Deforms and decals
+
+===============================================================================
+*/
+
+typedef struct {
+	drawSurf_t *			drawSurf;
+	const srfTriangles_t *	source;			// the surface's geometry when it was added
+	idRenderModelDecal *	decal;			// NULL = a material deform
+	decalDrawPayload_t *	payload;
+	deformGeo_t				deform;
+} pendingSurface_t;
+
+static idList<pendingSurface_t>	pendingSurfaces;
+static idList<int>				pendingCosts;
+static bool						pendingSurfacesActive = false;
+
+void R_PendingSurfaces_Begin( void ) {
+	pendingSurfaces.SetGranularity( 64 );
+	pendingSurfaces.SetNum( 0, false );
+	pendingCosts.SetGranularity( 64 );
+	pendingCosts.SetNum( 0, false );
+	pendingSurfacesActive = true;
+}
+
+void R_PendingSurfaces_Abandon( void ) {
+	pendingSurfacesActive = false;
+	pendingSurfaces.SetNum( 0, false );
+	pendingCosts.SetNum( 0, false );
+}
+
+bool R_PendingSurfaces_Active( void ) {
+	return pendingSurfacesActive;
+}
+
+static pendingSurface_t &R_PendingSurfaces_Alloc( drawSurf_t *drawSurf, int cost ) {
+	pendingSurface_t &pending = pendingSurfaces.Alloc();
+	memset( &pending, 0, sizeof( pending ) );
+	pending.drawSurf = drawSurf;
+	pending.source = drawSurf->geo;
+	pendingCosts.Append( cost );
+	return pending;
+}
+
+void R_PendingSurfaces_AddDeform( drawSurf_t *drawSurf ) {
+	R_PendingSurfaces_Alloc( drawSurf, 300 + drawSurf->geo->numVerts * 12 );
+}
+
+void R_PendingSurfaces_AddDecal( drawSurf_t *drawSurf, idRenderModelDecal *decal, decalDrawPayload_t *payload ) {
+	pendingSurface_t &pending = R_PendingSurfaces_Alloc( drawSurf,
+		600 + payload->tri->numVerts * ( 10 + 20 * payload->numStages ) );
+	pending.decal = decal;
+	pending.payload = payload;
+}
+
+static void R_PendingSurfaces_Build( void *data, int item, int /*workerSlot*/ ) {
+	pendingSurface_t &pending = static_cast<pendingSurface_t *>( data )[item];
+	if ( pending.decal != NULL ) {
+		pending.decal->BuildDrawPayload( *pending.payload );
+	} else {
+		R_BuildDeformGeo( pending.drawSurf, pending.deform );
+	}
+}
+
+/*
+===============
+R_RemoveDrawSurf
+
+Takes a surface back out of the view, leaving the others in their order.
+===============
+*/
+static void R_RemoveDrawSurf( const drawSurf_t *drawSurf ) {
+	viewDef_t *view = tr.viewDef;
+	int kept = 0;
+	for ( int i = 0; i < view->numDrawSurfs; ++i ) {
+		if ( view->drawSurfs[i] != drawSurf ) {
+			view->drawSurfs[kept++] = view->drawSurfs[i];
+		}
+	}
+	view->numDrawSurfs = kept;
+}
+
+/*
+===============
+R_PendingSurfaces_End
+===============
+*/
+void R_PendingSurfaces_End( void ) {
+	pendingSurfacesActive = false;
+	const int numPending = pendingSurfaces.Num();
+	if ( numPending == 0 ) {
+		return;
+	}
+
+	const bool built = R_FrontEndPrep_Run( FRONTEND_PREP_SURFACES, pendingCosts.Ptr(), numPending,
+		R_PendingSurfaces_Build, pendingSurfaces.Ptr() );
+	if ( built ) {
+		R_FlushParallelTangentIndexCount();
+		R_FrontEndPrep_CountUsed( FRONTEND_PREP_SURFACES, numPending );
+	}
+
+	// In the order the surfaces were added, which is the order the vertex
+	// cache would have seen them in.
+	for ( int i = 0; i < numPending; ++i ) {
+		pendingSurface_t &pending = pendingSurfaces[i];
+		drawSurf_t *drawSurf = pending.drawSurf;
+
+		if ( pending.decal != NULL ) {
+			if ( !built ) {
+				pending.decal->BuildDrawPayload( *pending.payload );
+			}
+			if ( !idRenderModelDecal::PublishDrawPayload( *pending.payload ) ) {
+				R_RemoveDrawSurf( drawSurf );
+				continue;
+			}
+			idRenderModelDecal::SetDrawPayloadColors( drawSurf, *pending.payload );
+		} else {
+			if ( !built || pending.deform.result == DEFORM_SERIAL ) {
+				R_BuildDeformGeo( drawSurf, pending.deform );
+			}
+			R_ClassicDeformDomain_BeginDrawSurf( drawSurf );
+			R_PublishDeformGeo( drawSurf, pending.deform );
+			R_ClassicDeformDomain_EndDrawSurf( drawSurf );
+		}
+
+		if ( drawSurf->geo == pending.source ) {
+			drawSurf->previousPositionCache = R_TemporalPresentation_PreviousPositionCache( drawSurf );
+		}
+	}
+	pendingSurfaces.SetNum( 0, false );
+	pendingCosts.SetNum( 0, false );
+}
+
+/*
+===============================================================================
+
+	View digest
+
+===============================================================================
+*/
+
+typedef struct {
+	uint64		hash;
+	int			surfs;
+	int64		indexes;
+} frontEndDigest_t;
+
+static void R_Digest_Bytes( uint64 &hash, const void *data, size_t size ) {
+	const byte *bytes = static_cast<const byte *>( data );
+	for ( size_t i = 0; i < size; ++i ) {
+		hash = ( hash ^ bytes[i] ) * 1099511628211ULL;
+	}
+}
+
+static void R_Digest_Int( uint64 &hash, int value ) {
+	R_Digest_Bytes( hash, &value, sizeof( value ) );
+}
+
+static void R_Digest_Tris( uint64 &hash, const srfTriangles_t *tri ) {
+	if ( tri == NULL ) {
+		R_Digest_Int( hash, -1 );
+		return;
+	}
+	R_Digest_Int( hash, tri->numVerts );
+	R_Digest_Int( hash, tri->numIndexes );
+	R_Digest_Int( hash, tri->numShadowIndexesNoCaps );
+	R_Digest_Int( hash, tri->numShadowIndexesNoFrontCaps );
+	R_Digest_Int( hash, tri->shadowCapPlaneBits );
+	R_Digest_Bytes( hash, &tri->bounds, sizeof( tri->bounds ) );
+	if ( tri->indexes != NULL ) {
+		R_Digest_Bytes( hash, tri->indexes, tri->numIndexes * sizeof( tri->indexes[0] ) );
+	}
+	if ( tri->verts != NULL ) {
+		for ( int i = 0; i < tri->numVerts; ++i ) {
+			const idDrawVert &vert = tri->verts[i];
+			R_Digest_Bytes( hash, &vert.xyz, sizeof( vert.xyz ) );
+			R_Digest_Bytes( hash, vert.color, sizeof( vert.color ) );
+			R_Digest_Bytes( hash, &vert.st, sizeof( vert.st ) );
+			if ( tri->tangentsCalculated ) {
+				R_Digest_Bytes( hash, &vert.normal, sizeof( vert.normal ) );
+				R_Digest_Bytes( hash, vert.tangents, sizeof( vert.tangents ) );
+			}
+		}
+	}
+}
+
+static void R_Digest_Surf( frontEndDigest_t &digest, const drawSurf_t *surf ) {
+	uint64 &hash = digest.hash;
+	digest.surfs++;
+	R_Digest_Bytes( hash, &surf->scissorRect, sizeof( surf->scissorRect ) );
+	R_Digest_Int( hash, surf->dsFlags );
+	R_Digest_Tris( hash, surf->geo );
+	if ( surf->geo != NULL ) {
+		digest.indexes += surf->geo->numIndexes;
+	}
+	if ( surf->pbrLightGeo != NULL ) {
+		R_Digest_Tris( hash, surf->pbrLightGeo );
+	}
+	if ( surf->space != NULL ) {
+		R_Digest_Int( hash, surf->space->entityDef != NULL ? surf->space->entityDef->index : -1 );
+		R_Digest_Bytes( hash, surf->space->modelMatrix, sizeof( surf->space->modelMatrix ) );
+		R_Digest_Bytes( hash, &surf->space->scissorRect, sizeof( surf->space->scissorRect ) );
+	}
+	if ( surf->material != NULL ) {
+		R_Digest_Bytes( hash, &surf->sort, sizeof( surf->sort ) );
+		R_Digest_Bytes( hash, surf->material->GetName(), strlen( surf->material->GetName() ) );
+		if ( surf->shaderRegisters != NULL ) {
+			R_Digest_Bytes( hash, surf->shaderRegisters, surf->material->GetNumRegisters() * sizeof( surf->shaderRegisters[0] ) );
+		}
+	}
+}
+
+static void R_Digest_Chain( frontEndDigest_t &digest, const drawSurf_t *surf ) {
+	for ( ; surf != NULL; surf = surf->nextOnLight ) {
+		R_Digest_Surf( digest, surf );
+	}
+	R_Digest_Int( digest.hash, digest.surfs );
+}
+
+/*
+===============
+R_FrontEndPrep_PrintViewDigest
+===============
+*/
+void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
+	if ( !r_showFrontEndDigest.GetBool() || viewDef == NULL ) {
+		return;
+	}
+
+	static const uint64 seed = 14695981039346656037ULL;
+	frontEndDigest_t ambient = { seed, 0, 0 };
+	for ( int i = 0; i < viewDef->numDrawSurfs; ++i ) {
+		R_Digest_Surf( ambient, viewDef->drawSurfs[i] );
+	}
+
+	frontEndDigest_t lit = { seed, 0, 0 };
+	frontEndDigest_t shadows = { seed, 0, 0 };
+	int numLights = 0;
+	for ( const viewLight_t *light = viewDef->viewLights; light != NULL; light = light->next ) {
+		numLights++;
+		R_Digest_Int( lit.hash, light->lightDef != NULL ? light->lightDef->index : -1 );
+		R_Digest_Bytes( lit.hash, &light->scissorRect, sizeof( light->scissorRect ) );
+		R_Digest_Chain( lit, light->globalInteractions );
+		R_Digest_Chain( lit, light->localInteractions );
+		R_Digest_Chain( lit, light->translucentInteractions );
+		R_Digest_Chain( shadows, light->globalShadows );
+		R_Digest_Chain( shadows, light->localShadows );
+		R_Digest_Chain( shadows, light->globalShadowMapStencilSupplements );
+		R_Digest_Chain( shadows, light->localShadowMapStencilSupplements );
+		R_Digest_Chain( shadows, light->globalShadowMapCasters );
+		R_Digest_Chain( shadows, light->localShadowMapCasters );
+		R_Digest_Chain( shadows, light->globalShadowMapDynamicCasters );
+		R_Digest_Chain( shadows, light->localShadowMapDynamicCasters );
+		R_Digest_Chain( shadows, light->globalTranslucentShadowMapCasters );
+		R_Digest_Chain( shadows, light->localTranslucentShadowMapCasters );
+	}
+
+	// The heap counts are printed apart: a front end that allocates more often
+	// may still draw the same.
+	performanceCounters_t counters = tr.pc;
+	counters.frontEndMsec = 0;
+	counters.c_alloc = 0;
+	counters.c_free = 0;
+	uint64 counterHash = seed;
+	R_Digest_Bytes( counterHash, &counters, sizeof( counters ) );
+
+	common->Printf( "FRONTEND_DIGEST time=%d subview=%d ambient=%d/%lld:%016llx lights=%d lit=%d/%lld:%016llx shadows=%d/%lld:%016llx "
+		"counters=%016llx created=%d lightTris=%d volumes=%d md5=%d tangents=%d decals=%d entities=%d alloc=%d free=%d\n",
+		viewDef->renderView.time, viewDef->isSubview ? 1 : 0,
+		ambient.surfs, static_cast<long long>( ambient.indexes ), static_cast<unsigned long long>( ambient.hash ), numLights,
+		lit.surfs, static_cast<long long>( lit.indexes ), static_cast<unsigned long long>( lit.hash ),
+		shadows.surfs, static_cast<long long>( shadows.indexes ), static_cast<unsigned long long>( shadows.hash ),
+		static_cast<unsigned long long>( counterHash ),
+		tr.pc.c_createInteractions, tr.pc.c_createLightTris, tr.pc.c_createShadowVolumes, tr.pc.c_generateMd5,
+		tr.pc.c_tangentIndexes / 3, tr.pc.c_numDecalIndexes / 3, tr.pc.c_visibleViewEntities, tr.pc.c_alloc, tr.pc.c_free );
+}
+
+/*
+===============
+R_FrontEndPrep_Shutdown
+===============
+*/
+void R_FrontEndPrep_Shutdown( void ) {
+	R_PendingSurfaces_Abandon();
+	pendingSurfaces.Clear();
+	pendingCosts.Clear();
+	R_FreeInteractionPrepMemory();
+}

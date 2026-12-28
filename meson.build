@@ -1254,6 +1254,22 @@ if get_option('build_native_tests')
     timeout: 30,
   )
 
+  openq4_front_end_prep_test = executable(
+    'openq4-front-end-prep-test',
+    files(
+      'tools/tests/native/FrontEndPrepTest.cpp',
+      'src/framework/ParallelJobSystem.cpp',
+    ),
+    include_directories: root_include_dir,
+    dependencies: dependency('threads', required: true),
+    install: false,
+  )
+  test(
+    'openq4-front-end-prep',
+    openq4_front_end_prep_test,
+    timeout: 30,
+  )
+
   openq4_bse_parallel_emit_test = executable(
     'openq4-bse-parallel-emit-test',
     files('tools/tests/native/BSEParallelEmitTest.cpp'),
