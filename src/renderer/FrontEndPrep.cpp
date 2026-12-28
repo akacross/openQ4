@@ -326,10 +326,14 @@ void R_PendingSurfaces_End( void ) {
 */
 
 typedef struct {
-	uint64		hash;
+	uint64		geometry;		// vertices and indexes
+	uint64		placement;		// entity, transform, scissors
+	uint64		shading;		// material and its registers
 	int			surfs;
 	int64		indexes;
 } frontEndDigest_t;
+
+static const uint64 FRONTEND_DIGEST_SEED = 14695981039346656037ULL;
 
 static void R_Digest_Bytes( uint64 &hash, const void *data, size_t size ) {
 	const byte *bytes = static_cast<const byte *>( data );
@@ -371,26 +375,25 @@ static void R_Digest_Tris( uint64 &hash, const srfTriangles_t *tri ) {
 }
 
 static void R_Digest_Surf( frontEndDigest_t &digest, const drawSurf_t *surf ) {
-	uint64 &hash = digest.hash;
 	digest.surfs++;
-	R_Digest_Bytes( hash, &surf->scissorRect, sizeof( surf->scissorRect ) );
-	R_Digest_Int( hash, surf->dsFlags );
-	R_Digest_Tris( hash, surf->geo );
+	R_Digest_Tris( digest.geometry, surf->geo );
 	if ( surf->geo != NULL ) {
 		digest.indexes += surf->geo->numIndexes;
 	}
 	if ( surf->pbrLightGeo != NULL ) {
-		R_Digest_Tris( hash, surf->pbrLightGeo );
+		R_Digest_Tris( digest.geometry, surf->pbrLightGeo );
 	}
+	R_Digest_Int( digest.placement, surf->dsFlags );
+	R_Digest_Bytes( digest.placement, &surf->scissorRect, sizeof( surf->scissorRect ) );
 	if ( surf->space != NULL ) {
-		R_Digest_Int( hash, surf->space->entityDef != NULL ? surf->space->entityDef->index : -1 );
-		R_Digest_Bytes( hash, surf->space->modelMatrix, sizeof( surf->space->modelMatrix ) );
-		R_Digest_Bytes( hash, &surf->space->scissorRect, sizeof( surf->space->scissorRect ) );
+		R_Digest_Int( digest.placement, surf->space->entityDef != NULL ? surf->space->entityDef->index : -1 );
+		R_Digest_Bytes( digest.placement, surf->space->modelMatrix, sizeof( surf->space->modelMatrix ) );
+		R_Digest_Bytes( digest.placement, &surf->space->scissorRect, sizeof( surf->space->scissorRect ) );
 	}
 	if ( surf->material != NULL ) {
-		R_Digest_Bytes( hash, surf->material->GetName(), strlen( surf->material->GetName() ) );
+		R_Digest_Bytes( digest.shading, surf->material->GetName(), strlen( surf->material->GetName() ) );
 		if ( surf->shaderRegisters != NULL ) {
-			R_Digest_Bytes( hash, surf->shaderRegisters, surf->material->GetNumRegisters() * sizeof( surf->shaderRegisters[0] ) );
+			R_Digest_Bytes( digest.shading, surf->shaderRegisters, surf->material->GetNumRegisters() * sizeof( surf->shaderRegisters[0] ) );
 		}
 	}
 }
@@ -399,7 +402,13 @@ static void R_Digest_Chain( frontEndDigest_t &digest, const drawSurf_t *surf ) {
 	for ( ; surf != NULL; surf = surf->nextOnLight ) {
 		R_Digest_Surf( digest, surf );
 	}
-	R_Digest_Int( digest.hash, digest.surfs );
+	R_Digest_Int( digest.placement, digest.surfs );
+}
+
+static const char *R_Digest_Text( const frontEndDigest_t &digest ) {
+	return va( "%d/%lld:%016llx:%016llx:%016llx", digest.surfs, static_cast<long long>( digest.indexes ),
+		static_cast<unsigned long long>( digest.geometry ), static_cast<unsigned long long>( digest.placement ),
+		static_cast<unsigned long long>( digest.shading ) );
 }
 
 /*
@@ -412,21 +421,26 @@ void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
 		return;
 	}
 
-	static const uint64 seed = 14695981039346656037ULL;
-	frontEndDigest_t ambient = { seed, 0, 0 };
+	const uint64 seed = FRONTEND_DIGEST_SEED;
+	uint64 viewHash = seed;
+	R_Digest_Bytes( viewHash, &viewDef->renderView.vieworg, sizeof( viewDef->renderView.vieworg ) );
+	R_Digest_Bytes( viewHash, &viewDef->renderView.viewaxis, sizeof( viewDef->renderView.viewaxis ) );
+	R_Digest_Bytes( viewHash, viewDef->projectionMatrix, sizeof( viewDef->projectionMatrix ) );
+
+	frontEndDigest_t ambient = { seed, seed, seed, 0, 0 };
 	for ( int i = 0; i < viewDef->numDrawSurfs; ++i ) {
 		R_Digest_Surf( ambient, viewDef->drawSurfs[i] );
 		// light surfaces have none
-		R_Digest_Bytes( ambient.hash, &viewDef->drawSurfs[i]->sort, sizeof( viewDef->drawSurfs[i]->sort ) );
+		R_Digest_Bytes( ambient.shading, &viewDef->drawSurfs[i]->sort, sizeof( viewDef->drawSurfs[i]->sort ) );
 	}
 
-	frontEndDigest_t lit = { seed, 0, 0 };
-	frontEndDigest_t shadows = { seed, 0, 0 };
+	frontEndDigest_t lit = { seed, seed, seed, 0, 0 };
+	frontEndDigest_t shadows = { seed, seed, seed, 0, 0 };
 	int numLights = 0;
 	for ( const viewLight_t *light = viewDef->viewLights; light != NULL; light = light->next ) {
 		numLights++;
-		R_Digest_Int( lit.hash, light->lightDef != NULL ? light->lightDef->index : -1 );
-		R_Digest_Bytes( lit.hash, &light->scissorRect, sizeof( light->scissorRect ) );
+		R_Digest_Int( lit.placement, light->lightDef != NULL ? light->lightDef->index : -1 );
+		R_Digest_Bytes( lit.placement, &light->scissorRect, sizeof( light->scissorRect ) );
 		R_Digest_Chain( lit, light->globalInteractions );
 		R_Digest_Chain( lit, light->localInteractions );
 		R_Digest_Chain( lit, light->translucentInteractions );
@@ -451,12 +465,11 @@ void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
 	uint64 counterHash = seed;
 	R_Digest_Bytes( counterHash, &counters, sizeof( counters ) );
 
-	common->Printf( "FRONTEND_DIGEST time=%d subview=%d ambient=%d/%lld:%016llx lights=%d lit=%d/%lld:%016llx shadows=%d/%lld:%016llx "
+	common->Printf( "FRONTEND_DIGEST time=%d subview=%d view=%016llx ambient=%s lights=%d lit=%s shadows=%s "
 		"counters=%016llx created=%d lightTris=%d volumes=%d md5=%d tangents=%d decals=%d entities=%d alloc=%d free=%d\n",
-		viewDef->renderView.time, viewDef->isSubview ? 1 : 0,
-		ambient.surfs, static_cast<long long>( ambient.indexes ), static_cast<unsigned long long>( ambient.hash ), numLights,
-		lit.surfs, static_cast<long long>( lit.indexes ), static_cast<unsigned long long>( lit.hash ),
-		shadows.surfs, static_cast<long long>( shadows.indexes ), static_cast<unsigned long long>( shadows.hash ),
+		viewDef->renderView.time, viewDef->isSubview ? 1 : 0, static_cast<unsigned long long>( viewHash ),
+		idStr( R_Digest_Text( ambient ) ).c_str(), numLights,
+		idStr( R_Digest_Text( lit ) ).c_str(), idStr( R_Digest_Text( shadows ) ).c_str(),
 		static_cast<unsigned long long>( counterHash ),
 		tr.pc.c_createInteractions, tr.pc.c_createLightTris, tr.pc.c_createShadowVolumes, tr.pc.c_generateMd5,
 		tr.pc.c_tangentIndexes / 3, tr.pc.c_numDecalIndexes / 3, tr.pc.c_visibleViewEntities, tr.pc.c_alloc, tr.pc.c_free );

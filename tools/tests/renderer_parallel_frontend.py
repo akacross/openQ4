@@ -9,10 +9,13 @@ writable files under .tmp/, and checks in each mode:
           and every interaction is made anew for each. The three captures must
           have one SHA-256, and so must the draw lists (r_showFrontEndDigest).
   jobs    Two processes, jobs_enable 0 and jobs_enable 1 with every stage
-          forced on, play the same fixed-step game. Each frame's draw lists,
-          with their geometry and order, and the front end's counters must be
-          the same, and so must the captures. A second jobs_enable 0 process is
-          the control: a frame it does not repeat is not held against the jobs.
+          forced on, play the same fixed-step game and stop its time at the
+          same moments, where every interaction is made anew. The draw lists of
+          those views, with their geometry and order, the front end's counters
+          and the captures must be the same. A second jobs_enable 0 process is
+          the control: a moment it does not repeat is not held against the
+          jobs. Effects draw their random seeds from the wall clock, so no two
+          processes agree on them, and they are off here.
   horde   A dedicated Horde server (mp_horde_smoke.py) and one client. Network
           play cannot be stopped, so the client works out every shared result
           again on the main thread and compares it.
@@ -229,8 +232,11 @@ def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
             failures.append(f"view {index}: no capture from {missing}")
             continue
         hashes = {label: sha256(path) for label, path in shots.items()}
-        sections = {label: digests(text.partition(f"FRONTEND_PASS {index} {label}\n")[2].partition("FRONTEND_PASS")[0]) for label, _ in passes}
-        first = {label: [{k: row[k] for k in ("subview", "ambient", "lights", "lit", "shadows")} for row in rows] for label, rows in sections.items()}
+        sections = {}
+        for label, _ in passes:
+            section = re.search(rf"FRONTEND_PASS {index} {label}\s*\n(.*?)(?=FRONTEND_PASS|\Z)", text, re.S)
+            sections[label] = digests(section.group(1)) if section else []
+        first = {label: [{k: row[k] for k in ("subview", "view", "ambient", "lights", "lit", "shadows")} for row in rows] for label, rows in sections.items()}
         view = {"captures": hashes, "digest": {label: rows[-1] if rows else None for label, rows in sections.items()}}
         report["views"].append(view)
         if hashes["serial"] != hashes["serial2"]:
@@ -246,14 +252,15 @@ def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
 
 def jobs_script(options: argparse.Namespace, settings: tuple[str, ...]) -> tuple[str, list[str], int]:
     map_name, script, views = scene_script(options)
-    script = [*settings, *script, "rendererFrontEndPrepStatus reset", "r_showFrontEndDigest 1"]
+    script = [*settings, *script, "rendererFrontEndPrepStatus reset"]
     shots = 0
     for view in views:
         script += [view] if view else []
         for _ in range(options.shots):
-            script += [f"wait {options.frames}", f"screenshot screenshots/fe_{shots}.tga"]
+            script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", "regenerateWorld", "r_showFrontEndDigest 1", "wait 2",
+                       "r_showFrontEndDigest 0", f"screenshot screenshots/fe_{shots}.tga", "g_stopTime 0"]
             shots += 1
-    return map_name, script + ["wait 1", "r_showFrontEndDigest 0", "rendererFrontEndPrepStatus"], shots
+    return map_name, script + ["wait 1", "rendererFrontEndPrepStatus"], shots
 
 
 def mode_jobs(options: argparse.Namespace) -> tuple[dict, list[str]]:
@@ -262,7 +269,7 @@ def mode_jobs(options: argparse.Namespace) -> tuple[dict, list[str]]:
     for label, enable, settings in (("serial", 0, SERIAL), ("jobs", 1, FORCED), ("control", 0, SERIAL)):
         map_name, script, shots = jobs_script(options, settings)
         game, text, more = run_client(options, options.binary, f"jobs-{tag(options)}-{label}", map_name, script,
-                                      {"jobs_enable": enable})
+                                      {"jobs_enable": enable, "bse_enabled": 0})
         failures += more
         runs[label] = (game, digests(text), text)
     status, more = check_status("jobs", runs["jobs"][2], ("interactions", "surfaces") if options.need_surfaces else ("interactions",))
@@ -383,7 +390,7 @@ def main() -> int:
     parser.add_argument("--no-validation", action="store_true", help="run Vulkan without its validation layer")
     parser.add_argument("--devmap", action="store_true")
     parser.add_argument("--frames", type=int, default=40, help="jobs: frames before each capture")
-    parser.add_argument("--shots", type=int, default=2, help="jobs: captures of each view")
+    parser.add_argument("--shots", type=int, default=3, help="jobs: captures of each view")
     parser.add_argument("--laps", type=int, default=2, help="soak: times through the maps")
     parser.add_argument("--start-wave", type=int, default=12, help="horde: first wave")
     parser.add_argument("--wave-seconds", type=int, default=30)
