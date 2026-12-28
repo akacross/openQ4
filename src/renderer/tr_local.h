@@ -1741,7 +1741,8 @@ const int MODERN_CLASSIC_SHAPE_SHADOW_MAPPED = 64;	// shadow-mapped lights drawn
 const int MODERN_CLASSIC_SHAPE_FOG_BLEND_OVERLAYS = 128;	// defer fog/blend lights after pre-fog overlays and unlit ambient surfaces
 const int MODERN_CLASSIC_SHAPE_BAKED_ORDER_DECALS = 256;	// defer baked light-grid pass after pre-fog modulating decals
 const int MODERN_CLASSIC_SHAPE_CLUSTERED_FORWARD = 512;	// evaluate eligible classic interactions in single-pass clustered forward+
-const int MODERN_CLASSIC_SHAPE_ALL = 1023;
+const int MODERN_CLASSIC_SHAPE_DEPTH_HACK = 1024;	// view weapons and entities that squash or offset their depth
+const int MODERN_CLASSIC_SHAPE_ALL = 2047;
 extern idCVar r_rendererOwnershipCompose;	// REN-02 step 5: compose the aggregate executor with the shared world domains
 extern idCVar r_rendererModernAutoPromote;	// allow gated default modern-visible promotion
 extern idCVar r_rendererPromotionEvidence;	// Phase 8 evidence token required before auto-promotion

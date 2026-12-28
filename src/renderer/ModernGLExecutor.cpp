@@ -5935,7 +5935,7 @@ static bool R_ModernGLExecutor_BindMaterialTextureTable( modernGLExecutorStats_t
 		return false;
 	}
 	GLuint textures[MATERIAL_RESOURCE_TABLE_TEXTURE_ARRAY_CAPACITY];
-	// The table admits only plain 2D images (R_MaterialResourceTable_TextureArrayTableImage),
+	// The table admits only plain 2D images (R_MaterialResourceTable_ImageIsSampler2D),
 	// so the cache can record each unit's 2D binding.
 	GLenum targets[MATERIAL_RESOURCE_TABLE_TEXTURE_ARRAY_CAPACITY];
 	const int clampedCount = Min( textureCount, MATERIAL_RESOURCE_TABLE_TEXTURE_ARRAY_CAPACITY );
@@ -9483,13 +9483,23 @@ static bool R_ModernGLExecutor_SurfaceIsPostFogPass( const drawSurf_t *surf ) {
 	return material->GetSort() >= SS_MEDIUM && material->GetSort() < SS_POST_PROCESS;
 }
 
+// A view weapon squashes its depth into the near half of the range and may
+// carry its own field of view (cl_gunfov); a depth-hacked model only offsets
+// its projection. Every command holds the resulting projection and depth range
+// (R_GetDepthHackProjectionMatrix, R_ModernGLExecutor_ApplyCommandDepthRange),
+// so the depth, corridor and forward passes draw such a surface where ARB2 does.
+static bool R_ModernGLExecutor_DepthHackRolledBack( bool weaponDepthHack, float modelDepthHack ) {
+	return ( weaponDepthHack || modelDepthHack != 0.0f )
+		&& ( r_rendererModernClassicShapes.GetInteger() & MODERN_CLASSIC_SHAPE_DEPTH_HACK ) == 0;
+}
+
 static bool R_ModernGLExecutor_BuildClassicTranslucentCommand( const viewDef_t *root, const drawSurf_t *surface, modernGLSubmitCommand_t &command ) {
 	memset( &command, 0, sizeof( command ) );
 	if ( root == NULL || surface == NULL || surface->material == NULL || surface->space == NULL || surface->geo == NULL ) { return false; }
 	const srfTriangles_t *geo = surface->geo;
 	if ( geo->numVerts <= 0 || geo->numIndexes <= 0 || geo->ambientCache == NULL || geo->ambientCache->vbo == 0 ) { return false; }
 	if ( geo->primBatchMesh != NULL ) { return false; }
-	if ( surface->space->weaponDepthHack || surface->space->modelDepthHack != 0.0f ) { return false; }
+	if ( R_ModernGLExecutor_DepthHackRolledBack( surface->space->weaponDepthHack, surface->space->modelDepthHack ) ) { return false; }
 	const float *m = surface->space->modelViewMatrix;
 	const float det = m[0] * ( m[5] * m[10] - m[6] * m[9] )
 		- m[4] * ( m[1] * m[10] - m[2] * m[9] )
@@ -9503,10 +9513,19 @@ static bool R_ModernGLExecutor_BuildClassicTranslucentCommand( const viewDef_t *
 	command.cullType = surface->material->GetCullType();
 	command.twoSided = ( command.cullType == CT_TWO_SIDED );
 	command.shouldCreateBackSides = surface->material->ShouldCreateBackSides();
+	command.weaponDepthHack = surface->space->weaponDepthHack;
+	command.modelDepthHack = surface->space->modelDepthHack;
 	memcpy( command.modelViewMatrix, surface->space->modelViewMatrix, sizeof( command.modelViewMatrix ) );
-	memcpy( command.projectionMatrix, root->projectionMatrix, sizeof( command.projectionMatrix ) );
-	myGlMultMatrix( surface->space->modelViewMatrix, root->projectionMatrix, command.modelViewProjectionMatrix );
+	R_GetDepthHackProjectionMatrix( root, command.weaponDepthHack, command.modelDepthHack, command.projectionMatrix );
+	myGlMultMatrix( surface->space->modelViewMatrix, command.projectionMatrix, command.modelViewProjectionMatrix );
 	return true;
+}
+
+// Why the corridor has no translucent command for a lit surface.
+static const char *R_ModernGLExecutor_ClassicTranslucentRefusal( const drawSurf_t *surface ) {
+	return surface != NULL && surface->space != NULL
+		&& R_ModernGLExecutor_DepthHackRolledBack( surface->space->weaponDepthHack, surface->space->modelDepthHack )
+		? "rollback-depth-hack" : "translucent-geometry";
 }
 
 static void R_ModernGLExecutor_CollectClassicInteraction( const drawInteraction_t *interaction ) {
@@ -9666,9 +9685,10 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 			R_ModernGLExecutor_ResetClassicCorridorState( false );
 			return;
 		}
-		if ( command.weaponDepthHack || command.modelDepthHack != 0 || command.negativeScale || ( root != NULL && root != command.viewDef ) ) {
+		const bool depthHackRolledBack = R_ModernGLExecutor_DepthHackRolledBack( command.weaponDepthHack, command.modelDepthHack );
+		if ( depthHackRolledBack || command.negativeScale || ( root != NULL && root != command.viewDef ) ) {
 			R_ModernGLExecutor_ClassicDecline( command.negativeScale ? "negative-scale"
-				: ( command.weaponDepthHack || command.modelDepthHack != 0 ) ? "depth-hack" : "second-view", material->materialName );
+				: depthHackRolledBack ? "rollback-depth-hack" : "second-view", material->materialName );
 			R_ModernGLExecutor_ResetClassicCorridorState( false );
 			return;
 		}
@@ -10297,7 +10317,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 				const modernGLSubmitCommand_t *cmd = NULL;
 				if ( isTranslucent ) {
 					if ( !R_ModernGLExecutor_BuildClassicTranslucentCommand( root, surface, translucentCommand ) ) {
-						R_ModernGLExecutor_ClassicDecline( "translucent-geometry", surface->material->GetName() );
+						R_ModernGLExecutor_ClassicDecline( R_ModernGLExecutor_ClassicTranslucentRefusal( surface ), surface->material->GetName() );
 						rg_modernClassicCollectValid = false; streamOk = false; break;
 					}
 					cmd = &translucentCommand;
@@ -10417,7 +10437,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 						continue;
 					}
 					if ( !R_ModernGLExecutor_BuildClassicTranslucentCommand( root, surface, translucentCommand ) ) {
-						R_ModernGLExecutor_ClassicDecline( "translucent-geometry", surface->material->GetName() );
+						R_ModernGLExecutor_ClassicDecline( R_ModernGLExecutor_ClassicTranslucentRefusal( surface ), surface->material->GetName() );
 						rg_modernClassicCollectValid = false;
 						break;
 					}
@@ -10669,7 +10689,7 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 				if ( chain == 2 ) {
 					segment.hasTranslucentReceivers = true;
 					if ( !R_ModernGLExecutor_BuildClassicTranslucentCommand( root, surface, translucentCommand ) ) {
-						R_ModernGLExecutor_ClassicDecline( "translucent-geometry", surface->material->GetName() );
+						R_ModernGLExecutor_ClassicDecline( R_ModernGLExecutor_ClassicTranslucentRefusal( surface ), surface->material->GetName() );
 						rg_modernClassicCollectValid = false;
 						break;
 					}
