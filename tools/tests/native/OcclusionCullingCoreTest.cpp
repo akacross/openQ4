@@ -67,6 +67,12 @@ OcclusionBox_t MakeBox( float x, float y, float z, float half, float yaw = 0.0f 
 	return box;
 }
 
+// The draws stand in a list, which has an order; arguments of a call have none.
+OcclusionBox_t RandomBox( random_t &rng, float nearX, float farX, float y, float z, float half, float yaw ) {
+	const float at[ 5 ] = { rng.Range( nearX, farX ), rng.Range( -y, y ), rng.Range( -z, z ), rng.Range( 1.0f, half ), rng.Range( 0.0f, yaw ) };
+	return MakeBox( at[ 0 ], at[ 1 ], at[ 2 ], at[ 3 ], at[ 4 ] );
+}
+
 template<class drawnFn_t>
 bool Hidden( const OccluderMesh_t &mesh, const OcclusionView_t &view, OcclusionBox_t box, const drawnFn_t &drawn,
 		OcclusionScratch_t &scratch, OcclusionCone_t *coneOut = NULL, OcclusionBox_t *boxOut = NULL ) {
@@ -320,9 +326,10 @@ void TestCone( void ) {
 	for ( int i = 0; i < 20000; i++ ) {
 		const float left = rng.Range( 0.2f, 1.5f );
 		const float up = rng.Range( 0.2f, 1.2f );
-		Window( left, rng.Range( -0.1f, 1.5f ), rng.Range( 0.1f, 1.2f ), up, window );
-		OcclusionBox_t random = MakeBox( rng.Range( -200.0f, 600.0f ), rng.Range( -500.0f, 500.0f ), rng.Range( -300.0f, 300.0f ),
-			rng.Range( 1.0f, 120.0f ), rng.Range( 0.0f, 6.0f ) );
+		const float right = rng.Range( -0.1f, 1.5f );
+		const float down = rng.Range( 0.1f, 1.2f );
+		Window( left, right, down, up, window );
+		OcclusionBox_t random = RandomBox( rng, -200.0f, 600.0f, 500.0f, 300.0f, 120.0f, 6.0f );
 		if ( BuildCone( view, random, window, cone ) != OCC_CONE_OK ) {
 			continue;
 		}
@@ -482,15 +489,16 @@ void TestAgainstRays( int scenes ) {
 	random_t rng = { 0x5EED1234u };
 	OcclusionScratch_t scratch;
 	int hiddenCount = 0, rayHidden = 0, asked = 0;
+	uint64_t digest = 14695981039346656037ull;
 	for ( int s = 0; s < scenes; s++ ) {
 		scene_t scene;
 		BuildScene( rng, scene );
 		const int undrawn = rng.Range( 0.0f, 1.0f ) < 0.3f ? static_cast<int>( rng.Range( 1.0f, 60.0f ) ) : -1;
 		const auto drawn = [undrawn]( int surface ) { return surface != undrawn; };
 		for ( int q = 0; q < 40; q++ ) {
-			const OcclusionView_t view = LookAlongX( rng.Range( -80.0f, 60.0f ), rng.Range( -80.0f, 80.0f ), rng.Range( -60.0f, 60.0f ) );
-			const OcclusionBox_t wanted = MakeBox( rng.Range( 80.0f, 700.0f ), rng.Range( -300.0f, 300.0f ), rng.Range( -200.0f, 200.0f ),
-				rng.Range( 1.0f, 40.0f ), rng.Range( 0.0f, 6.0f ) );
+			const float eye[ 3 ] = { rng.Range( -80.0f, 60.0f ), rng.Range( -80.0f, 80.0f ), rng.Range( -60.0f, 60.0f ) };
+			const OcclusionView_t view = LookAlongX( eye[ 0 ], eye[ 1 ], eye[ 2 ] );
+			const OcclusionBox_t wanted = RandomBox( rng, 80.0f, 700.0f, 300.0f, 200.0f, 40.0f, 6.0f );
 			OcclusionCone_t cone;
 			cone.numCorners = 0;
 			OcclusionBox_t box;
@@ -538,9 +546,12 @@ void TestAgainstRays( int scenes ) {
 			Require( !hidden || rays, "a box called hidden is seen" );
 			hiddenCount += hidden ? 1 : 0;
 			rayHidden += rays ? 1 : 0;
+			digest = ( digest ^ ( hidden ? 3u : 1u ) ) * 1099511628211ull;
 		}
 	}
-	std::printf( "  %d boxes, %d hidden by rays, %d proved hidden\n", asked, rayHidden, hiddenCount );
+	// the same number for every compiler and instruction set
+	std::printf( "  %d boxes, %d hidden by rays, %d proved hidden, verdicts %016llx\n", asked, rayHidden, hiddenCount,
+		static_cast<unsigned long long>( digest ) );
 	Require( hiddenCount > rayHidden / 4 && hiddenCount > scenes, "the proof hardly ever succeeds" );
 	g_passed++;
 }
@@ -552,7 +563,7 @@ void TestThreads( void ) {
 	BuildScene( rng, scene );
 	std::vector<OcclusionBox_t> boxes;
 	for ( int i = 0; i < 400; i++ ) {
-		boxes.push_back( MakeBox( rng.Range( 80.0f, 700.0f ), rng.Range( -300.0f, 300.0f ), rng.Range( -200.0f, 200.0f ), rng.Range( 1.0f, 40.0f ) ) );
+		boxes.push_back( RandomBox( rng, 80.0f, 700.0f, 300.0f, 200.0f, 40.0f, 0.0f ) );
 	}
 	std::vector<uint8_t> answers[ 4 ];
 	std::vector<std::thread> threads;

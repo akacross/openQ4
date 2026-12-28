@@ -17,6 +17,8 @@ runs one case per launch:
             culling on.
   timing    OFF-ON-ON-OFF legs of one view per mode, with the time of every
             frame, the GPU's frame time and the drift between the OFF legs.
+  phases    Vulkan only: the GPU time of the depth passes of frozen views, by
+            timestamp, without culling and with each stage.
 
   python tools/tests/renderer_occlusion_culling.py --case parity --api vulkan --map mcc_1
 
@@ -406,7 +408,32 @@ def case_timing(opts, scene: str) -> list[str]:
     return failures
 
 
-CASES = {"parity": case_parity, "sweep": case_sweep, "live": case_live, "rollback": case_rollback, "lifetime": case_lifetime, "timing": case_timing}
+def case_phases(opts, scene: str) -> list[str]:
+    lines = prepare(opts)
+    names = []
+    for v, view in enumerate(views_of(opts, scene)):
+        lines += [f"setviewpos {view}"]
+        for stage, mode in [("both", 0), *opts.timed]:
+            name = f"v{v}_{stage}{mode}"
+            names.append(name)
+            lines += select(stage, mode) + ["wait 60", "rendererOcclusionStatus reset", f"echo OCC_PHASE {name}", "r_vkGpuPhaseProfile 240", "wait 260"]
+            lines += status(name) if mode else []
+    lines.append("echo OCC_PHASE end")
+    w, h = opts.size
+    game_dir, log, failures = launch(opts, f"phases-{opts.api}-{scene}-{w}x{h}", scene, lines, {"r_vkValidation": 0})
+    for name in names:
+        part = re.search(rf"OCC_PHASE {name}\n(.*?)OCC_PHASE ", log, re.S)
+        found = dict(re.findall(r"GPU phase=(\w+) samples=[1-9]\d* mean_us=([\d.]+)", part[1])) if part else {}
+        if not found:
+            failures.append(f"{name}: no phases")
+        trace = " ".join(f"{key} {float(value):.1f}" for key, value in found.items() if key.startswith("occlusion") or key in ("worldDepth", "worldView"))
+        print(f"    {scene} {w}x{h} {name}: {trace}")
+    for line in statuses(log):
+        print("    " + line)
+    return failures
+
+
+CASES = {"phases": case_phases, "parity": case_parity, "sweep": case_sweep, "live": case_live, "rollback": case_rollback, "lifetime": case_lifetime, "timing": case_timing}
 
 
 def main() -> int:
