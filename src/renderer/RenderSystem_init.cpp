@@ -30,6 +30,7 @@ If you have questions concerning this license or the applicable additional terms
 
 
 #include "tr_local.h"
+#include "AutoPBR.h"
 #include "EmissiveFillLights.h"
 #include "OcclusionCulling.h"
 #include "MaterialLightingHelpers.h"
@@ -383,7 +384,7 @@ static void R_MSAAResolvesLastFrame( int &color, int &depth ) {
 }
 idCVar r_postAA( "r_postAA", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "post AA mode: 0 = off, 1 = SMAA 1x medium, 2 = SMAA 1x high, 3 = SMAA 1x ultra, 4 = SMAA 1x colour-edge prototype", 0, 4, idCmdSystem::ArgCompletion_Integer<0,4> );
 idCVar r_postAAStatePoisonTest( "r_postAAStatePoisonTest", "0", CVAR_RENDERER | CVAR_BOOL, "intentionally dirty GL texture/client state before SMAA post-AA draws for validation" );
-idCVar r_pbrMaterials( "r_pbrMaterials", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw explicitly PBR-authored materials as PBR; 0 keeps their classic stages. Stock materials are never PBR" );
+idCVar r_pbrMaterials( "r_pbrMaterials", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw explicitly PBR-authored materials as PBR; 0 keeps their classic stages. Stock materials are PBR only with r_pbrInferFromLegacyMaterials or r_pbrSidecarMaps" );
 // Parallax occlusion mapping (REN-11): authored PBR heightMap materials and,
 // on Vulkan, the retail Parallaxbump guide. Off draws both exactly as before.
 idCVar r_parallaxOcclusion( "r_parallaxOcclusion", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "ray-marched parallax occlusion mapping for PBR materials with a heightMap, and on Vulkan for the retail Parallaxbump guide; 0 draws heightMap materials flat and keeps the retail single-step offset" );
@@ -410,7 +411,11 @@ static void R_PBRProbeSettle_f( const idCmdArgs &args ) {
 }
 idCVar r_pbrIBLIntensity( "r_pbrIBLIntensity", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "PBR environment intensity", 0.0f, 4.0f );
 idCVar r_pbrAnalyticEnvironment( "r_pbrAnalyticEnvironment", "0", CVAR_RENDERER | CVAR_BOOL, "laboratory mode: light PBR surfaces with the analytic studio environment where no authored probe applies; 0 leaves environment lighting to authored probes, baked light grids and the map's ambient lights" );
-idCVar r_pbrInferFromLegacyMaterials( "r_pbrInferFromLegacyMaterials", "0", CVAR_RENDERER | CVAR_BOOL, "research-only legacy material reinterpretation; never used for stock rendering by default" );
+// Automatic PBR (REN-28): classic materials take PBR values from a rule table
+// and from images beside their diffuse map. Off, no material changes and no
+// file is looked for.
+idCVar r_pbrInferFromLegacyMaterials( "r_pbrInferFromLegacyMaterials", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw stock materials as PBR with roughness, metalness and reflection chosen by rules for their names and types (see the pbrAuto command and materials/autopbr.rules); PBR-authored, special-effect, GUI and glowing materials keep their own look" );
+idCVar r_pbrSidecarMaps( "r_pbrSidecarMaps", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "use texture maps found beside a stock material's diffuse map: _orm (red AO, green roughness, blue metalness), _rmao (red roughness, green metalness, blue AO) and _ao, which also shades direct light in crevices" );
 idCVar r_pbrLinearScene( "r_pbrLinearScene", "0", CVAR_RENDERER | CVAR_BOOL, "laboratory mode: accumulate PBR radiance in a separate linear scene, encoded once per pixel; with r_hdrToneMap the whole view, classic surfaces included, is presented through the PBR filmic curve. 0 composites each PBR draw into Quake 4's display-referred framebuffer like classic lighting" );
 idCVar r_bloom( "r_bloom", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "enable bloom post-process" );
 idCVar r_bloomThreshold( "r_bloomThreshold", "0.45", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "bloom bright-pass threshold in scene-referred units", 0.0f, 16.0f );
@@ -6581,6 +6586,7 @@ void GfxInfo_f( const idCmdArgs &args ) {
 		r_pbrGeneratedLegacyFallback.GetBool() ? 1 : 0,
 		r_pbrInferFromLegacyMaterials.GetBool() ? 1 : 0,
 		r_pbrDebug.GetInteger() );
+	R_AutoPBR_PrintGfxInfo();
 	R_Volumetric_PrintStatus();
 	R_ModernGLExecutor_PrintGfxInfo();
 #ifndef OPENQ4_RENDERER_VK_MODULE
@@ -7407,6 +7413,7 @@ void R_InitCommands( void ) {
 	cmdSystem->AddCommand( "rendererGpuTimerSelfTest", R_RendererGpuTimerSelfTest_f, CMD_FL_RENDERER, "run renderer GPU timer query self tests" );
 	cmdSystem->AddCommand( "rendererTemporalPresentationStatus", R_TemporalPresentation_PrintStatus_f, CMD_FL_RENDERER, "report dynamic-resolution and temporal-history state" );
 	R_Volumetric_RegisterCommands();
+	cmdSystem->AddCommand( "pbrAuto", R_AutoPBR_f, CMD_FL_RENDERER, "automatic PBR for stock materials: status, show, list, set, reset and reload the rules (r_pbrInferFromLegacyMaterials) and sidecar maps (r_pbrSidecarMaps)" );
 	cmdSystem->AddCommand( "pbrProbeSettle", R_PBRProbeSettle_f, CMD_FL_RENDERER, "finish background reflection-probe filtering on the next frames, as a screenshot does" );
 	cmdSystem->AddCommand( "rendererMotionBlurStatus", R_TemporalPresentation_PrintMotionBlurStatus_f, CMD_FL_RENDERER, "report motion blur requested/effective settings and history decisions; \"reset\" clears the counters" );
 	cmdSystem->AddCommand( "rendererScenePacketSelfTest", R_RendererScenePacketSelfTest_f, CMD_FL_RENDERER, "run renderer front-end scene-packet self tests" );
@@ -7752,6 +7759,9 @@ void idRenderSystemLocal::BeginLevelLoad( void ) {
 	underwaterTint.Zero();
 	depthOfFieldRequest = renderViewDepthOfField_t();
 	depthOfFieldRequestFrame = -1;
+
+	// before anything parses a material of the new level
+	R_AutoPBR_BeginLevelLoad();
 
 	// The caller runs declManager->BeginLevelLoad() immediately before this, and
 	// that purge can reach the generated glyph atlas materials. Put them back

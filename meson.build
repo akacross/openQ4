@@ -1533,6 +1533,18 @@ if get_option('build_native_tests')
     timeout: 30,
   )
 
+  openq4_auto_pbr_core_test = executable(
+    'openq4-auto-pbr-core-test',
+    files('tools/tests/native/AutoPBRCoreTest.cpp'),
+    include_directories: root_include_dir,
+    install: false,
+  )
+  test(
+    'openq4-auto-pbr-core',
+    openq4_auto_pbr_core_test,
+    timeout: 60,
+  )
+
   openq4_transparency_batch_test = executable(
     'openq4-transparency-batch-test',
     files('tools/tests/native/TransparencyBatchTest.cpp'),

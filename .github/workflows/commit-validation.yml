@@ -870,6 +870,7 @@ jobs:
             tools/tests/keyboard_international_contract.py \
             tools/tests/renderer_cinematic_dof.py \
             tools/tests/renderer_shadow_adaptive_tiers.py \
+            tools/tests/renderer_auto_pbr.py \
             tools/tests/renderer_shadow_vogel_pcf.py \
             tools/tests/renderer_vk07_diagnostics_capture.py \
             tools/tests/renderer_vulkan_hdr_combinations.py \

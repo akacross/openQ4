@@ -134,6 +134,15 @@ typedef struct {
 	// surface's vertex color (matching Quake 4's vertexColor / inverseVertexColor
 	// two-layer terrain materials in a single linear PBR pass).
 	pbrBlendLayerInfo_t	blendLayer;
+	// Automatic PBR (REN-28, AutoPBR.h): this block was not authored but filled
+	// in for a plain classic material by a rule or a sidecar map. `albedo` is
+	// then the classic diffuse image itself, whose colour is still encoded, and
+	// `orm` a sidecar map if there is one. `autoReflection` is how much of its
+	// own light a surface sees in its surroundings (0 to 1); `autoMicroShadow`
+	// lets the packed AO shade direct light in crevices.
+	bool				autoClassified;
+	bool				autoMicroShadow;
+	float				autoReflection;
 } pbrMaterialInfo_t;
 
 // An authored specular probe is renderer metadata carried by a light material.
@@ -659,6 +668,17 @@ public:
 	// Classic callers continue to use the unchanged stage list.
 	bool				HasPBR(void) const { return pbrInfo.enabled; }
 	const pbrMaterialInfo_t& GetPBRInfo(void) const { return pbrInfo; }
+	// Declared in the material's text. An automatic block (REN-28) is drawn only
+	// by the native per-surface owners (PBRNativeContract.h); every other
+	// consumer asks this and keeps the material's classic description.
+	bool				HasAuthoredPBR(void) const { return pbrInfo.enabled && !pbrInfo.autoClassified; }
+
+	// Automatic PBR (REN-28): what the last parse found and decided, so a
+	// changed rule or sidecar map is noticed without parsing again.
+	int					AutoPBRDecline(void) const { return autoPBRDecline; }			// openq4::autopbr::Decline of the material's shape
+	unsigned int		AutoPBRStageProperties(void) const { return autoPBRStageProperties; }
+	unsigned long long	AutoPBRSignature(void) const { return autoPBRSignature; }		// 0 while the material is classic
+	const char*			AutoPBRDiffuseName(void) const;									// of the one diffuse map, "" without one
 
 	// openQ4-authored light-material metadata. Classic material stages and
 	// every public render-light/game ABI remain unchanged.
@@ -975,6 +995,7 @@ private:
 	// parse the entire material
 	void				CommonInit();
 	void				ParseMaterial(idLexer& src);
+	void				ResolveAutoPBR(void);
 	bool				MatchToken(idLexer& src, const char* match);
 	void				ParseSort(idLexer& src);
 	void				ParseBlend(idLexer& src, shaderStage_t* stage);
@@ -1109,6 +1130,9 @@ private:
 	int					refCount;
 	bool				readsHighQualityHint;		// the parse resolved a non-forced quality hint
 	bool				parsedIgnoringHighQuality;	// image_ignoreHighQuality as that parse read it
+	unsigned char		autoPBRDecline;
+	unsigned char		autoPBRStageProperties;
+	unsigned long long	autoPBRSignature;
 };
 
 // Parser-free regression hook for custom GLSL receiver compatibility helpers.
@@ -1116,6 +1140,10 @@ bool R_MaterialCustomGLSLReceiverHelperSelfTest( void );
 bool R_PBRMaterialParserSelfTest( void );
 // Start of a frame: apply a changed image_ignoreHighQuality to parsed materials.
 void R_CheckMaterialQualityInputs( void );
+// Parse again, in place, every parsed material `stale` accepts. For the start
+// of a frame, outside a level load. Returns how many were parsed again.
+int R_ReparseMaterialsWhere( bool ( *stale )( const idMaterial &material ), const char *reason );
+void R_ForEachParsedMaterial( void ( *visit )( const idMaterial &material, void *context ), void *context );
 bool R_SpecularProbeMaterialParserSelfTest( void );
 
 typedef idList<const idMaterial*> idMatList;

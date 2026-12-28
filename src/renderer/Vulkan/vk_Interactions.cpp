@@ -2437,7 +2437,9 @@ typedef struct vkPBRDirectInteraction_s {
 	idImage *	dataImage;
 	idImage *	metallicImage;
 	idImage *	aoImage;		// separate AO map, NULL with ORM or scalar AO
-	int			dataFlags;		// 1 packed ORM, 2 separate metallic, 4 separate roughness, 16 AO in slot 5
+	// 1 packed ORM, 2 separate metallic, 4 separate roughness, 16 AO in slot 5,
+	// 4096 AO micro-shadow, 8192 automatic material (REN-28)
+	int			dataFlags;
 	int			normalFormat;	// 0 flat; otherwise pbrNormalFormat_t + 1
 	float		metallic;
 	float		roughness;
@@ -2449,6 +2451,7 @@ typedef struct vkPBRDirectInteraction_s {
 	float		parallaxScale;
 	float		parallaxBias;
 	pbrNativeBlendLayer_t blend;
+	float		reflection;		// automatic material: share of the light its surroundings send back
 } vkPBRDirectInteraction_t;
 
 static float VK_PBRRegisterValue( const drawSurf_t *surf, int registerIndex, float fallback ) {
@@ -2664,7 +2667,8 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 		return false;
 	}
 	if ( !r_rendererModernQuality.GetBool() || !r_pbrMaterials.GetBool() || r_skipBump.GetBool()
-			|| r_skipDiffuse.GetBool() || r_skipSpecular.GetBool() ) {
+			|| r_skipDiffuse.GetBool() || r_skipSpecular.GetBool()
+			|| !R_PBRNative_AutomaticSurfaceAllowed( surf ) ) {
 		return false;
 	}
 
@@ -2684,10 +2688,12 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 	if ( !VK_PBRHasMatchingDepthCoverage( surf ) ) {
 		return false;
 	}
+	// An automatic block (AutoPBR.h) is made of images its classic stages keep
+	// resident, checked below, and has no resource-table record of its own.
 	const materialResourceTableRecord_t *resourceRecord =
-		R_MaterialResourceTable_FindRecordForMaterial( material );
-	if ( resourceRecord == NULL
-			|| !R_MaterialResourceTable_PBRModernPathEligible( *resourceRecord ) ) {
+		info.autoClassified ? NULL : R_MaterialResourceTable_FindRecordForMaterial( material );
+	if ( !info.autoClassified && ( resourceRecord == NULL
+			|| !R_MaterialResourceTable_PBRModernPathEligible( *resourceRecord ) ) ) {
 		return false;
 	}
 	// Quake 4 AGB normals deliberately retain the bump/RXGB upload path.
@@ -2699,7 +2705,9 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 			|| ( info.emissive.present
 				&& ( !R_MaterialResourceTable_PBREmissivePathEligible( *resourceRecord )
 					|| !VK_PBRImageReady( info.emissive.image, TD_PBR_COLOR ) ) )
-			|| !VK_PBRImageReady( info.albedo.image, TD_PBR_COLOR )
+			|| !( info.autoClassified
+				? VK_PBRImageReady( info.albedo.image, static_cast<textureUsage_t>( R_PBRNative_AlbedoUsage( info ) ) )
+				: VK_PBRImageReady( info.albedo.image, TD_PBR_COLOR ) )
 			|| ( info.normal.present && ( info.normalFormat < PBR_NORMAL_QUAKE4_AGB
 				|| info.normalFormat > PBR_NORMAL_TANGENT_XYZ
 				|| !VK_PBRImageReady( info.normal.image, normalUsage ) ) )
@@ -2763,6 +2771,10 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 	out.metallicImage = info.metallic.present ? info.metallic.image : NULL;
 	out.aoImage = info.ao.present ? info.ao.image : NULL;
 	out.dataFlags = ( info.orm.present ? 1 : 0 ) | ( info.metallic.present ? 2 : 0 ) | ( info.roughness.present ? 4 : 0 );
+	if ( info.autoClassified ) {
+		out.dataFlags |= 8192 | ( info.autoMicroShadow && info.orm.present ? 4096 : 0 );
+		out.reflection = idMath::ClampFloat( 0.0f, 1.0f, info.autoReflection );
+	}
 	out.normalFormat = info.normal.present ? (int)info.normalFormat + 1 : 0;
 	out.metallic = idMath::ClampFloat( 0.0f, 1.0f,
 		VK_PBRRegisterValue( surf, info.metallicRegister, 0.0f ) );
@@ -2811,6 +2823,9 @@ static int VK_PBRBlendDataFlags( const vkPBRDirectInteraction_t &material ) {
 
 static void VK_PBRWriteBlendParams( vkInteractionBlock_t &block, const vkPBRDirectInteraction_t &material ) {
 	if ( !material.blend.enabled ) {
+		if ( ( material.dataFlags & 8192 ) != 0 ) {
+			block.flatDiffuseParams[ 0 ] = material.reflection;
+		}
 		return;
 	}
 	block.flatDiffuseParams[ 0 ] = material.blend.metallic;
@@ -2967,10 +2982,12 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 		return VK_PBRPrepareFailed( "environment-image" );
 	}
 	// SSAO occludes indirect light: its field takes slot 0 when no separate
-	// metallic map needs it (flag 32, 64 with flipped rows).
+	// metallic map needs it (flag 32, 64 with flipped rows). An automatic
+	// material (flag 8192) leaves it to the classic composite.
 	idImage *screenAO = NULL;
 	bool screenAOFlip = false;
 	const bool screenAOUsed = !transparent && !diagnostic && material.metallicImage == NULL
+		&& ( material.dataFlags & 8192 ) == 0
 		&& VK_PostProcess_SSAOField( viewDef, &screenAO, &screenAOFlip );
 	idImage *images[6] = { material.metallicImage != NULL ? material.metallicImage
 			: screenAOUsed ? screenAO : globalImages->whiteImage,
@@ -3245,9 +3262,12 @@ static void VK_PBR_SubmitPrepared( VkCommandBuffer cmd, const vkPBRPreparedDraw_
 	vkCmdDrawIndexed( cmd, VK_Device_DrawIndexCount( prepared.geo->numIndexes ), 1, 0, 0, 0 );
 }
 
+// The split SSAO capture asks this. A surface shaded from an automatic
+// material keeps the classic composite: it stands in for a stock surface, and
+// stock surfaces lose direct light to SSAO too.
 bool VK_PBR_NativeOpaqueSurface( const drawSurf_t *surf ) {
 	vkPBRDirectInteraction_t material;
-	return surf != NULL && surf->material != NULL && surf->material->HasPBR()
+	return surf != NULL && surf->material != NULL && surf->material->HasAuthoredPBR()
 		&& surf->material->Coverage() != MC_TRANSLUCENT && VK_PBRDirectMaterial( surf, material );
 }
 
@@ -3743,6 +3763,7 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 	bool screenAOFlip = false;
 	if ( nativePBR && din->ambientLight && pbr.metallicImage == NULL
 			&& din->surf->material->Coverage() != MC_TRANSLUCENT
+			&& ( pbr.dataFlags & 8192 ) == 0
 			&& VK_PostProcess_SSAOField( backEnd.viewDef, &screenAO, &screenAOFlip ) ) {
 		pbrDataFlags |= 32 | ( screenAOFlip ? 64 : 0 );
 	}
@@ -6390,7 +6411,10 @@ bool VK_Interactions_MaterialNeedsAuthoredOrCustom( const drawSurf_t *surf ) {
 	if ( surf->material->HasActiveCustomGLSLLighting( surf->shaderRegisters ) ) {
 		return true;
 	}
-	if ( surf->material->HasPBR() && surf->material->GetPBRInfo().blendLayer.enabled ) {
+	// The clustered shaders know neither the two-layer blend nor the automatic
+	// material's albedo and surroundings; the per-light pass draws both.
+	if ( surf->material->HasPBR() && ( surf->material->GetPBRInfo().blendLayer.enabled
+			|| surf->material->GetPBRInfo().autoClassified ) ) {
 		return true;
 	}
 	return false;

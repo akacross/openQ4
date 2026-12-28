@@ -9767,7 +9767,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 		const drawSurf_t *surf = root->drawSurfs[i];
 		if ( surf == NULL || surf->material == NULL || surf->geo == NULL ) { continue; }
 		const idMaterial *mat = surf->material;
-		if ( mat->HasPBR() || !mat->HasAmbient() || mat->GetSort() >= SS_POST_PROCESS
+		if ( mat->HasAuthoredPBR() || !mat->HasAmbient() || mat->GetSort() >= SS_POST_PROCESS
 				|| mat->GetSort() == SS_SUBVIEW || mat->HasSubview()
 				|| mat->TestMaterialFlag( MF_NEED_CURRENT_RENDER )
 				|| RB_DrawSurfHasSoftParticleStage( surf ) ) {
@@ -9812,7 +9812,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 		for ( const viewLight_t *light = root->viewLights; light != NULL && !extended; light = light->next ) {
 			if ( light->lightShader == NULL || light->lightShader->IsFogLight() || light->lightShader->IsBlendLight() ) { continue; }
 			for ( const drawSurf_t *surface = light->translucentInteractions; surface != NULL; surface = surface->nextOnLight ) {
-				if ( surface->material != NULL && !surface->material->HasPBR() ) {
+				if ( surface->material != NULL && !surface->material->HasAuthoredPBR() ) {
 					extended = true;
 					break;
 				}
@@ -9944,7 +9944,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 			const drawSurf_t *opaqueChains[2] = { light->localInteractions, light->globalInteractions };
 			for ( int c = 0; c < 2 && interactionsValid; ++c ) {
 				for ( const drawSurf_t *surface = opaqueChains[c]; surface != NULL; surface = surface->nextOnLight ) {
-					if ( surface->material == NULL || surface->material->HasPBR() ) { continue; }
+					if ( surface->material == NULL || surface->material->HasAuthoredPBR() ) { continue; }
 					if ( findForwardCommandForSurface( surface ) == NULL ) {
 						const materialResourceTableRecord_t *record = R_MaterialResourceTable_FindRecordForMaterial( surface->material );
 						const char *refusal = record != NULL ? R_MaterialResourceTable_ClassicCorridorRefusal( *record ) : "no-record";
@@ -9958,7 +9958,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 			}
 			if ( !interactionsValid || r_skipTranslucent.GetBool() ) { continue; }
 			for ( const drawSurf_t *surface = light->translucentInteractions; surface != NULL; surface = surface->nextOnLight ) {
-				if ( surface->material == NULL || surface->material->HasPBR() ) { continue; }
+				if ( surface->material == NULL || surface->material->HasAuthoredPBR() ) { continue; }
 				if ( !translucentAllowed ) {
 					R_ModernGLExecutor_ClassicDecline( "rollback-translucent", surface->material->GetName() );
 					interactionsValid = false;
@@ -10251,7 +10251,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 				const classicInteractionDomainSurface_t *sealedSurf = R_ClassicInteractionDomain_LightSurface( *sealedLight, surfIdx );
 				const drawSurf_t *surface = sealedSurf != NULL ? sealedSurf->legacyDrawSurf : NULL;
 				if ( sealedSurf == NULL || surface == NULL || surface->material == NULL ) { streamOk = false; break; }
-				if ( surface->material->HasPBR() ) {
+				if ( surface->material->HasAuthoredPBR() ) {
 					if ( segment.stencilShadowed ) {
 						R_ModernGLExecutor_ClassicDecline( "pbr-under-stencil-light", surface->material->GetName() );
 						rg_modernClassicCollectValid = false; streamOk = false; break;
@@ -10380,7 +10380,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 			if ( chain == 1 ) { segment.numLocal = rg_modernClassicPrimitives.Num() - segment.firstPrimitive; }
 			if ( chain == 2 ) { segment.numGlobal = rg_modernClassicPrimitives.Num() - segment.firstPrimitive - segment.numLocal; }
 			for ( const drawSurf_t *surface = chains[chain]; surface != NULL && rg_modernClassicCollectValid; surface = surface->nextOnLight ) {
-				if ( surface->material->HasPBR() ) {
+				if ( surface->material->HasAuthoredPBR() ) {
 					if ( segment.stencilShadowed ) {
 						R_ModernGLExecutor_ClassicDecline( "pbr-under-stencil-light", surface->material->GetName() );
 						rg_modernClassicCollectValid = false;
@@ -10645,7 +10645,7 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 		if ( segment.shadowMapped ) {
 			if ( !skipTranslucent ) {
 				for ( const drawSurf_t *surface = light->translucentInteractions; surface != NULL; surface = surface->nextOnLight ) {
-					if ( surface->material != NULL && !surface->material->HasPBR() ) {
+					if ( surface->material != NULL && !surface->material->HasAuthoredPBR() ) {
 						segment.hasTranslucentReceivers = true;
 						break;
 					}
@@ -10664,7 +10664,7 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 			if ( chain == 1 ) { segment.numLocal = rg_modernClassicPrimitives.Num() - segment.firstPrimitive; }
 			if ( chain == 2 ) { segment.numGlobal = rg_modernClassicPrimitives.Num() - segment.firstPrimitive - segment.numLocal; }
 			for ( const drawSurf_t *surface = chains[chain]; surface != NULL && rg_modernClassicCollectValid; surface = surface->nextOnLight ) {
-				if ( surface->material == NULL || surface->material->HasPBR() ) { continue; }
+				if ( surface->material == NULL || surface->material->HasAuthoredPBR() ) { continue; }
 				modernGLSubmitCommand_t translucentCommand;
 				if ( chain == 2 ) {
 					segment.hasTranslucentReceivers = true;

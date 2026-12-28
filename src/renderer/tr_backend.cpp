@@ -1808,6 +1808,8 @@ void RB_ExecuteBackEndCommands( const emptyCommand_t *cmds ) {
 			}
 			R_MaterialResourceTable_PrepareFrame( *scenePackets );
 			RB_GLPBR_PrepareFrame( *scenePackets );
+		} else {
+			RB_GLPBR_SkipFrame();
 		}
 #endif
 	}

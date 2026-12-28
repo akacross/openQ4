@@ -848,6 +848,7 @@ def validate_validation_wiring() -> None:
         # Runtime probes require staged binaries/assets; generators feed Meson native tests.
         "airdefense_performance.py",
         "awakening_prison_shutters_runtime.py",
+        "renderer_auto_pbr.py",
         "renderer_emissive_fill_lights.py",
         "renderer_filmic_tonemap_dither.py",
         "renderer_raster_smoke.py",

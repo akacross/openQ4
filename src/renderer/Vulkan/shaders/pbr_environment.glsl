@@ -134,6 +134,11 @@ vec3 EvaluatePBREnvironment() {
     vec3 diffuse = (1.0 - fresnel) * diffuseColor * irradiance * diffuseAO;
     vec3 specular = prefiltered * (f0 * brdf.x + brdf.y)
         * PBREnergyCompensationColor(f0, brdf.x + brdf.y) * specularAO;
+#ifndef VK_PBR_BLEND_LAYER
+    if ((flags & 8192) != 0) {
+        specular *= inter.flatDiffuseParams.x;
+    }
+#endif
 #ifdef PBR_BAKED_LIGHTGRID
     // PBR shades in linear light whether the draw accumulates the laboratory
     // linear scene or encodes into the display-referred frame, so it always
@@ -141,7 +146,16 @@ vec3 EvaluatePBREnvironment() {
     vec4 baked = ModernBakedIrradiance(vLightProjectionTexCoord.xyw, n, true);
     diffuse = ModernBakedClamp((1.0 - fresnel) * diffuseColor
         * baked.rgb * diffuseAO * vertexTint, baked.w);
-    return PBRDisplayOutput(diffuse + specular * pc.c.z * vertexTint);
+    vec3 mirrored = specular * pc.c.z;
+#ifndef VK_PBR_BLEND_LAYER
+    if ((flags & 8192) != 0) {
+        // Where no probe covers the surface, the grid's irradiance is what its
+        // surroundings look like; the kernel takes E, the grid stores E / pi.
+        mirrored = max(mirrored, ModernBakedClamp(PBRAutoSurroundings(f0, PBRShadingNoV(NoV), roughness, ao)
+            * baked.rgb * 3.14159265, baked.w));
+    }
+#endif
+    return PBRDisplayOutput(diffuse + mirrored * vertexTint);
 #else
     return PBRDisplayOutput((diffuse + specular) * pc.c.z * vertexTint);
 #endif

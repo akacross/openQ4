@@ -311,7 +311,7 @@ def test_scene_packet_and_resource_table_drive_the_guarded_visible_path() -> Non
     )
     require(
         ambient_filter,
-        "!material->HasAmbient() && !material->HasPBR()",
+        "!material->HasAmbient() && !material->HasAuthoredPBR()",
         "PBR ambient-packet surface owner admission",
     )
 

@@ -1529,7 +1529,8 @@ bool R_PBRProbes_SettleRequested( void );
 void R_PBRProbes_SettleDone( void );
 extern idCVar r_pbrIBLIntensity;		// PBR analytic environment intensity
 extern idCVar r_pbrAnalyticEnvironment;	// laboratory: analytic studio environment under authored probes
-extern idCVar r_pbrInferFromLegacyMaterials;	// research-only classic-material inference
+extern idCVar r_pbrInferFromLegacyMaterials;	// automatic PBR for classic materials by rule (AutoPBR.h)
+extern idCVar r_pbrSidecarMaps;	// and by _orm/_rmao/_ao images beside the diffuse map
 extern idCVar r_bloom;					// enable bloom post-process
 extern idCVar r_bloomThreshold;			// bloom bright-pass threshold
 extern idCVar r_bloomSoftKnee;			// relative bloom soft threshold knee
