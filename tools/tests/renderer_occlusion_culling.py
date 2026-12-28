@@ -6,9 +6,9 @@ runs one case per launch:
 
   parity    Frozen views with culling off, on in every combination of its
             stages, and off again. Every picture has to equal the first one.
-  sweep     A frozen world and a camera that jumps and turns faster than any
-            player. The first picture after each jump has to equal the one the
-            same path gives with culling off.
+  sweep     A frozen world and a camera that jumps or turns in every frame,
+            faster than any player. Every frame shown is recorded, and has to
+            equal the frame that the same path gives with culling off.
   live      A running world: at intervals one tic is drawn with culling as it
             stands after many frames, and again without it.
   rollback  Culling off, in this build and in --baseline, before and after it was
@@ -243,25 +243,67 @@ def sweep_path(views: list[str], steps: int) -> list[str]:
             turn = yaw + (i * 37 if i % 3 else i * 143)
             side = (-1) ** i * (i % 4) * 40
             path.append(f"{x + side:.1f} {y - side * 0.7:.1f} {z + (i % 3) * 12:.1f} {pitch + (i % 5 - 2) * 9:.1f} {turn % 360:.1f} 0")
+        # and one fast turn of 12 degrees a frame while moving sideways
+        for i in range(30):
+            path.append(f"{x + i * 4:.1f} {y - i * 3:.1f} {z:.1f} {pitch:.1f} {(yaw + i * 12) % 360:.1f} 0")
     return path
+
+
+def recorded_frames(path: Path) -> list[bytes]:
+    """The pictures of a Motion JPEG AVI, in their order."""
+    data = path.read_bytes() if path.exists() else b""
+    frames: list[bytes] = []
+
+    def walk(at: int, end: int) -> None:
+        while at + 8 <= end:
+            tag, size = data[at:at + 4], int.from_bytes(data[at + 4:at + 8], "little")
+            if tag in (b"RIFF", b"LIST"):
+                walk(at + 12, min(at + 8 + size, end))
+            elif tag == b"00dc":
+                frames.append(data[at + 8:at + 8 + size])
+            at += 8 + size + (size & 1)
+
+    walk(0, len(data))
+    return frames
 
 
 def case_sweep(opts, scene: str) -> list[str]:
     path = sweep_path(views_of(opts, scene), opts.steps)
     lines = prepare(opts)
-    runs = [("off", ["r_occlusionCulling 0"]), ("m2", select("both", 2)), ("m1", select("both", 1)), ("gpu", select("gpu", 2))]
-    pairs = []
-    for name, commands in runs:
-        lines += commands + [f"setviewpos {path[-1]}", "wait 20", "rendererOcclusionStatus reset"]
-        for i, pose in enumerate(path):
-            lines += [f"setviewpos {pose}", "wait 1", shot(f"{name}_{i:03d}"), "wait 1"]
-            if name != "off":
-                pairs.append((f"off_{i:03d}", f"{name}_{i:03d}"))
-        lines += status(name)
-    game_dir, log, failures = launch(opts, f"sweep-{opts.api}-{scene}", scene, lines, checks(opts))
+    runs = [("off", ["r_occlusionCulling 0"]), ("off2", ["r_occlusionCulling 0"]), ("m2", select("both", 2)), ("m1", select("both", 1)),
+            ("gpu", select("gpu", 2)), ("software", select("software", 2))]
+    # The first recording of a session starts its codec and its clock; its
+    # pictures are not compared.
+    for name, commands in [("first", ["r_occlusionCulling 0"])] + runs:
+        # A recording at a fixed rate runs one tic for each picture and keeps
+        # every picture that is shown, so also the first after each jump.
+        lines += commands + [f"setviewpos {path[-1]}", "wait 60", "rendererOcclusionStatus reset", f"recordVideo {name}", "wait 4"]
+        for pose in path if name != "first" else path[:4]:
+            lines += [f"setviewpos {pose}", "wait 1"]
+        lines += ["wait 4", "stopVideo"] + status(name) + ["waitMsec 1500"]
+    cvars = checks(opts) | {"fs_videoPath": "savepath", "com_videoFormat": "avi", "com_videoEncoder": "builtin", "com_videoQuality": 100, "com_videoAudio": 0,
+                            "com_videoFPS": 60, "com_videoTiming": "fixed", "com_videoHeight": 0,
+                            # the notice of a saved film would show in the next one
+                            "ui_retained": 0}
+    game_dir, log, failures = launch(opts, f"sweep-{opts.api}-{scene}", scene, lines, cvars)
     for line in statuses(log):
         print("    " + line)
-    return failures + [d for d in (compare(game_dir, a, b) for a, b in pairs) if d]
+    films = {name: recorded_frames(game_dir / "videos" / f"{name}.avi") for name, _ in runs}
+    off = films["off"]
+    moves = sum(a != b for a, b in zip(off, off[1:]))
+    print(f"    {len(off)} frames in a row, {moves} of them with a new picture")
+    if moves < len(path) * 0.9:
+        failures.append(f"sweep-{opts.api}-{scene}: {len(path)} poses gave {moves} new pictures")
+    for name, _ in runs[1:]:
+        if len(films[name]) != len(off):
+            failures.append(f"{name}: {len(films[name])} frames instead of {len(off)}")
+        bad = [k for k, (a, b) in enumerate(zip(off, films[name])) if a != b]
+        if bad:
+            for k in bad[:3]:
+                (game_dir / f"{name}_{k:03d}_off.jpg").write_bytes(off[k])
+                (game_dir / f"{name}_{k:03d}_on.jpg").write_bytes(films[name][k])
+            failures.append(f"{name}: {len(bad)} of {len(off)} frames differ from those without culling, first {bad[:8]}")
+    return failures
 
 
 def case_live(opts, scene: str) -> list[str]:
@@ -422,7 +464,7 @@ def case_phases(opts, scene: str) -> list[str]:
     w, h = opts.size
     game_dir, log, failures = launch(opts, f"phases-{opts.api}-{scene}-{w}x{h}", scene, lines, {"r_vkValidation": 0})
     for name in names:
-        part = re.search(rf"OCC_PHASE {name}\n(.*?)OCC_PHASE ", log, re.S)
+        part = re.search(rf"OCC_PHASE {name}\s*\n(.*?)OCC_PHASE ", log, re.S)
         found = dict(re.findall(r"GPU phase=(\w+) samples=[1-9]\d* mean_us=([\d.]+)", part[1])) if part else {}
         if not found:
             failures.append(f"{name}: no phases")

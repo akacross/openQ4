@@ -576,8 +576,9 @@ enum occlusionConeResult_t {
 ====================
 PadBox
 
-Grows a box so that its outline moves out by more than a pixel at any distance,
-and its nearest side by more than the depth buffer can confuse.
+Grows a box so that its outline moves out by far more than the raster grid can
+move a vertex at any distance, and its nearest side by more than the depth
+buffer can confuse.
 ====================
 */
 static inline void PadBox( const float *eye, OcclusionBox_t &box ) {

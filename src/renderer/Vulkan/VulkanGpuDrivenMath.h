@@ -157,15 +157,16 @@ static inline bool VK_GpuDriven_HiZLayout( uint32_t vpWidth, uint32_t vpHeight, 
 	return true;
 }
 
-// What a frame pays for a pyramid and gets back for a triangle it need not draw,
-// in nanoseconds of a mid-range GPU. Only their ratio matters: it decides when
-// auto mode leaves the pyramid out.
+// What the depth pass of a view pays for a pyramid, with the cull dispatches and
+// the interrupted render pass, and gets back for a triangle it need not draw. In
+// nanoseconds of a GeForce RTX 4060 Laptop, by timestamp. Only their ratio
+// matters: it decides when auto mode leaves the pyramid out.
 static inline float VK_GpuDriven_HiZCost( uint32_t vpWidth, uint32_t vpHeight ) {
-	return 60000.0f + 0.02f * static_cast<float>( vpWidth ) * static_cast<float>( vpHeight );
+	return 35000.0f + 0.009f * static_cast<float>( vpWidth ) * static_cast<float>( vpHeight );
 }
 
 static inline float VK_GpuDriven_HiZSaving( uint32_t triangles ) {
-	return 0.5f * static_cast<float>( triangles );
+	return 0.3f * static_cast<float>( triangles );
 }
 
 // Extract 6 inward-facing normalized frustum planes (dot(p.xyz, pos) + p.w >= 0 inside)

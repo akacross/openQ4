@@ -1,0 +1,104 @@
+# Occlusion culling (REN-16)
+
+`r_occlusionCulling` leaves out of a view what the world hides. It is off by
+default and never changes the picture: every test may only say "hidden" when
+that is proved, and says "visible" in every doubtful case. The plan entry is
+REN-16 in the [roadmap](roadmap.md#modern-rendering-engine).
+
+| Value | Meaning |
+|---|---|
+| `0` | Off. Nothing below runs; the picture is the same bytes as before. |
+| `1` | Auto. Each stage runs only where it saves more than it costs. |
+| `2` | Every stage in every view, for tests and measurements. |
+
+There are two independent stages. `r_occlusionSoftware` works in the front end
+and saves CPU time; `r_occlusionGpuDriven` works in the depth, clustered and
+shadow passes of the back end. `rendererOcclusionStatus` prints what they did.
+
+## The software stage
+
+`src/renderer/OcclusionCullingCore.h` holds the proof,
+`src/renderer/OcclusionCulling.cpp` its use. There is no depth buffer.
+
+**The occluders.** When a map loads, the opaque triangles of the static world
+are welded on identical positions into one oriented mesh whose edges know the
+triangles on their other side. A material takes part only if its depth is
+certain: opaque, no alpha test, no deform, no polygon offset, and a stage that
+is on by a constant.
+
+**The proof.** A query is an oriented box and the screen rectangle the object
+can be drawn in. Together they give a cone of directions from the eye.
+
+1. One ray along a direction inside the cone finds a triangle in front of the
+   box. The triangle that hid the object last time is tried first.
+2. From there the query floods across every edge that may cross the cone.
+3. If an edge without a partner crosses the cone, or a triangle is not drawn in
+   this view, the object counts as visible.
+4. Otherwise the number of sheets over the cone, front-facing minus back-facing,
+   is the same in every direction. It is counted along one direction. One or
+   more proves that each direction meets a front-facing triangle, and each
+   triangle of the flood was checked to lie in front of the box.
+
+A gap of any width between two occluders has open edges along it, so there is no
+resolution at which a gap can be missed. The box is grown by one unit plus 0.3%
+of its distance before the test.
+
+**What is asked.** Entities, bounded lights and the static surfaces of the world.
+A culled entity keeps its shadows. A culled light must not own shadow map space
+that other lights are placed around (`R_ShadowMapLightIsIndependent`). An object
+found visible is asked again after 1, 2, 4 up to 16 frames and a few more that
+differ per object; a hidden one is asked every frame. Each view asks for at most 32 new occluders in auto mode.
+
+**Views it leaves alone.** Mirrors, portal skies, x-ray, editor and independent
+views, oblique near planes, and frames with traced light or emissive fill
+lights, which read objects that the view does not show.
+
+**Auto mode.** `OcclusionGovernor_t` compares the stage's measured time with the
+estimated cost of what it removed. It looks at 32 frames after 16 to settle,
+starts at a profit of 1.5 and stops below 1.0, then rests 256 frames and twice as
+long after each failed trial, up to 2048. The same history always gives the same
+decisions. Views that the portals already hold to a room or two
+(`r_occlusionMinEntities`, `r_occlusionMinSurfaces`) are left out before that.
+
+**Instruction sets.** Only the test of a point against the cone's planes is
+vectorised, with SSE2, NEON and scalar code that give the same bits. There is no
+AVX2 version: the test is three vectors of four planes, which eight lanes would
+make two. `openq4-occlusion-culling-core-test` prints a digest of all its
+verdicts, which is the same for every compiler and instruction set.
+
+## The GPU stage
+
+`src/renderer/Vulkan/vk_GpuDriven.cpp` and
+`src/renderer/OpenGL/gl_GpuDriven.cpp` share the layout, the query and the
+constants in `src/renderer/Vulkan/VulkanGpuDrivenMath.h` and the two compute
+shaders `hiz_downsample.comp` and `gpu_cull.comp`.
+
+- **Draws** are put together into multi-draw indirect calls. This is where most
+  of the CPU time is saved, and it needs no depth pyramid.
+- **The pyramid** holds the farthest depth of blocks of 8, 16, 32, 64 and 128
+  pixels. One dispatch builds all five levels, reading the depth buffer in place
+  where the device can. No query reads a finer level, so none is made.
+- **A query** takes the finest level on which the object's rectangle covers at
+  most four by four blocks. On the last level it may cover eight by eight; a
+  larger one counts as visible.
+- **Two phases** (`r_occlusionTwoPhase`): the first tests against the pyramid of
+  the previous frame and draws what passes; the second builds the new pyramid and
+  tests everything the first rejected. What the first rejects is always looked at
+  again, so an old pyramid can only cost time.
+- **Without a pyramid** the CPU writes the indirect commands: no compute
+  dispatch, no barrier and no break in the render pass. Auto mode does this when
+  the triangles of the view cannot pay for a pyramid, and while its governor has
+  found that they do not.
+
+Devices without the needed features decline the stage and draw as before. That
+includes OpenGL ES and the OpenGL 2.1 path on macOS.
+
+## Tests
+
+- `openq4-occlusion-culling-core-test`: meshes, folds, gaps, cones, random
+  scenes against ray casts, threads, the schedule and the governor.
+- `openq4-gpu-driven-visibility-test`: the pyramid and its queries against every
+  pixel they stand for, frustum planes and the two phases.
+- `tools/tests/renderer_occlusion_culling.py`: live runs of the staged game. Its
+  cases are `parity`, `sweep`, `live`, `rollback`, `lifetime`, `timing` and
+  `phases`; the head of the file says what each proves.
