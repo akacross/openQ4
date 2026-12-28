@@ -25,7 +25,9 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -466,14 +468,17 @@ def view(room: str) -> str:
 
 
 def client(args, save: Path, cvars: dict[str, str], commands: list[str], extra: list[str] = (),
-           runtime: Path | None = None, map_name: str = MAP[5:]) -> tuple[int, str, float]:
+           runtime: Path | None = None, map_name: str = MAP[5:], tics: int = 0) -> tuple[int, str, float]:
+    """With `tics` the commands start with the load and stop the game after that
+    many frames. Otherwise they wait for the first picture, so by the clock."""
     runtime = runtime or args.runtime
-    commands = ["wait 15", "god", "notarget", "noclip", "g_stopTime 1", "wait 5", *commands, "wait 5", "quit"]
+    commands = [f"wait {tics or 15}", "god", "notarget", "noclip", "g_stopTime 1", "wait 5", *commands, "wait 5", "quit"]
     runner.write_capture_commands(save / "baseoq4/light_profile_lab.cfg", commands)
-    cvars = {**PROFILE, "r_glTier": "auto", **cvars, "fs_game": "baseoq4", "fs_basepath": str(args.basepath),
-             "fs_savepath": str(save), "fs_devpath": str(save), "g_autoExecAfterMapLoad": "light_profile_lab.cfg",
-             "g_autoExecAfterMapLoadDelayMs": "500"}
-    command = [str(executable(runtime, "client")), *runner.startup_args(cvars, save), *extra, "+map", map_name]
+    cvars = {**PROFILE, "r_glTier": "auto", "g_autoExecAfterMapLoadDelayMs": "500", **cvars, "fs_game": "baseoq4",
+             "fs_basepath": str(args.basepath), "fs_savepath": str(save), "fs_devpath": str(save),
+             "g_autoExecAfterMapLoad": "" if tics else "light_profile_lab.cfg"}
+    command = [str(executable(runtime, "client")), *runner.startup_args(cvars, save), *extra, "+map", map_name,
+               *(["+exec", "light_profile_lab.cfg"] if tics else [])]
     code, seconds = runner.run(command, runtime, save / "process.log", args.timeout)
     log = save / "baseoq4/logs/openq4.log"
     text = log.read_text(errors="replace") if log.is_file() else (save / "process.log").read_text(errors="replace")
@@ -679,6 +684,63 @@ def run_selftest(args, api: str) -> dict:
     return {"mode": f"{api}-selftest", "seconds": round(seconds, 1), "problems": problems}
 
 
+def run_pure(args, api: str) -> dict:
+    """A client with a loose file over the packed one, on a pure server and on one that is not.
+
+    Both peers bind 127.0.0.1 only.
+    """
+    problems, found, seconds = [], {}, 0.0
+    port = 28960 if api == "gl" else 28964
+    network = {"fs_game": "baseoq4", "fs_basepath": str(args.basepath), "com_gameMode": "MP", "si_gameType": "DM", "logFile": "2",
+               "logFileName": "logs/openq4.log", "developer": "1", "s_noSound": "1", "in_mouse": "0", "in_joystick": "0",
+               "com_skipLoadingContinue": "1", "net_LANServer": "1", "net_clientDownload": "0", "net_enableIPv4": "1",
+               "net_enableIPv6": "0", "net_ip": "127.0.0.1", "g_autoExecAfterMapLoadDelayMs": "500",
+               "win_allowMultipleInstances" if os.name == "nt" else "sys_allowMultipleInstances": "1"}
+    for pure in ("1", "0"):
+        home = new_save(args.work, f"{api}-pure-{pure}-server")
+        save = new_save(args.work, f"{api}-pure-{pure}-client")
+        loose = save / "baseoq4" / IES / "symmetric.ies"
+        loose.parent.mkdir(parents=True)
+        shutil.copy2(reference.PROFILES / "quadrant.ies", loose)
+        server_log = home / "baseoq4/logs/openq4.log"
+        # An empty dedicated server runs no game frame, and a pure one lets
+        # nobody in before its first. A script to run after the load makes it run some.
+        (home / "baseoq4/light_profile_server.cfg").write_text("echo LIGHT_PROFILE_SERVER_READY\n")
+        command = [str(executable(args.runtime, "ded")), *runner.engine_args({
+            **network, "fs_savepath": str(home), "fs_devpath": str(home), "net_port": str(port), "net_serverDedicated": "1",
+            "si_pure": pure, "si_name": "light profiles", "si_maxPlayers": "2", "si_warmup": "0", "si_mapCycle": "",
+            "g_autoExecAfterMapLoad": "light_profile_server.cfg"}),
+            "+spawnServer", MAP[5:]]
+        with (home / "process.log").open("wb") as stream:
+            server = subprocess.Popen(command, cwd=args.runtime, stdout=stream, stderr=subprocess.STDOUT,
+                                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            try:
+                until = time.monotonic() + 60
+                while time.monotonic() < until and server.poll() is None and not (
+                        server_log.is_file() and "\nLIGHT_PROFILE_SERVER_READY" in server_log.read_text(errors="replace")):
+                    time.sleep(0.5)
+                runner.write_capture_commands(save / "baseoq4/light_profile_lab.cfg", [
+                    "wait 60", 'screenshot "screenshots/player.tga"', "wait 3", "listLightProfiles", "wait 3", "quit"])
+                cvars = {**PROFILE, "r_glTier": "auto", **(VK if api == "vk" else GL), **MAPPED, **network, "fs_savepath": str(save),
+                         "fs_devpath": str(save), "net_port": str(port + 1), "ui_name": "Lamp", "ui_autoJoin": "1", "ui_spectate": "Play",
+                         "ui_retained": "0", "g_autoExecAfterMapLoad": "light_profile_lab.cfg"}
+                code, took = runner.run([str(executable(args.runtime, "client")), *runner.startup_args(cvars, save),
+                                         "+connect", f"127.0.0.1:{port}"], args.runtime, save / "process.log", 90)
+            finally:
+                server.kill()
+                server.wait()
+        seconds += took
+        log = save / "baseoq4/logs/openq4.log"
+        text = log.read_text(errors="replace") if log.is_file() else ""
+        problems += [f"si_pure {pure}: exit {code}"] if code else []
+        problems += [f"si_pure {pure}: {line}" for line in renderer_errors(text)]
+        match = re.search(rf"file {IES}/symmetric\.ies: \S+, symmetry (\w+)", text)
+        found[pure] = match[1] if match else None
+    if found != {"1": "rotational", "0": "quadrant"}:
+        problems.append(f"the file each client drew with: {found}")
+    return {"mode": f"{api}-pure", "seconds": round(seconds, 1), "symmetry": found, "problems": problems}
+
+
 def run_editor(args, api: str) -> dict:
     """The level editor's 3D view shows a selected light's distribution, and nothing for a plain one."""
     save = new_save(args.work, f"{api}-editor")
@@ -711,10 +773,11 @@ def run_editor(args, api: str) -> dict:
 
 
 DRILLS = {f"{api}-{name}": (run, api) for api in ("gl", "vk")
-          for name, run in (("lifetime", run_lifetime), ("stereo", run_stereo), ("restricted", run_restricted), ("selftest", run_selftest),
+          for name, run in (("lifetime", run_lifetime), ("stereo", run_stereo), ("restricted", run_restricted), ("selftest", run_selftest), ("pure", run_pure),
                             ("editor", run_editor))}
 
 
+STOCK_TICS = 180
 STOCK_MAPS = ("game/airdefense1", "game/medlabs", "game/storage2")
 # The last set follows others that ran with profiles on, so it is also the
 # picture after switching them off live.
@@ -753,27 +816,47 @@ def run_stock(args, api: str) -> dict:
     keys = sorted({key for changes in sets.values() for key in changes})
     for name in args.map or STOCK_MAPS:
         views = stock_views(args.basepath, name)
-        hashes = {}
-        for label, runtime in (("candidate", args.runtime), ("baseline", args.baseline.resolve())):
+        hashes, errors, levels = {}, {}, {}
+        # The baseline runs twice: a picture it does not repeat proves nothing.
+        for label, runtime in (("candidate", args.runtime), ("baseline", args.baseline.resolve()), ("control", args.baseline.resolve())):
             save = args.work / "runs" / f"stock-{api}-{name.split('/')[-1]}-{label}"
             shutil.rmtree(save, ignore_errors=True)
             (save / "baseoq4").mkdir(parents=True)
             commands = []
             for set_name, changes in sets.items():
-                commands += [f'set {key} "{changes.get(key, PROFILE.get(key, "0"))}"' for key in keys]
+                usual = {**PROFILE, **(VK if api == "vk" else GL)}
+                commands += [f'set {key} "{changes.get(key, usual.get(key, "0"))}"' for key in keys]
                 for i, position in enumerate(views):
                     commands += [position, "wait 30", f'screenshot "screenshots/{set_name}-{i}.tga"', "wait 3"]
-            base = VK if api == "vk" else GL
-            code, text, seconds = client(args, save, base, commands, runtime=runtime, map_name=name)
+            # One game tic a frame from the load on, and nothing that runs by the
+            # clock or by chance: effects, particles and the screens in the world.
+            base = {**(VK if api == "vk" else GL), "com_fixedTic": "1", "bse_enabled": "0", "r_skipGuiShaders": "1",
+                    "r_skipParticles": "1"}
+            code, text, seconds = client(args, save, base, commands, runtime=runtime, map_name=name,
+                                         tics=STOCK_TICS)
             result["problems"] += [f"{name} {label}: exit {code}"] if code else []
-            result["problems"] += [f"{name} {label}: {line}" for line in renderer_errors(text)]
+            errors[label] = renderer_errors(text)
             for shot in sorted((save / "baseoq4/screenshots").glob("*.tga")):
-                hashes.setdefault(shot.stem, {})[label] = hashlib.sha256(picture(shot)).hexdigest()
-        same = sum(h.get("candidate") == h.get("baseline") for h in hashes.values())
-        result["maps"][name] = {"views": len(hashes), "identical": same, "different pictures": len({str(h) for h in hashes.values()})}
+                rgb = picture(shot)
+                hashes.setdefault(shot.stem, {})[label] = hashlib.sha256(rgb).hexdigest()
+                levels[shot.stem] = sum(rgb) / len(rgb)
+        steady = {view_name: h for view_name, h in hashes.items() if h.get("baseline") == h.get("control")}
+        same = sum(h.get("candidate") == h.get("baseline") for h in steady.values())
+        result["maps"][name] = {"views": len(hashes), "repeatable": len(steady), "identical": same,
+                                "lit": sum(levels[view_name] >= 0.5 for view_name in steady),
+                                "different pictures": len({h["baseline"] for h in steady.values()}),
+                                "not judged": sorted(set(hashes) - set(steady)),
+                                "renderer errors": {label: len(lines) for label, lines in errors.items()}}
+        if len(errors["candidate"]) > max(len(errors["baseline"]), len(errors["control"])):
+            result["problems"] += [f"{name}: {line}" for line in sorted(set(errors["candidate"]))]
+        # Black frames are identical too, and so is a picture that never changes.
+        if result["maps"][name]["lit"] < 0.5 * len(hashes) or result["maps"][name]["different pictures"] < len(views) + 2:
+            result["problems"].append(f"{name}: the pictures show too little to compare")
+        if len(steady) < 0.6 * len(hashes):
+            result["problems"].append(f"{name}: the baseline repeats only {len(steady)} of its own {len(hashes)} pictures")
         if len(hashes) != len(views) * len(sets):
             result["problems"].append(f"{name}: {len(hashes)} pictures")
-        result["problems"] += [f"{name} {view_name}: differs" for view_name, h in sorted(hashes.items())
+        result["problems"] += [f"{name} {view_name}: differs" for view_name, h in sorted(steady.items())
                                if h.get("candidate") != h.get("baseline")]
         print(f"     {name}: {result['maps'][name]}", flush=True)
     return result
