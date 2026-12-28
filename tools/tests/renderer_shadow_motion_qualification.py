@@ -93,7 +93,9 @@ CASES = [
          cvars={"g_showHud": "0", "ui_showGun": "0"}, images=True),
     Case("split", "receivers with two-cube point shadows and per-face cube refreshes on",
          cvars={"g_showHud": "0", "ui_showGun": "0", "r_shadowMapPointSplit": "1",
-                "r_shadowMapPointFaceCache": "1"}, images=True, split=True),
+                # Count every view. Whether a face refresh is among them is up to
+                # the map's own events; renderer_point_shadow_split.py makes them.
+                "r_shadowMapPointFaceCache": "1", "r_shadowMapReportInterval": "1"}, images=True, split=True),
 ]
 # Receiver images: bytes outside the noise mask that may differ between the
 # warm and fresh captures (a stale or doubled caster changes far more).
@@ -169,8 +171,10 @@ def evaluate(case: Case, backend: str, data: dict) -> list[str]:
     if case.split:
         if not sum(number(row, "splitPasses") for row in data["pointCubes"]):
             problems.append("no point light was split")
-        if not sum(number(row, "facesKept") for row in data["pointCubes"]):
-            problems.append("no cube refresh kept a face")
+        copied = sum(1 for row in data["pointCubes"]
+                     if number(row, "staticCopies") and row.get("declined") == "none")
+        if copied:
+            problems.append(f"{copied} views copied a static cube without giving a reason")
     if backend == "gl":
         if len(data["glPlans"]) < 10:
             return [f"only {len(data['glPlans'])} shadow-plan reports"]
