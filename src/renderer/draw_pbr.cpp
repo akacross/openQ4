@@ -1134,7 +1134,7 @@ static const char *RB_GLPBR_EnvironmentFragment( void ) {
 		"	float fold = max( -bent.z, 0.0 );\n"
 		"	bent.x += bent.x >= 0.0 ? -fold : fold;\n"
 		"	bent.y += bent.y >= 0.0 ? -fold : fold;\n"
-		"	return SafeNormalize( bent );\n"
+		"	return PBRSafeNormalize( bent );\n"
 		"}\n"
 		"void main() {\n"
 		"	PBRParallaxBegin();\n"
@@ -1170,7 +1170,7 @@ static const char *RB_GLPBR_EnvironmentFragment( void ) {
 		// wide enough to lean the same way.
 		"	vec3 ambientNormal = PBRBentNormal( n );\n"
 		"	vec3 reflection = uPBRScreenAO.w > 0.5\n"
-		"		? reflect( -v, SafeNormalize( mix( n, ambientNormal, roughness * roughness ) ) ) : reflect( -v, n );\n"
+		"		? reflect( -v, PBRSafeNormalize( mix( n, ambientNormal, roughness * roughness ) ) ) : reflect( -v, n );\n"
 		"	float lod = roughness * 6.0;\n"
 		"	int low = int( floor( lod ) );\n"
 		// The analytic studio environment lights only the laboratory

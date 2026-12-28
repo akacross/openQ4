@@ -97,11 +97,42 @@ def validate_opt_in() -> None:
         "meson_sources.py: the OpenGL owner stays out of the Vulkan and OpenGL ES modules"
 
 
+GLSL_BUILTINS = set(
+    "abs all any ceil clamp cross dFdx dFdy dot equal exp exp2 float floor fract fwidth greaterThan greaterThanEqual int "
+    "inversesqrt length lessThan lessThanEqual log log2 mat3 max min mix mod normalize pow reflect sign sin smoothstep "
+    "sqrt step texture texture2D texture2DLod texture3D textureCube textureLod textureSize vec2 vec3 vec4 ivec2 ivec3 "
+    "bool bvec2 bvec3 cos texelFetch ftransform isinf isnan texture2DProj transpose".split())
+
+
+def validate_embedded_pbr_calls() -> None:
+    """Every function the OpenGL PBR programs call exists in some GLSL library.
+
+    Their text is compiled by the driver, and only in a scene with PBR
+    materials: a name that no library defines loses all their ambient light.
+    """
+    source = read(RENDERER / "draw_pbr.cpp")
+    # Its own GLSL, that of the libraries whose headers it includes, and that of
+    # the shadow receivers its lighting is spliced into.
+    defined = set(re.findall(r"\b(?:float|vec[234]|mat3|bool|int|void)\s+(\w+)\s*\(", source))
+    for name in re.findall(r'(?m)^#include "([^"]+)"', source):
+        library = read(RENDERER / name)
+        defined.update(re.findall(r"\b(\w+)\s*\(", library) + re.findall(r"#define\s+(\w+)", library))
+    defined.update(re.findall(r"#define\s+(\w+)", source))
+    for name in ("shadow_interaction.fs", "shadow_point_interaction.fs"):
+        defined.update(re.findall(r"\b(?:float|vec[234])\s+((?:Evaluate|Sample)\w+)\s*\(", read(PROGRAMS / name)))
+    code = re.sub(r"/\*.*?\*/|^\s*//[^\n]*", "", source, flags=re.S | re.M)
+    text = "\n".join(literal for literal in re.findall(r'"((?:[^"\\]|\\.)*)"', code) if ";" in literal or "{" in literal or "?" in literal)
+    called = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", text)) - {"if", "for", "while", "return", "defined"}
+    unknown = sorted(name for name in called - defined - GLSL_BUILTINS)
+    assert not unknown, f"draw_pbr.cpp: GLSL calls functions nothing defines: {', '.join(unknown)}"
+
+
 def main() -> int:
     try:
         validate_shared_shader_text()
         validate_agreed_numbers()
         validate_opt_in()
+        validate_embedded_pbr_calls()
     except AssertionError as error:
         print(f"renderer_surface_buffer_contract: FAILED - {error}")
         return 1
