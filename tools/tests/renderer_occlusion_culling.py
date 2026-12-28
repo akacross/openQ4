@@ -15,8 +15,9 @@ runs one case per launch:
             on. The pictures have to be the same bytes.
   lifetime  vid_restart, a change of the window size and a change of map with
             culling on.
-  timing    OFF-ON-ON-OFF legs of one view per mode, with the time of every
-            frame, the GPU's frame time and the drift between the OFF legs.
+  timing    OFF-ON-ON-OFF legs per mode in the map's first view, or in each
+            --view, with the time of every frame, the GPU's frame time and the
+            drift between the OFF legs.
   phases    Vulkan only: the GPU time of the depth passes of frozen views, by
             timestamp, without culling and with each stage.
 
@@ -416,15 +417,15 @@ def percentile(values: list[float], p: float) -> float:
 def case_timing(opts, scene: str) -> list[str]:
     failures: list[str] = []
     lines = ["wait 60", "god", "notarget", "noclip", "g_showHud 0", "ui_showGun 0"]
-    lines += [f"setviewpos {opts.view[0] if opts.view else SCENES[scene][1][0]}", "wait 30"]
     if not opts.sweep_camera and not opts.multiplayer:
-        lines.append("g_stopTime 1")
-    lines += ["waitMsec 1500"]
+        lines += ["wait 30", "g_stopTime 1"]
+    views = opts.view or SCENES[scene][1][:1]
     legs = []
-    for stage, mode in opts.timed:
+    for v, stage, mode in [(v, *timed) for v in range(len(views)) for timed in opts.timed]:
+        lines += [f"setviewpos {views[v]}", "waitMsec 1500"] if (stage, mode) == opts.timed[0] else []
         for i, on in enumerate((False, True, True, False) * opts.rounds):
-            name = f"{stage}{mode}_{i}_{'on' if on else 'off'}"
-            legs.append((f"{stage} mode {mode}", i, on, name))
+            name = f"v{v}_{stage}{mode}_{i}_{'on' if on else 'off'}"
+            legs.append((f"v{v} {stage} mode {mode}", i, on, name))
             lines += select(stage, mode if on else 0) + ["r_rendererMetrics 0", f"waitMsec {opts.settle}", "r_rendererMetrics 1", "rendererOcclusionStatus reset"]
             if opts.sweep_camera:
                 lines.append(f"benchmarkViewSweep 360 {opts.leg}")

@@ -48,6 +48,11 @@ An object found visible is asked again after 1, 2, 4 up to 16 frames and a few
 more that differ per object; a hidden one is asked every frame. Each view asks
 for at most 32 new occluders in auto mode.
 
+**Jobs.** The front end collects the questions of a view, answers them and then
+applies the answers in the order of the questions, lights before all else. With
+64 questions or more, up to eight frame jobs share the middle step, each with
+working storage of its own. An answer does not depend on the job that gives it.
+
 **What hidden things still do.** An object can be out of sight and still have a
 part in the picture. These rules keep it:
 
@@ -74,7 +79,9 @@ scene and translucent PBR materials. A new feature of this kind belongs in
 `R_Occ_FeaturesShareTheView`.
 
 **Auto mode.** `OcclusionGovernor_t` compares the stage's measured time with the
-estimated cost of what it removed. It looks at 32 frames after 16 to settle,
+estimated cost of what it removed (`OCC_SAVED_*`, fitted to measured frame
+times; a hidden surface saves about 4 us on OpenGL and 1 us on Vulkan, a hidden
+light with a shadow 40 to 55 us). It looks at 32 frames after 16 to settle,
 starts at a profit of 1.5 and stops below 1.0, then rests 256 frames and twice as
 long after each failed trial, up to 2048. The same history always gives the same
 decisions. Views that the portals already hold to a room or two
