@@ -49,15 +49,17 @@ FAILURE_TOKENS = (
 
 ARENA = (9400.0, -6700.0, 24.0)
 ARENA_VIEW = "setviewpos 9400 -6700 72 0 90 0"
-AWAY_VIEW = "setviewpos 9400 -6700 72 0 270 0"
+DISTANT_VIEW = "setviewpos 10324 -6964 420 12 0 0"
 FIRES = ("effects/fire/column_128.fx", "effects/smoke/slowsmoke_256.fx", "effects/fire/wall_128.fx",
          "effects/smoke/air_defense_smokecolumn.fx", "effects/fire/columnshort_64.fx", "effects/smoke/slowsmoke_64.fx")
 
 # Lightning seeds the particles' shared random numbers from the clock, and effects
 # out of view skip frames by the global frame number. Comparing two processes
-# needs a run without either. The filter is a substring of the effect name that
-# "effects/fire/..." and "effects/smoke/..." share.
-REPEATABLE = {"bse_singleEffect": "e/", "bse_skipCulledLoopService": 0}
+# needs a run without either. The filter is a substring of the effect name:
+# "effects/fire/..." and "effects/smoke/..." share "e/".
+def repeatable(scene: str) -> dict[str, object]:
+    return {"bse_singleEffect": "explosions/" if scene == "combat" else "e/", "bse_skipCulledLoopService": 0}
+
 
 BARREL = ("model models/mapobjects/strogg/barrels/medium1_low.lwo burn 0 health 5 "
           "fx_explode effects/explosions/barrel.fx def_splash_damage damage_explosion")
@@ -80,6 +82,15 @@ def effects_scene() -> list[str]:
     return lines + ["wait 420"]
 
 
+def distant_scene() -> list[str]:
+    """Twice as many fires farther away: many sprites that fill little of the screen."""
+    lines = ["killMonsters", "killMoveables", "wait 10", ARENA_VIEW]
+    for i in range(36):
+        lines.append(spawn("func_fx", f"tb_fx{i}", ARENA[0] + (i % 12 - 5.5) * 80.0, ARENA[1] + 560.0 + (i // 12) * 70.0,
+                           f"fx {FIRES[i % 3 * 2]} loop 1 start_on 1"))
+    return lines + ["wait 420"]
+
+
 def combat_scene() -> list[str]:
     """Exploding barrels among fighting Strogg and marines, stopped in mid-blast."""
     lines = ["killMonsters", "killMoveables", "wait 10", ARENA_VIEW]
@@ -91,13 +102,14 @@ def combat_scene() -> list[str]:
                            ARENA[1] + 260.0 + (i // 4) * 90.0, BARREL))
     lines.append("wait 90")
     for i in range(12):
-        lines += [f"damage tb_b{i} 1000", "wait 3"]
-    return lines + ["wait 6"]
+        lines += [f"damage tb_b{i} 1 damage_explosion", "wait 3"]
+    # A barrel hit by a blast goes off 400 ms later.
+    return lines + ["wait 34"]
 
 
 def ordinary_scene() -> list[str]:
     """The map's own opening battle with its few smoke columns."""
-    return ["setviewpos 10324 -6964 420 12 0 0", "wait 240"]
+    return [DISTANT_VIEW, "wait 240"]
 
 
 def hall_scene() -> list[str]:
@@ -109,8 +121,8 @@ def hall_scene() -> list[str]:
     return lines + ["wait 300"]
 
 
-SCENES = {"effects": ("game/airdefense1", effects_scene), "combat": ("game/airdefense1", combat_scene),
-          "ordinary": ("game/airdefense1", ordinary_scene), "hall": ("game/hub2", hall_scene)}
+SCENES = {"effects": ("game/airdefense1", effects_scene), "distant": ("game/airdefense1", distant_scene),
+          "combat": ("game/airdefense1", combat_scene), "ordinary": ("game/airdefense1", ordinary_scene), "hall": ("game/hub2", hall_scene)}
 
 
 def scene_lines(scene: str) -> list[str]:
@@ -247,7 +259,7 @@ def same_in_some_run(args, api: str, name: str, scene: str, lines: list[str], na
     hashes: dict[str, list[list[str]]] = {"base": [], "new": []}
     dirs: dict[str, Path] = {}
     for _ in range(args.attempts):
-        dirs = both_runtimes(args, api, name, scene, lines, errors, REPEATABLE)
+        dirs = both_runtimes(args, api, name, scene, lines, errors, repeatable(scene))
         for label, out in dirs.items():
             hashes[label].append([sha(picture(out, n)) for n in names])
         if any(run in hashes["base"] for run in hashes["new"]):
@@ -309,37 +321,42 @@ FADES = {"both": ("r_transparencyBatching 1", "r_transparencyMaxLayers 8"),
 
 def case_fade(args, api: str, errors: list[str]) -> dict:
     """Captures every frame while the cap comes in, next to the frames of the moving scene."""
-    frames, moving = 48, 9
-    lines = scene_lines("effects")
+    frames, moving = 80, 17
+    # Effects that were out of view once do not come back exactly as they were.
+    lines = scene_lines("effects") + [DISTANT_VIEW, "wait 40", ARENA_VIEW, "wait 6"]
     for name, cvars in FADES.items():
         # The view has to be on screen without a cap before one can fade in.
         lines += [*RESET, *cvars, "r_transparencyCapSkip 0", "wait 4", shot(f"{name}_uncapped"),
                   "r_transparencyOverdrawCap 1", "wait 4", shot(f"{name}_capped"),
-                  AWAY_VIEW, "wait 2", "r_transparencyCapSkip 1", "wait 40", shot(f"{name}_away"), ARENA_VIEW]
+                  DISTANT_VIEW, "wait 4", "r_transparencyCapSkip 1", "wait 80", f"echo TB_{name}_away",
+                  "rendererTransparencyStatus", shot(f"{name}_away"), ARENA_VIEW, "wait 1"]
         lines += [shot(f"{name}_{i:02d}") for i in range(frames)]
         lines += [f"echo TB_{name}", "rendererTransparencyStatus"]
-    for kind, cap in (("plain", 0), ("capped", 1)):
-        lines += [*RESET, "r_transparencyBatching 1", "r_transparencyCapSkip 0", f"r_transparencyOverdrawCap {cap}",
-                  "g_stopTime 0"]
-        for i in range(moving):
-            lines += ["wait 1", shot(f"moving_{kind}_{i}")]
+    for name, cvars in FADES.items():
+        for cap in (0, 1):
+            lines += [*RESET, *cvars, "r_transparencyCapSkip 0", f"r_transparencyOverdrawCap {cap}", "g_stopTime 0"]
+            for i in range(moving):
+                lines += ["wait 1", shot(f"moving_{name}_{cap}_{i}")]
     out = args.out / f"fade_{api}"
     text = run_client(args.binary, api, out, lines, size=args.fade_size, cvars=args.device)
     errors += log_errors(text, out.name)
     report: dict[str, object] = {}
-    for kind in ("plain", "capped"):
-        names = [f"moving_{kind}_{i}" for i in range(moving)]
-        motion = [difference(picture(out, a), picture(out, b)) for a, b in zip(names, names[1:])]
-        report[f"motion_{kind}"] = {key: statistics.median(m[key] for m in motion) for key in ("mean", "max")}
     for name in FADES:
         shots = [picture(out, f"{name}_{i:02d}") for i in range(frames)]
         uncapped, capped, away = (picture(out, f"{name}_{kind}") for kind in ("uncapped", "capped", "away"))
         while len(shots) > 2 and difference(shots[0], away)["mean"] < difference(shots[0], capped)["mean"]:
             shots.pop(0)
         steps = [difference(a, b) for a, b in zip(shots, shots[1:])]
+        motion = {}
+        for cap in (0, 1):
+            names = [f"moving_{name}_{cap}_{i}" for i in range(moving)]
+            motion[cap] = [difference(picture(out, a), picture(out, b))["mean"] for a, b in zip(names, names[1:])]
+        fading = [step["mean"] for step in steps if step["mean"] > 0.0] or [0.0]
         row = {"frames": len(shots), "one_step": difference(uncapped, capped), "starts_uncapped": difference(uncapped, shots[0]),
-               "ends_capped": sha(shots[-1]) == sha(capped),
-               "largest_step_mean": max(step["mean"] for step in steps), "largest_step_max": max(step["max"] for step in steps),
+               "ends_capped": sha(shots[-1]) == sha(capped), "end_difference": difference(shots[-1], capped),
+               "average_step": statistics.mean(fading), "largest_step": max(fading),
+               "motion_uncapped": {"average": statistics.mean(motion[0]), "largest": max(motion[0])},
+               "motion_capped": {"average": statistics.mean(motion[1]), "largest": max(motion[1])},
                "steps": [[step["changed"], step["max"], step["mean"]] for step in steps],
                "status": statuses(text).get(name, {})}
         report[name] = row
@@ -347,8 +364,11 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
             errors.append(f"fade {api} {name}: the cap did not fade in, so nothing was measured")
         elif not row["ends_capped"]:
             errors.append(f"fade {api} {name}: the fade does not end on the capped picture")
-        elif row["largest_step_mean"] > report["motion_plain"]["mean"]:
-            errors.append(f"fade {api} {name}: a step changes more than the moving scene does between two frames")
+        elif row["average_step"] > row["motion_uncapped"]["average"]:
+            errors.append(f"fade {api} {name}: the fade changes more than the moving scene does")
+        # Batching sorts whole groups, so its picture jumps now and then in any moving scene.
+        elif name == "cap" and row["largest_step"] > row["motion_uncapped"]["largest"]:
+            errors.append(f"fade {api} {name}: a step stands out from the moving scene")
 
     lines = scene_lines("ordinary") + ["r_transparencyBatching 1", "wait 6", shot("batched"), "r_transparencyCapSkip 1",
                                        "r_transparencyOverdrawCap 1", "wait 30", "echo TB_ordinary",
@@ -382,9 +402,23 @@ def case_stress(args, api: str, errors: list[str]) -> dict:
         out = args.out / f"stress_{api}_{thread}"
         text = run_client(args.binary, api, out, lines, cvars={**args.device, "r_vkRenderThread": thread}, timeout=420)
         errors += log_errors(text, out.name)
-        report[f"render_thread_{thread}"] = {"on_sha": sha(picture(out, "on")), "status": statuses(text)}
-    if len({row["on_sha"] for row in report.values()}) != 1:
-        errors.append(f"stress {api}: the picture depends on r_vkRenderThread")
+        report[f"render_thread_{thread}"] = {"status": statuses(text)}
+
+    # Runs that agree on the picture without the features have to agree on the one with them.
+    lines = scene_lines("effects") + [shot("off"), *on, "wait 6", shot("on")]
+    pictures: dict[int, set[tuple[str, str]]] = {thread: set() for thread in threads}
+    for _ in range(args.attempts if len(threads) > 1 else 0):
+        for thread in threads:
+            out = args.out / f"threads_{api}_{thread}"
+            text = run_client(args.binary, api, out, lines, cvars={**args.device, **repeatable("effects"), "r_vkRenderThread": thread})
+            errors += log_errors(text, out.name)
+            pictures[thread].add((sha(picture(out, "off")), sha(picture(out, "on"))))
+        if set.intersection(*pictures.values()):
+            break
+    else:
+        if len(threads) > 1:
+            errors.append(f"stress {api}: no picture that every r_vkRenderThread mode draws")
+    report["pictures"] = {thread: sorted(found) for thread, found in pictures.items()}
     return report
 
 

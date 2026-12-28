@@ -59,7 +59,7 @@ static constexpr int MAX_LAYERS_CAP = 64;
 static constexpr int MAX_CLIP_POLY_VERTS = 16;
 
 // Frames in which capping fades in or out.
-static constexpr int CAP_FADE_STEPS = 32;
+static constexpr int CAP_FADE_STEPS = 64;
 
 enum TransparencyStream_t : uint8_t {
 	STREAM_ABSORBING = 0,
