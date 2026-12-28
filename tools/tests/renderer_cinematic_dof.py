@@ -44,6 +44,8 @@ TIC_MSEC = 16
 # How far, in camera frames, a capture may land from the frame it asks for.
 FRAME_TOLERANCE = 3
 TIMED_OUT = -1000
+# Tics drawn before a capture, so textures and pipelines the shot needs are there.
+DRAWN_TICS = 60
 
 
 @dataclass(frozen=True)
@@ -68,7 +70,6 @@ class Scene:
     lead: int						# tics from those commands to the camera's frame 0
     shots: tuple[Shot, ...]
     settle: int = 60				# tics of play before the start commands
-    fast: int = 0					# tics of the lead to play without drawing the 3D view
     scripted: bool = False			# also check that sys.setDepthOfField takes over
     game: str = "baseoq4"
     needs: str = ""					# user-supplied content this scene depends on
@@ -83,62 +84,141 @@ SCENES: dict[str, Scene] = {
         map="game/airdefense1", camera="cin_camera_intro_cin_1", frames=3452,
         cuts=(1570, 1663, 1697, 1785, 1821, 1886, 1926, 2014, 2052, 2130, 2310, 2472, 2499, 2546, 2605, 2629, 2672,
               2756, 2808, 2891, 2945, 3005, 3109, 3118, 3185, 3287, 3340, 3384, 3412),
-        start=(), lead=0, settle=0, shots=()),
+        start=(), lead=0, settle=0,
+        shots=(
+            Shot("space", 20, "airdefense1_intro_space_start", effect=False, near=4000),
+            Shot("soldier", 350, "airdefense1_intro_soldier", "ad_intro_parts_1"),
+            Shot("mothership", 1340, "airdefense1_intro_motherships", "env_destroyer_1"),
+            Shot("strauss", 2653, "airdefense1_intro_dropship"),
+            Shot("voss", 2829, "airdefense1_intro_dropship"),
+            Shot("chase", 3315, "airdefense1_intro_chase", "env_dropship_mini_b_1"),
+        )),
     "airdefense1_wakeup": Scene(
         map="game/airdefense1", camera="cin_opening", frames=1066, cuts=(),
-        start=(), lead=8920, settle=0, fast=8900, shots=()),
+        start=(), lead=8920, settle=0,
+        shots=(
+            Shot("medic", 340, "airdefense1_crash_wakeup", "char_marine_wounded_medic"),
+            Shot("marine", 673, "airdefense1_crash_wakeup", "ad_intro_char_marine_5"),
+            Shot("harvester", 1007, "airdefense1_crash_wakeup", "monster_harvester_1"),
+        )),
     "mcc_1": Scene(
         map="game/mcc_1", camera="cin_camera_mcc1_briefing_1", frames=2732,
         cuts=(319, 387, 453, 557, 624, 763, 898, 968, 1077, 1161, 1308, 1401, 1468, 1568, 1939, 1987, 2149, 2288,
               2381, 2427, 2504, 2566),
-        start=("trigger trigger_once_61",), lead=0, shots=()),
+        start=("trigger trigger_once_61",), lead=0,
+        shots=(
+            Shot("kane", 143, "mcc1_briefing", "cin_mcc1_player"),
+            Shot("rhodes", 420, "mcc1_briefing", "cin_mcc1_rhodes"),
+            Shot("hologram", 840, "mcc1_hologram", "cin_mcc1_strassa"),
+            Shot("voss", 1272, "mcc1_briefing", "cin_mcc1_voss"),
+            Shot("map", 1657, "mcc1_screen_map", effect=False),
+            Shot("end", 2560, "mcc1_briefing", "cin_mcc1_voss"),
+        )),
     "mcc_2": Scene(
         map="game/mcc_2", camera="cin_camera_mcc2_briefing", frames=3064,
         cuts=(320, 404, 473, 537, 579, 664, 824, 891, 956, 1160, 1283, 1387, 1511, 1751, 1817, 1986, 2206, 2305,
               2460, 2540, 2679, 2745, 2838, 2963),
         # the player wakes from surgery first, behind three fades of the whole screen
-        start=("trigger trigger_once_76",), lead=0, settle=1500, shots=()),
+        start=("trigger trigger_once_76",), lead=0, settle=1900, shots=()),
     "hangar1": Scene(
         map="game/hangar1", camera="cin_gunner_intro_cam", frames=210, cuts=(80, 154),
-        start=("trigger trigger_once_corey_2_corey_new",), lead=16, shots=()),
+        start=("trigger trigger_once_corey_2_corey_new",), lead=16,
+        shots=(
+            Shot("kane", 12, "hangar1_gunner_kane", "cinematicPlayerA"),
+            Shot("rack", 48, "hangar1_gunner_rack", near=150, far=680),
+            Shot("gunner", 120, "hangar1_gunner_intro", "first_gunner"),
+        )),
     "convoy2b": Scene(
         map="game/convoy2b", camera="cin_cam", frames=469, cuts=(161, 237, 442),
-        start=("trigger trigger_once_72",), lead=13, shots=()),
+        start=("trigger trigger_once_72",), lead=13,
+        shots=(
+            Shot("tanks", 98, "convoy2b_tanks", "cin_gev1"),
+            Shot("harvester", 217, "convoy2b_harvester", "cin_harvester"),
+            Shot("stride", 311, "convoy2b_harvester", "cin_harvester"),
+        )),
     "hub2_protectors": Scene(
         map="game/hub2", camera="cin_hub2cam2", frames=534, cuts=(199, 270, 306, 392),
-        start=("trigger trigger_once_32",), lead=0, shots=()),
+        start=("trigger trigger_once_32",), lead=0,
+        shots=(
+            Shot("kane", 123, "hub2_secondary", "kane"),
+            Shot("protector", 337, "hub2_secondary", "plant_sp1"),
+            Shot("ambush", 440, "hub2_secondary", "kane_4"),
+        )),
     "hub2_makron": Scene(
         map="game/hub2", camera="cin_hub2cam_1", frames=300, cuts=(),
-        start=("script map_hub2::makron_hurtme()",), lead=125, shots=()),
+        start=("script map_hub2::makron_hurtme()",), lead=125,
+        shots=(
+            Shot("arrival", 98, "hub2_makron_capture", "cinematic_makron"),
+            Shot("head_out", 112, "hub2_makron_capture", "cinematic_makron"),
+            Shot("grab", 250, "hub2_makron_capture", "cinematic_makron"),
+        )),
     "medlabs_voss": Scene(
         map="game/medlabs", camera="cin_cam", frames=503, cuts=(122, 217, 265, 411, 436, 450, 467),
-        start=("trigger cin_trigger", "wait 60", "trigger cin_trigger_1"), lead=0, shots=()),
+        start=("trigger cin_trigger", "wait 60", "trigger cin_trigger_1"), lead=0,
+        shots=(
+            Shot("arrival", 98, "medlabs_voss", "cin_voss"),
+            Shot("kane", 247, "medlabs_voss", "cin_kane"),
+            Shot("voss", 320, "medlabs_voss", "cin_voss"),
+        )),
     "medlabs_anderson": Scene(
         map="game/medlabs", camera="cin_med_anderson", frames=1114,
         cuts=(96, 284, 393, 453, 521, 561, 580, 599, 636, 740, 802, 838, 909, 997),
-        start=("trigger trigger_once_132",), lead=16, shots=()),
+        start=("trigger trigger_once_132",), lead=16,
+        shots=(
+            Shot("lurker", 235, "medlabs_anderson_lurker", "adeath_sci"),
+            Shot("table", 504, "medlabs_anderson_death", "adeath_anderson_2"),
+            Shot("glass", 688, "medlabs_anderson_death", "adeath_anderson_2"),
+        )),
     "recomp": Scene(
         map="game/recomp", camera="cin_recomp_cam_1", frames=224, cuts=(60, 92, 146, 165),
         # the first trigger arms it, as the map's own does
-        start=("trigger light_tankcin_trig", "wait 4", "trigger light_tankcin_trig"), lead=0, shots=()),
+        start=("trigger light_tankcin_trig", "wait 4", "trigger light_tankcin_trig"), lead=0,
+        shots=(
+            Shot("kane", 24, "recomp_kane", "recomp_character_kane_1"),
+            Shot("rack", 48, "recomp_lighttank_rack", near=80, far=460),
+            Shot("tank", 121, "recomp_lighttank", "lighttank_cin"),
+        )),
     "putra_doorsmash": Scene(
         map="game/putra", camera="cin_putra_doorsmash_cam_1", frames=279, cuts=(50, 168, 209),
-        start=("script map_putra::fattyAcidBath()",), lead=63, shots=()),
+        start=("script map_putra::fattyAcidBath()",), lead=63,
+        shots=(
+            Shot("roar", 118, "putra_doorsmash", "monster_fatty"),
+            Shot("door", 241, "putra_doorsmash", "monster_fatty"),
+        )),
     "putra_explode": Scene(
         map="game/putra", camera="cin_putra_explode_cam_1", frames=545, cuts=(),
-        start=("script map_putra::feedFatty()",), lead=0, shots=()),
+        start=("script map_putra::feedFatty()",), lead=0,
+        shots=(
+            Shot("window", 30, "putra_explode", "monster_fatty"),
+            Shot("belly", 310, "putra_explode", "monster_fatty"),
+            Shot("death", 400, "putra_explode", "monster_fatty"),
+        )),
     "waste": Scene(
         map="game/waste", camera="cin_waste_bb_cam_1", frames=581, cuts=(85,),
-        start=("trigger triggerBoss",), lead=0, shots=()),
+        start=("trigger triggerBoss",), lead=0,
+        shots=(
+            Shot("hall", 60, "waste_bossbuddy_entry", "monster_bossbuddy_1", near=600, far=900),
+            Shot("voss", 180, "waste_bossbuddy", "monster_bossbuddy_1"),
+        )),
     "storage2": Scene(
         map="game/storage2", camera="cin_camera_iron_maiden_1", frames=619, cuts=(125, 216, 430, 474, 530),
-        start=("trigger trigger_relay_32",), lead=0, shots=()),
+        start=("trigger trigger_relay_32",), lead=0,
+        shots=(
+            Shot("kane", 60, "storage2_kane", "storage_stroggified_kane_1"),
+            Shot("rack", 107, "storage2_casket_rack", near=140, far=620),
+            Shot("maiden", 200, "storage2_iron_maiden", "tsd_maiden"),
+        )),
     "core2_kane": Scene(
         map="game/core2", camera="cam_gameEnd_1", frames=650, cuts=(140, 509),
-        start=("script map_core::playEndingCinematic()",), lead=0, shots=()),
+        start=("script map_core::playEndingCinematic()",), lead=0,
+        shots=(
+            Shot("walk", 98, "core2_outro_1", "npc_kane_1"),
+            Shot("face", 196, "core2_outro_1", "npc_kane_1"),
+            Shot("leave", 565, "core2_outro_1", "npc_kane_1"),
+        )),
     "core2_squad": Scene(
         map="game/core2", camera="cam_gameEnd_2", frames=1805, cuts=(190, 717, 1050, 1256, 1532),
-        start=("script map_core::playEndingCinematic()",), lead=1690, fast=1680, shots=()),
+        start=("script map_core::playEndingCinematic()",), lead=1690, shots=()),
     "awakening_m01": Scene(
         map="game/m01_stranarus_trench1", camera="intro_unit1_seq_6_cam_1", frames=330 * CAMERA_FPS, cuts=(),
         start=(), lead=0, settle=0, game="q4xbase", needs="The Awakening", animated=False, shots=()),
@@ -163,19 +243,13 @@ def tic_of(frame: int, cuts: tuple[int, ...]) -> int:
     return -(-frames_shown(frame, cuts) * 1000 // (CAMERA_FPS * TIC_MSEC))
 
 
-def wait(tics: int) -> list[str]:
-    return [f"wait {tics}"] if tics > 0 else []
-
-
-def opening(scene: Scene) -> tuple[list[str], int]:
-    """Start the cinematic; returns the commands and the tics already played after them."""
-    lines = wait(scene.settle)
-    if scene.settle > 200:
-        lines = ["r_skipRender 1", *lines, "r_skipRender 0"]
-    lines += scene.start
-    if scene.fast:
-        lines += ["r_skipRender 1", *wait(scene.fast), "r_skipRender 0"]
-    return lines, scene.fast
+def play(tics: int) -> list[str]:
+    """Let the game run; a long stretch goes without drawing the 3D view until shortly before its end."""
+    if tics <= 0:
+        return []
+    if tics <= 2 * DRAWN_TICS:
+        return [f"wait {tics}"]
+    return ["r_skipRender 1", f"wait {tics - DRAWN_TICS}", "r_skipRender 0", f"wait {DRAWN_TICS}"]
 
 
 def capture_block(tag: str, scripted: bool) -> list[str]:
@@ -200,25 +274,24 @@ def capture_block(tag: str, scripted: bool) -> list[str]:
 
 
 def shot_config(scene: Scene) -> list[str]:
-    lines, now = opening(scene)
+    lines, now = play(scene.settle) + list(scene.start), 0
     for index, shot in enumerate(scene.shots):
         due = scene.lead + tic_of(shot.frame, scene.cuts)
         if due <= now:
-            raise ValueError(f"{shot.tag}: shots must follow the fast part in playing order")
-        lines += wait(due - now) + capture_block(shot.tag, scene.scripted and index == 0)
+            raise ValueError(f"{shot.tag}: shots must be in playing order")
+        lines += play(due - now) + capture_block(shot.tag, scene.scripted and index == 0)
         now = due
     return lines + ["quit"]
 
 
-def survey_config(scene: Scene, step: int) -> list[str]:
-    lines, now = opening(scene)
-    lines = ["g_cinematicDofDebug 1", *lines]
-    due = scene.lead + 2
+def survey_config(scene: Scene, step: int, first: int) -> list[str]:
+    lines, now = ["g_cinematicDofDebug 1", *play(scene.settle), *scene.start], 0
+    due = scene.lead + 2 + tic_of(first, scene.cuts)
     end = scene.lead + tic_of(scene.frames, scene.cuts) + 30
     stride = max(1, step * 1000 // (CAMERA_FPS * TIC_MSEC))
     index = 0
     while due < end:
-        lines += wait(due - now) + [f"echo CINDOF_SHOT s{index:03d}", "cinematicDofStatus",
+        lines += play(due - now) + [f"echo CINDOF_SHOT s{index:03d}", "cinematicDofStatus",
                                     f"screenshot screenshots/s{index:03d}_on.png"]
         now = max(now, due)
         due += stride
@@ -240,7 +313,7 @@ def run_scene(args: argparse.Namespace, backend: str, name: str, scene: Scene) -
                 stale.unlink()
     log.unlink(missing_ok=True)
     cfg_name = f"cindof_{name}.cfg"
-    lines = survey_config(scene, args.survey) if args.survey else shot_config(scene)
+    lines = survey_config(scene, args.survey, args.survey_from) if args.survey else shot_config(scene)
     (base_dir / cfg_name).write_text("\n".join(lines) + "\n", encoding="ascii")
 
     width, height = (640, 360) if args.survey else (1280, 720)
@@ -270,6 +343,9 @@ def run_scene(args: argparse.Namespace, backend: str, name: str, scene: Scene) -
         # into OpenAL Soft's null backend (see env).
         "+set", "s_noSound", "0",
         "+set", "s_volume_dB", "-60",
+        # A hidden window never has the focus. Muting it would stop the sound
+        # world, and an actor's line would never end for the speaker detection.
+        "+set", "s_muteUnfocused", "0",
         "+set", "com_fixedTic", "1",
         "+set", "com_maxfps", "0",
         "+set", "com_hiddenWindowCap", "0",
@@ -523,6 +599,7 @@ def main() -> int:
     ap.add_argument("--backends", nargs="+", default=["vk", "gl"], choices=("vk", "gl"))
     ap.add_argument("--scenes", nargs="+", metavar="SCENE", help="default: every scene whose content is available")
     ap.add_argument("--survey", type=int, default=0, metavar="N", help="contact sheet every N camera frames")
+    ap.add_argument("--survey-from", type=int, default=0, metavar="F", help="start the contact sheet at camera frame F")
     ap.add_argument("--awakening", type=Path, help="user-supplied The Awakening content, for its scenes")
     ap.add_argument("--timeout", type=int, default=600, help="seconds for one scene on one backend")
     ap.add_argument("--list", action="store_true", help="list the scenes and their shots")

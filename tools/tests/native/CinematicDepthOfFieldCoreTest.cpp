@@ -308,6 +308,32 @@ int main() {
 		Check( awkRule != NULL && awkRule->focusEntity != NULL && CinematicDofTable_StrEqI( awkRule->focusEntity, "intro_unit1_seq_6_markswell" ),
 			"Awakening M01 cam 2 holds focus on Markswell" );
 
+		// The map swaps in a second Anderson for the end of the medlabs scene.
+		const cinematicDofRule_t *andersonRule = CinematicDofTable_FindRule( "medlabs", "cin_med_anderson", 9, 660 );
+		Check( andersonRule != NULL && CinematicDofTable_StrEqI( andersonRule->focusEntity, "adeath_anderson_2" ),
+			"medlabs follows the Anderson who is on the table" );
+
+		// The briefing's mission map is translucent and fills the picture: no lens, and none left after its cut.
+		const cinematicDofRule_t *mapRule = CinematicDofTable_FindRule( "mcc_1", "cin_camera_mcc1_briefing_1", 14, 1700 );
+		Check( mapRule != NULL && mapRule->disableDof, "the briefing's mission map plays without a lens" );
+		if ( mapRule != NULL ) {
+			const cinematicDofOverride_t mapOv = CinematicDofTable_BuildOverride( *mapRule, 1700, CIN_DOF_NO_ENTITY, 0.0f, 0.0f );
+			const cinematicDofCandidate_t speaker = MakeActor( 1, 60.0f, 0.0f, 0.0f );
+			cinematicDofState_t mapSt;
+			CinematicDofCore_Step( mapSt, true, MakeCamera( 0, 0, 0, 70.0f, 1000 ), &speaker, 1, 0.0f, NULL, cfg );
+			const cinematicDofResult_t onMap = CinematicDofCore_Step( mapSt, true, MakeCamera( 0, 0, 0, 70.0f, 1016, 10, 1 ), &speaker, 1, 0.0f, &mapOv, cfg );
+			Check( onMap.amount == 0.0f && onMap.mode == CIN_DOF_MODE_OFF, "a cut to a shot without a lens drops it at once" );
+			const cinematicDofResult_t after = CinematicDofCore_Step( mapSt, true, MakeCamera( 0, 0, 0, 70.0f, 1032, 10, 2 ), &speaker, 1, 0.0f, NULL, cfg );
+			Check( after.amount == 1.0f && Near( after.focusDistance, 60.0f, 0.01f ), "the next shot opens with its own lens, in focus" );
+		}
+
+		// Harper turns his back on the camera: focus leaves him for Kane and stays there.
+		const cinematicDofRule_t *ordersRack = CinematicDofTable_FindRule( "core2", "cam_gameEnd_2", 4, 1460 );
+		const cinematicDofRule_t *ordersHold = CinematicDofTable_FindRule( "core2", "cam_gameEnd_2", 4, 1500 );
+		Check( ordersRack != NULL && CinematicDofTable_StrEqI( ordersRack->rackToEntity, "npc_kane" ) &&
+			ordersHold != NULL && CinematicDofTable_StrEqI( ordersHold->focusEntity, "npc_kane" ),
+			"the outro racks from Harper to Kane and holds him" );
+
 		// Missing named subject gracefully keeps lens overrides without forcing distance 0.
 		const cinematicDofOverride_t missingEntOv = CinematicDofTable_BuildOverride( *wakeRule, 40, CIN_DOF_NO_ENTITY, 0.0f, 0.0f );
 		Check( missingEntOv.active && !missingEntOv.hasFocusEntity && !missingEntOv.hasFocusDistance && missingEntOv.hasFStop,

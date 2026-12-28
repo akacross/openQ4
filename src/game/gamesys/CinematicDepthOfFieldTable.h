@@ -89,22 +89,34 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		// --- mcc_1 & mcc_2: USS Hannibal briefings ---
 		{ "mcc1_briefing", "mcc_1", "cin_camera_mcc1_briefing_1", -1, -1, -1,
 		  false, NULL, NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
+		// Both briefings open on a closed door, whose collision hull does not stop the
+		// trace for the depth at the centre of the picture.
+		{ "mcc1_door", "mcc_1", "cin_camera_mcc1_briefing_1", 0, 0, 44,
+		  false, "func_door_240", NULL, 0.0f, 0.0f, 2.0f, 0.0f, 20.0f, 15.0f, 5.5f },
 		// The table's hologram and the tactical screen are translucent and take the
-		// blur of the wall behind them, so the sharp band has to reach that wall.
+		// blur of the wall behind them, so the sharp band has to reach that wall. The
+		// hologram's audience sits between the two.
 		{ "mcc1_hologram", "mcc_1", "cin_camera_mcc1_briefing_1", 6, -1, -1,
-		  false, "env_tactical_station_1", NULL, 0.0f, 0.0f, 4.0f, 0.0f, 90.0f, 10.0f, 5.5f },
+		  false, "cin_mcc1_strassa", NULL, 0.0f, 0.0f, 2.8f, 0.0f, 150.0f, 12.0f, 5.5f },
 		{ "mcc1_hologram_close", "mcc_1", "cin_camera_mcc1_briefing_1", 7, -1, -1,
-		  false, "env_tactical_station_1", NULL, 0.0f, 0.0f, 4.0f, 0.0f, 90.0f, 10.0f, 5.5f },
+		  true, NULL, NULL, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
 		{ "mcc1_screen_on", "mcc_1", "cin_camera_mcc1_briefing_1", 13, -1, -1,
-		  false, NULL, NULL, 0.0f, 0.0f, 4.0f, 0.0f, 90.0f, 10.0f, 5.5f },
+		  false, NULL, NULL, 0.0f, 0.0f, 4.0f, 0.0f, 200.0f, 10.0f, 5.5f },
 		// The mission map fills the picture.
 		{ "mcc1_screen_map", "mcc_1", "cin_camera_mcc1_briefing_1", 14, -1, -1,
 		  true, NULL, NULL, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
 		{ "mcc1_screen_off", "mcc_1", "cin_camera_mcc1_briefing_1", 15, -1, -1,
-		  false, NULL, NULL, 0.0f, 0.0f, 4.0f, 0.0f, 90.0f, 10.0f, 5.5f },
+		  false, NULL, NULL, 0.0f, 0.0f, 4.0f, 0.0f, 200.0f, 10.0f, 5.5f },
+		{ "mcc2_door", "mcc_2", "cin_camera_mcc2_briefing", 0, 0, 35,
+		  false, "func_door_240", NULL, 0.0f, 0.0f, 2.0f, 0.0f, 20.0f, 15.0f, 5.5f },
 		// The camera rises along Kane as he walks in, his head out of the picture.
 		{ "mcc2_kane_enters", "mcc_2", "cin_camera_mcc2_briefing", 0, 36, 319,
 		  false, "cin_mcc2_player_1", NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
+		// The tactical screen fills the picture twice.
+		{ "mcc2_screen", "mcc_2", "cin_camera_mcc2_briefing", 11, -1, -1,
+		  true, NULL, NULL, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
+		{ "mcc2_screen_orders", "mcc_2", "cin_camera_mcc2_briefing", 13, -1, -1,
+		  true, NULL, NULL, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
 		{ "mcc2_briefing", "mcc_2", "cin_camera_mcc2_briefing", -1, -1, -1,
 		  false, NULL, NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
 
