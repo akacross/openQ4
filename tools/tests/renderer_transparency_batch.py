@@ -64,6 +64,8 @@ def repeatable(scene: str) -> dict[str, object]:
 BARREL = ("model models/mapobjects/strogg/barrels/medium1_low.lwo burn 0 health 5 "
           "fx_explode effects/explosions/barrel.fx def_splash_damage damage_explosion")
 
+MIRROR_MODEL = "models/tb_mirror.ase"
+
 RESET = ("r_transparencyBatching 0", "r_transparencyOverdrawCap 0", "r_showTransparencyOverdraw 0",
          "r_transparencyMaxLayers 8", "r_transparencyTileSize 64")
 
@@ -107,6 +109,19 @@ def combat_scene() -> list[str]:
     return lines + ["wait 34"]
 
 
+def mirror_scene() -> list[str]:
+    """Fires in front of the camera and others behind it, which a mirror shows."""
+    lines = ["killMonsters", "killMoveables", "wait 10", ARENA_VIEW]
+    for i in range(18):
+        ahead = i < 9
+        lines.append(spawn("func_fx", f"tb_fx{i}", ARENA[0] + (i % 3 - 1) * 90.0 + (-130.0 if ahead else 60.0),
+                           ARENA[1] + (260.0 + i // 3 * 90.0 if ahead else -170.0 - (i // 3 - 3) * 80.0),
+                           f"fx {FIRES[i % len(FIRES)]} loop 1 start_on 1"))
+    lines.append(spawn("func_static", "tb_mirror", ARENA[0] + 75.0, ARENA[1] + 130.0,
+                       f'model "{MIRROR_MODEL}" solid 0', ARENA[2] + 55.0))
+    return lines + ["wait 420"]
+
+
 def ordinary_scene() -> list[str]:
     """The map's own opening battle with its few smoke columns."""
     return [DISTANT_VIEW, "wait 240"]
@@ -122,7 +137,8 @@ def hall_scene() -> list[str]:
 
 
 SCENES = {"effects": ("game/airdefense1", effects_scene), "distant": ("game/airdefense1", distant_scene),
-          "combat": ("game/airdefense1", combat_scene), "ordinary": ("game/airdefense1", ordinary_scene), "hall": ("game/hub2", hall_scene)}
+          "combat": ("game/airdefense1", combat_scene), "ordinary": ("game/airdefense1", ordinary_scene),
+          "mirror": ("game/airdefense1", mirror_scene), "hall": ("game/hub2", hall_scene)}
 
 
 def scene_lines(scene: str) -> list[str]:
@@ -161,6 +177,11 @@ def run_client(binary: Path, api: str, out: Path, lines: list[str], *, size=(128
         for stale in (game / folder).glob(pattern):
             stale.unlink()
     (game / CFG).write_text("\n".join([*lines, "quit"]) + "\n", encoding="utf-8")
+    if any(MIRROR_MODEL in line for line in lines):
+        from renderer_vulkan_hdr_combinations import ase_quad
+
+        (game / MIRROR_MODEL).parent.mkdir(exist_ok=True)
+        (game / MIRROR_MODEL).write_text(ase_quad("textures/common/mirror", 70.0, 55.0), encoding="ascii")
     args = launch_args(map_name)
     settings: dict[str, object] = {
         "fs_savepath": out, "fs_devpath": out, "logFile": 2, "logFileName": LOG,
@@ -397,6 +418,14 @@ def case_stress(args, api: str, errors: list[str]) -> dict:
         text = run_client(args.binary, api, out, lines, cvars={**args.device, "r_vkRenderThread": thread}, timeout=420)
         errors += log_errors(text, out.name)
         report[f"render_thread_{thread}"] = {"status": statuses(text)}
+
+    out = args.out / f"mirror_{api}"
+    text = run_client(args.binary, api, out, scene_lines("mirror") + [shot("off"), *on, "wait 6", shot("on"), "echo TB_mirror",
+                      "rendererTransparencyStatus", *RESET, "wait 6", shot("again")], cvars=args.device)
+    errors += log_errors(text, out.name)
+    report["mirror"] = {"status": statuses(text), "changed": difference(picture(out, "off"), picture(out, "on"))}
+    if sha(picture(out, "off")) != sha(picture(out, "again")):
+        errors.append(f"stress {api}: the mirror scene does not come back when the features go off")
 
     if api == "vulkan":
         # The same frozen frame in every mode of one process.
