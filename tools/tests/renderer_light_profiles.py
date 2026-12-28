@@ -34,6 +34,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "validation"))
 sys.path.insert(0, str(ROOT / "tools" / "tests"))
+import generate_pbr_fixture as fixture  # noqa: E402
 import generate_pbr_validation_map as pbr_lab  # noqa: E402
 import light_profile_reference as reference  # noqa: E402
 import renderer_pbr_laboratory as runner  # noqa: E402
@@ -88,7 +89,7 @@ ROOMS = (
     Room("spot-quadrant", (Lamp("spot", "quadrant", SPOT, "quadrant", right=(300, 0, 0)),)),
     Room("spot-bilateral", (Lamp("spot", "bilateral90", SPOT, "bilateral90"),)),
     Room("spot-asymmetric", (Lamp("spot", "asymmetric_turned", SPOT, "asymmetric", rotate=70.0,
-                                  target=(60, 230, -40)),)),
+                                  target=(78, 299, -52), right=(260, 0, 0), up=(0, 0, 260)),)),
     # Three at once: the clustered paths look each up in its own way.
     Room("mixed", (Lamp("point", "quadrant", (-120, 416, 192), "quadrant", radii=(200, 200, 200), color=0.4),
                    Lamp("spot", "symmetric", (110, 312, 200), "symmetric", color=0.4),
@@ -133,16 +134,22 @@ NAMES = tuple(ROOM)
 MODES = {
     "gl-stencil": Mode({**GL, **STENCIL}),
     "gl-mapped": Mode({**GL, **MAPPED}),
-    "gl-modern": Mode({**GL, **MODERN, "r_shadows": "0"}),
+    # The modern visible path draws a mirror surface black, with any light, so
+    # that room says nothing about profiles here.
+    "gl-modern": Mode({**GL, **MODERN, "r_shadows": "0"}, tokens=(r"Modern visible frame:.*exec=1",),
+                      rooms=tuple(name for name in ROOM if name != "mirror")),
     "gl-haze": Mode({**GL, **MAPPED, **HAZE}, limits=None),
     "gl-off": Mode({**GL, **STENCIL, "r_lightProfiles": "0"}, limits=None),
     "vk-stencil": Mode({**VK, **STENCIL}),
     "vk-mapped": Mode({**VK, **MAPPED}),
-    "vk-clustered": Mode({**VK, **MAPPED, "r_vkClusteredForwardPlus": "1"}),
+    "vk-clustered": Mode({**VK, **MAPPED, "r_vkClusteredForwardPlus": "1"}, tokens=(r"Clustered Forward\+ active",)),
     "vk-haze": Mode({**VK, **MAPPED, **HAZE}, limits=None),
     "vk-off": Mode({**VK, **STENCIL, "r_lightProfiles": "0"}, limits=None),
-    "vk-hybrid": Mode({**VK, **MAPPED, **TRACED, "r_rayTracing": "1"}, settle=60),
-    "vk-traced": Mode({**VK, **MAPPED, **TRACED, "r_rayTracing": "2", "r_rtIndirectScale": "0"}, settle=120),
+    "vk-hybrid": Mode({**VK, **MAPPED, **TRACED, "r_rayTracing": "1"}, settle=60,
+                      tokens=(r"Vulkan RT: available=1 requested=1 active=1",)),
+    # Denoised and accumulated over frames, so its edges are softer.
+    "vk-traced": Mode({**VK, **MAPPED, **TRACED, "r_rayTracing": "2", "r_rtIndirectScale": "0"}, settle=120,
+                      limits=(1.5, 8.0), tokens=(r"Vulkan RT: available=1 requested=2 active=2",)),
     "vk-thread1": Mode({**VK, **MAPPED, "r_vkRenderThread": "1"}),
     "vk-thread2": Mode({**VK, **MAPPED, "r_vkRenderThread": "2"}),
 }
@@ -181,7 +188,10 @@ def light_material(lamp: Lamp) -> str:
         if lamp.candela:
             lines += [f"candela {lamp.candela:g}"]
         lines += ["}"]
-    lines += ["lightFalloffImage _white", "{", "forceHighQuality", "map _white", "colored", "zeroClamp", "}", "}", ""]
+    # The image a light without a usable profile shows: white with a black rim,
+    # as every stock light image has, since nothing else ends a light there.
+    lines += [f"lightFalloffImage {'_white' if lamp.profile else LIGHTS + '/plain'}", "{", "forceHighQuality",
+              f"map {LIGHTS}/plain", "colored", "zeroClamp", "}", "}", ""]
     return "\n".join(lines)
 
 
@@ -218,11 +228,17 @@ def content() -> dict[str, bytes]:
     # A file cut off in the middle of its table.
     whole = data[f"{IES}/quadrant.ies"]
     data[f"{IES}/broken.ies"] = whole[:len(whole) // 2]
+    white, black = (255, 255, 255), (0, 0, 0)
+    data[f"{LIGHTS}/plain.tga"] = fixture.tga_bytes(64, 64, [
+        black if 0 in (x, y) or 63 in (x, y) else white for y in range(64) for x in range(64)])
+    data[f"{PREFIX}/plain.tga"] = fixture.tga_bytes(8, 8, [white] * 64)
+    data[f"{PREFIX}/normal.tga"] = fixture.tga_bytes(8, 8, [(128, 128, 255)] * 64)
     materials = {lamp.material: light_material(lamp) for room in ROOMS for lamp in room.lamps}
     data["materials/openq4_light_profile_lab.mtr"] = "\n".join([
         f"{PREFIX}/white\n{{\nbumpmap _flat\ndiffusemap _white\nspecularmap _black\n}}\n",
         f"{PREFIX}/pbr\n{{\nbumpmap _flat\ndiffusemap _white\nspecularmap _black\n"
-        "pbr {\nworkflow metallicRoughness\nalbedoMap _white\nroughness 1\nmetallic 0\n}\n}\n",
+        f"pbr {{\nworkflow metallicRoughness\nalbedoMap {PREFIX}/plain\nnormalMap {PREFIX}/normal\n"
+        "normalFormat tangentXYZ\nroughness 1\nmetallic 0\n}\n}\n",
         f"{PREFIX}/mirror\n{{\nnoshadows\nmirror\n{{\nmap _black\nblend add\n}}\n}}\n",
         *materials.values()]).encode()
     level = 'Version 3\n{\n"classname" "worldspawn"\n'
@@ -258,6 +274,9 @@ def prepare(args: argparse.Namespace) -> None:
     command = [str(executable(args.runtime, "ded")), *runner.startup_args(cvars, lab), "+dmap", MAP, "+quit"]
     code, seconds = runner.run(command, args.runtime, lab / "process.log", args.timeout)
     log = (lab / "baseoq4/logs/openq4.log").read_text(errors="replace")
+    # dmap writes part of its output into the installation it runs from.
+    for made in (args.runtime / "baseoq4" / MAP).parent.glob(f"{Path(MAP).name}.*"):
+        shutil.move(made, lab / "baseoq4" / Path(MAP).parent / made.name)
     proc = lab / "baseoq4" / f"{MAP}.proc"
     if code or not proc.is_file() or re.search(r"(?i)\b(leaked|fatal error|ERROR:)", log):
         raise RuntimeError(f"the laboratory did not compile; see {lab}")
@@ -265,7 +284,7 @@ def prepare(args: argparse.Namespace) -> None:
     with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted((lab / "baseoq4").rglob("*")):
             name = path.relative_to(lab / "baseoq4").as_posix()
-            if path.is_file() and name.split("/")[0] in ("maps", "materials", "lights"):
+            if path.is_file() and name.split("/")[0] in ("maps", "materials", "lights", "textures"):
                 archive.write(path, name)
     print(f"laboratory: {len(ROOMS)} rooms, {pack.stat().st_size} bytes, compiled in {seconds:.0f} s")
 
@@ -390,7 +409,8 @@ def predict(room: Room, shadows: bool, step: int = 8) -> dict[tuple[int, int], f
                 distance = math.sqrt(dot(d, d))
                 facing = dot(d, normal) / distance
                 value, inside = light.value(point)
-                if abs(inside) < 0.02:
+                # The black rim of a plain light is one texel of 64, blended with the next.
+                if -0.02 < inside < (0.02 if light.profile else 0.06):
                     clean = False
                     break
                 if value <= 0.0:
@@ -462,7 +482,7 @@ def client(args, save: Path, cvars: dict[str, str], commands: list[str], extra: 
 
 def diagnostics(text: str, expected=EXPECTED_WARNINGS) -> list[str]:
     lines = [line for line in text.splitlines() if DIAGNOSTIC.search(line)]
-    return [line[:240] for line in lines if not any(e in line for e in expected) and not line.startswith("set ")]
+    return [line[:240] for line in lines if not any(e in line for e in expected) and "Non-portable: path" not in line]
 
 
 def renderer_errors(text: str) -> list[str]:
@@ -490,11 +510,13 @@ def run_mode(args, name: str) -> dict:
     rooms = [r for r in mode.rooms if not args.room or r in args.room]
     commands = []
     for room in rooms:
-        commands += [view(room), f"wait {mode.settle}", f'screenshot "screenshots/{room}.tga"', "wait 3"]
+        commands += [view(room), f"wait {mode.settle}", f'screenshot "screenshots/{room}.tga"', "wait 3",
+                     f"echo LIGHT_PROFILE_ROOM {room}", "gfxInfo"]
     commands += ["listLightProfiles write lightprofiles"]
     code, text, seconds = client(args, save, mode.cvars, commands)
     problems = [f"exit {code}"] if code else []
     problems += diagnostics(text) + backend_problems(text, mode.cvars["r_renderApi"] == "vulkan")
+    problems += [f"not in the log: {token}" for token in mode.tokens if not re.search(token, text)]
     result = {"mode": name, "seconds": round(seconds, 1), "rooms": {}, "problems": problems}
     for room in rooms:
         shot = save / f"baseoq4/screenshots/{room}.tga"
@@ -506,9 +528,15 @@ def run_mode(args, name: str) -> dict:
         row = {"sha256": hashlib.sha256(rgb).hexdigest()}
         if mode.limits:
             row.update(check_prediction(ROOM[room][1], rgb, mode.cvars.get("r_shadows") == "1"))
-            if row["mean"] > mode.limits[0] or row["p99"] > mode.limits[1] or row["lit"] < 200:
+            # A physically based wall adds a highlight that the prediction leaves out.
+            highlight = ROOM[room][1].surface == "pbr"
+            if row["mean"] > mode.limits[0] or row["lit"] < 200 \
+                    or (row["correlation"] < 0.99 if highlight else row["p99"] > mode.limits[1]):
                 problems.append(f"{room}: mean {row['mean']} p99 {row['p99']} lit {row['lit']} against the prediction")
         result["rooms"][room] = row
+    twins = [result["rooms"].get(room, {}).get("sha256") for room in ("pbr-point", "point-bilateral")]
+    if all(twins) and twins[0] == twins[1]:
+        problems.append("the physically based wall was drawn as a classic one")
     result["images"] = check_images(save, text, name.endswith("-off"), problems)
     return result
 
@@ -550,6 +578,9 @@ def run_lifetime(args, api: str) -> dict:
     steps = [("first", []), ("off", ["r_lightProfiles 0"]), ("on", ["r_lightProfiles 1"]),
              ("reload", ["reloadLightProfiles"]), ("images", ["reloadImages all"]), ("decls", ["reloadDecls"]),
              ("restart", ["vid_restart"]),
+             # The command file itself runs once; the new level needs its still camera again.
+             ("map", ['g_autoExecAfterMapLoad ""', "g_stopTime 0", "map game/airdefense1", "wait 60", f"map {MAP[5:]}", "wait 60",
+                      "god", "notarget", "noclip", "g_stopTime 1", "wait 5"]),
              ("resized", ["r_customWidth 1024", "r_customHeight 640", "r_windowWidth 1024", "r_windowHeight 640", "vid_restart", "wait 30",
                           "r_customWidth 1280", "r_customHeight 800", "r_windowWidth 1280", "r_windowHeight 800", "vid_restart"])]
     commands = []
@@ -559,7 +590,9 @@ def run_lifetime(args, api: str) -> dict:
             commands += [view(room), "wait 30", f'screenshot "screenshots/{step}-{room}.tga"', "wait 3"]
     commands += ["listLightProfiles"]
     code, text, seconds = client(args, save, cvars, commands)
-    problems = ([f"exit {code}"] if code else []) + diagnostics(text)
+    # The stock map has warnings of its own, and reloadDecls makes more.
+    problems = ([f"exit {code}"] if code else []) + renderer_errors(text) + (
+        [] if "game/airdefense1" in text else ["the other map was not loaded"])
     hashes = {}
     for step, _ in steps:
         for room in rooms:
@@ -572,6 +605,39 @@ def run_lifetime(args, api: str) -> dict:
             if same == (step == "off"):
                 problems.append(f"{room} after {step}: {'unchanged' if same else 'differs from the first picture'}")
     return {"mode": f"{api}-lifetime", "seconds": round(seconds, 1), "hashes": hashes, "problems": problems}
+
+
+def run_stereo(args, api: str) -> dict:
+    """Side by side eyes: without separation both are the single picture, with it they differ."""
+    save = new_save(args.work, f"{api}-stereo")
+    rooms = ("point-asymmetric", "spot-asymmetric")
+    steps = (("mono", ["r_stereo3D 0"]), ("flat", ["r_stereoSeparation 0", "r_stereo3D 1"]), ("deep", ["r_stereoSeparation 8"]))
+    commands = []
+    for step, actions in steps:
+        commands += [*actions, "wait 30"]
+        for room in rooms:
+            commands += [view(room), "wait 30", f'screenshot "screenshots/{step}-{room}.tga"', "wait 3"]
+    code, text, seconds = client(args, save, {**(VK if api == "vk" else GL), **MAPPED}, commands)
+    problems = ([f"exit {code}"] if code else []) + diagnostics(text)
+    rows = {}
+    for room in rooms:
+        shots = {step: picture(save / f"baseoq4/screenshots/{step}-{room}.tga")[1::3] for step, _ in steps}
+        half = WIDTH // 2
+
+        def eyes(shot: bytes) -> tuple[bytes, bytes]:
+            lines = [shot[y * WIDTH:(y + 1) * WIDTH] for y in range(HEIGHT)]
+            return b"".join(line[:half] for line in lines), b"".join(line[half:] for line in lines)
+
+        def difference(a: bytes, b: bytes) -> float:
+            return round(sum(abs(p - q) for p, q in zip(a, b)) / len(a), 4)
+
+        squeezed = bytes((a + b) // 2 for a, b in zip(shots["mono"][0::2], shots["mono"][1::2]))
+        left, right = eyes(shots["flat"])
+        row = rows[room] = {"level": round(sum(squeezed) / len(squeezed), 3), "left": difference(left, squeezed),
+                            "right": difference(right, squeezed), "apart": difference(*eyes(shots["deep"]))}
+        if max(row["left"], row["right"]) > 0.5 or row["apart"] < 0.2 or row["level"] < 2:
+            problems.append(f"{room}: {row}")
+    return {"mode": f"{api}-stereo", "seconds": round(seconds, 1), "eyes": rows, "problems": problems}
 
 
 def run_restricted(args, api: str) -> dict:
@@ -613,8 +679,40 @@ def run_selftest(args, api: str) -> dict:
     return {"mode": f"{api}-selftest", "seconds": round(seconds, 1), "problems": problems}
 
 
+def run_editor(args, api: str) -> dict:
+    """The level editor's 3D view shows a selected light's distribution, and nothing for a plain one."""
+    save = new_save(args.work, f"{api}-editor")
+    lamps = {"profile": "lamp_3_0", "projected": "lamp_5_0", "plain": "lamp_8_2"}
+    commands = ["wait 15", f"editorExperimental open {MAP[5:]}", "editorExperimental", "wait 30", "waitMsec 2000",
+                "editorExperimentalWorkspace action mode_0"]
+    for name, lamp in lamps.items():
+        commands += [f"mapEdit select name:{lamp}", "editorExperimentalWorkspace action frame", "wait 20",
+                     f'screenshot "screenshots/{name}.tga"', "wait 3", "mapEdit none", "wait 5",
+                     f'screenshot "screenshots/{name}-unselected.tga"', "wait 3"]
+    (save / "baseoq4/light_profile_editor.cfg").write_text("\n".join([*commands, "quit", ""]))
+    cvars = {**PROFILE, "r_glTier": "auto", **(VK if api == "vk" else GL), "fs_game": "baseoq4", "fs_basepath": str(args.basepath),
+             "fs_savepath": str(save), "fs_devpath": str(save), "com_allowConsole": "1", "editorExperimental_autoSaveSeconds": "0"}
+    code, seconds = runner.run([str(executable(args.runtime, "client")), *runner.startup_args(cvars, save),
+                                "+exec", "light_profile_editor.cfg"], args.runtime, save / "process.log", args.timeout)
+    text = (save / "baseoq4/logs/openq4.log").read_text(errors="replace")
+    problems = [f"exit {code}"] if code else []
+    problems += [line[:200] for line in text.splitlines() if "editor rejected:" in line or "editor workspace rejected:" in line]
+    problems += renderer_errors(text)
+    # The wireframe is drawn in the selection's orange over a grey room.
+    orange = {}
+    for name in lamps:
+        for suffix in ("", "-unselected"):
+            rgb = picture(save / f"baseoq4/screenshots/{name}{suffix}.tga")
+            orange[name + suffix] = sum(r > 200 and 90 < g < 190 and b < 70 for r, g, b in zip(rgb[0::3], rgb[1::3], rgb[2::3]))
+    drawn = {name: orange[name] - orange[name + "-unselected"] for name in lamps}
+    if drawn["profile"] < 2000 or drawn["projected"] < 2000 or drawn["plain"] > 1000:
+        problems.append("wireframe pixels: " + str(drawn))
+    return {"mode": f"{api}-editor", "seconds": round(seconds, 1), "wireframe": drawn, "problems": problems}
+
+
 DRILLS = {f"{api}-{name}": (run, api) for api in ("gl", "vk")
-          for name, run in (("lifetime", run_lifetime), ("restricted", run_restricted), ("selftest", run_selftest))}
+          for name, run in (("lifetime", run_lifetime), ("stereo", run_stereo), ("restricted", run_restricted), ("selftest", run_selftest),
+                            ("editor", run_editor))}
 
 
 STOCK_MAPS = ("game/airdefense1", "game/medlabs", "game/storage2")

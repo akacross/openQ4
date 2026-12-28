@@ -6212,7 +6212,7 @@ bool R_LightProfileMaterialParserSelfTest( void ) {
 	} blocks[] = {
 		{ "{ ies \"lights/ies/a.ies\" intensity 2.5 candela 1200 rotate -45 }", true },
 		{ "{\n ies lights/ies/a.ies\n intensity 2.5\n candela 1200\n rotate -45\n}", true },
-		{ "{ IES \"lights\\\\ies\\\\a.IES\" rotate -45 candela 1200 intensity 2.5 }", true },
+		{ "{ IES \"lights\\ies\\a.IES\" rotate -45 candela 1200 intensity 2.5 }", true },
 		{ "{ }", false },
 		{ "{ intensity 1 }", false },
 		{ "{ ies }", false },
