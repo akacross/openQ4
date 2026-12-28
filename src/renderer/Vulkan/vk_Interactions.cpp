@@ -137,7 +137,7 @@ void VK_PBR_PrepareBakedView( const viewDef_t *view );
 bool VK_PBR_BakedViewReady( const viewDef_t *view );
 bool VK_PBR_RetargetBakedView( const viewDef_t *view );
 bool VK_PBR_BakedSurfaceOwned( const viewDef_t *view, const drawSurf_t *surf );
-VkPipeline VK_Exec_BakedEnvironmentPipeline( bool probes );
+VkPipeline VK_Exec_BakedEnvironmentPipeline( bool probes, bool bentNormals );
 VkPipelineLayout VK_Exec_BakedEnvironmentPipelineLayout();
 VkDescriptorSet VK_Exec_BakedDescriptor( idImage * const images[3], VkDescriptorSet probes );
 void VK_LightGrid_PrepareModernView( const viewDef_t *view );
@@ -170,21 +170,21 @@ bool VK_Exec_BindRawShadowGeometry( VkCommandBuffer cmd, int slot,
 void VK_Exec_SetSurfScissor( VkCommandBuffer cmd, const viewDef_t *viewDef, const drawSurf_t *drawSurf, int fbHeight );
 void VK_Exec_InvalidateScissorCache( void );
 void VK_BuildSurfMVP( const viewDef_t *viewDef, const drawSurf_t *drawSurf, float outMvp[ 16 ] );
-VkPipeline VK_Exec_InteractionPipeline( void );
+VkPipeline VK_Exec_InteractionPipeline( bool bentNormals );
 VkPipelineLayout VK_Exec_InteractionPipelineLayout( void );
 VkPipelineLayout VK_Exec_DirectInteractionPipelineLayout( void );
 VkPipelineLayout VK_Exec_DirectShadowInteractionPipelineLayout( void );
 VkDescriptorSet VK_Exec_InteractionEffectsSet( idImage *sceneDepthImage, idImage *decalSurfaceImage );
-VkPipeline VK_Exec_ProbeEnvironmentPipeline( bool transparent );
+VkPipeline VK_Exec_ProbeEnvironmentPipeline( bool transparent, bool bentNormals );
 VkPipelineLayout VK_Exec_ProbeEnvironmentPipelineLayout();
 VkPipeline VK_Exec_ShadowInteractionPipeline( void );
 VkPipeline VK_Exec_PointShadowInteractionPipeline( void );
 VkPipelineLayout VK_Exec_ShadowInteractionPipelineLayout( void );
-VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode );
+VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode, bool bentNormals );
 VkPipelineLayout VK_Exec_PBRBlendInteractionPipelineLayout( bool shadowed );
-VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline();
+VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline( bool bentNormals );
 VkPipelineLayout VK_Exec_PBRBlendProbeEnvironmentPipelineLayout();
-VkPipeline VK_Exec_PBRBlendBakedEnvironmentPipeline( bool probes );
+VkPipeline VK_Exec_PBRBlendBakedEnvironmentPipeline( bool probes, bool bentNormals );
 VkPipelineLayout VK_Exec_PBRBlendBakedEnvironmentPipelineLayout();
 VkDescriptorSet VK_Exec_PBRBlendDescriptor( idImage * const images[4] );
 // source-alpha variants of the three above, for native ordered transparency
@@ -1338,7 +1338,7 @@ bool VK_ClassicInteraction_Preflight( const viewDef_t *viewDef ) {
 	prepared.frameSlot = VK_Exec_ActiveFrameSlot();
 	prepared.framebufferWidth = VK_Exec_ActiveFramebufferWidth();
 	prepared.framebufferHeight = VK_Exec_ActiveFramebufferHeight();
-	prepared.pipeline = VK_Exec_InteractionPipeline();
+	prepared.pipeline = VK_Exec_InteractionPipeline( false );
 	prepared.layout = VK_Exec_DirectInteractionPipelineLayout();
 	prepared.shadowPipeline = view->logicalVolumeDrawCount > 0
 		? VK_Exec_StencilShadowPipeline() : VK_NULL_HANDLE;
@@ -2869,6 +2869,7 @@ static bool VK_PBR_BakedClassicMaterial( const drawSurf_t *surf, vkPBRDirectInte
 
 struct vkPBRPreparedDraw_t {
 	bool bakedProbes;
+	bool bentNormals;		// the pipeline leans the environment by the occlusion field
 	bool blendLayer;
 	const srfTriangles_t *geo;
 	VkPipeline pipeline;
@@ -2947,10 +2948,18 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	}
 	const bool authored = illuminated && probeSet != VK_NULL_HANDLE;
 	const bool blendLayer = !classicBaked && material.blend.enabled;
+	// SSAO occludes indirect light: its field takes slot 0 when no separate
+	// metallic map needs it (flag 32, 64 with flipped rows).
+	idImage *screenAO = NULL;
+	bool screenAOFlip = false;
+	const bool screenAOUsed = !transparent && !diagnostic && material.metallicImage == NULL
+		&& VK_PostProcess_SSAOField( viewDef, &screenAO, &screenAOFlip );
+	const bool bentNormals = screenAOUsed && VK_PostProcess_SSAOFieldBent( viewDef );
 	const VkPipeline pipeline = baked != NULL ? VK_NULL_HANDLE
-		: blendLayer ? ( authored ? VK_Exec_PBRBlendProbeEnvironmentPipeline() : VK_Exec_PBRBlendInteractionPipeline( 0 ) )
-		: authored ? VK_Exec_ProbeEnvironmentPipeline( transparent )
-		: transparent ? VK_Exec_TransparentInteractionPipeline( 0, composite ) : VK_Exec_InteractionPipeline();
+		: blendLayer ? ( authored ? VK_Exec_PBRBlendProbeEnvironmentPipeline( bentNormals )
+			: VK_Exec_PBRBlendInteractionPipeline( 0, bentNormals ) )
+		: authored ? VK_Exec_ProbeEnvironmentPipeline( transparent, bentNormals )
+		: transparent ? VK_Exec_TransparentInteractionPipeline( 0, composite ) : VK_Exec_InteractionPipeline( bentNormals );
 	const bool usesDirectEffects = ( baked == NULL && !authored );
 	const VkPipelineLayout layout = baked != NULL
 		? ( blendLayer ? VK_Exec_PBRBlendBakedEnvironmentPipelineLayout() : VK_Exec_BakedEnvironmentPipelineLayout() )
@@ -2967,12 +2976,6 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	if ( ( illuminated && VK_PBRPrepareFault( 13 ) ) || atlas == NULL || !atlas->IsLoaded() ) {
 		return VK_PBRPrepareFailed( "environment-image" );
 	}
-	// SSAO occludes indirect light: its field takes slot 0 when no separate
-	// metallic map needs it (flag 32, 64 with flipped rows).
-	idImage *screenAO = NULL;
-	bool screenAOFlip = false;
-	const bool screenAOUsed = !transparent && !diagnostic && material.metallicImage == NULL
-		&& VK_PostProcess_SSAOField( viewDef, &screenAO, &screenAOFlip );
 	idImage *images[6] = { material.metallicImage != NULL ? material.metallicImage
 			: screenAOUsed ? screenAO : globalImages->whiteImage,
 		material.normalImage, atlas, ( !blendLayer && ( illuminated || diagnostic || baked != NULL ) && info.ao.present ) ? info.ao.image : globalImages->whiteImage,
@@ -3068,7 +3071,7 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	// laboratory mode only. Classic draws use b.y for their ambient direction.
 	push.b[1] = r_pbrAnalyticEnvironment.GetBool() ? 1.0f : 0.0f;
 	push.c[0] = float( material.dataFlags | ( !blendLayer && info.ao.present ? 8 : 0 )
-		| ( screenAOUsed ? 32 | ( screenAOFlip ? 64 : 0 ) | ( VK_PostProcess_SSAOFieldBent( viewDef ) ? 4096 : 0 ) : 0 )
+		| ( screenAOUsed ? 32 | ( screenAOFlip ? 64 : 0 ) : 0 )
 		| VK_PBRBlendDataFlags( material ) );
 	push.c[1] = float( material.normalFormat );
 	push.c[2] = diagnostic ? float( debugMode )
@@ -3080,6 +3083,7 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	push.d[2] = material.roughness;
 	push.d[3] = material.normalScale;
 	prepared.blendLayer = blendLayer;
+	prepared.bentNormals = bentNormals;
 	prepared.geo = tri;
 	prepared.pipeline = pipeline;
 	prepared.layout = layout;
@@ -3201,18 +3205,20 @@ bool VK_PBR_RetargetBakedView( const viewDef_t *view ) {
 		vkPBRBakedView.reason = "pipeline";
 		return false;
 	}
-	VkPipeline pipelines[4] = {};
+	VkPipeline pipelines[8] = {};
 	for ( const auto &item : vkPBRBakedView.draws ) {
-		const int variant = ( item.second.blendLayer ? 2 : 0 ) + ( item.second.bakedProbes ? 1 : 0 );
+		const int variant = ( item.second.bentNormals ? 4 : 0 ) + ( item.second.blendLayer ? 2 : 0 )
+			+ ( item.second.bakedProbes ? 1 : 0 );
 		if ( pipelines[variant] == VK_NULL_HANDLE ) {
 			pipelines[variant] = item.second.blendLayer
-				? VK_Exec_PBRBlendBakedEnvironmentPipeline( item.second.bakedProbes )
-				: VK_Exec_BakedEnvironmentPipeline( item.second.bakedProbes );
+				? VK_Exec_PBRBlendBakedEnvironmentPipeline( item.second.bakedProbes, item.second.bentNormals )
+				: VK_Exec_BakedEnvironmentPipeline( item.second.bakedProbes, item.second.bentNormals );
 		}
 		if ( pipelines[variant] == VK_NULL_HANDLE ) { vkPBRBakedView.reason = "pipeline"; return false; }
 	}
 	for ( auto &item : vkPBRBakedView.draws ) {
-		const int variant = ( item.second.blendLayer ? 2 : 0 ) + ( item.second.bakedProbes ? 1 : 0 );
+		const int variant = ( item.second.bentNormals ? 4 : 0 ) + ( item.second.blendLayer ? 2 : 0 )
+			+ ( item.second.bakedProbes ? 1 : 0 );
 		item.second.pipeline = pipelines[variant];
 	}
 	vkPBRBakedView.retargeted = true;
@@ -3296,8 +3302,8 @@ static bool VK_PBR_DrawProductionBaked( VkCommandBuffer cmd, const viewDef_t *vi
 		return false;
 	}
 	prepared.pipeline = prepared.blendLayer
-		? VK_Exec_PBRBlendBakedEnvironmentPipeline( prepared.bakedProbes )
-		: VK_Exec_BakedEnvironmentPipeline( prepared.bakedProbes );
+		? VK_Exec_PBRBlendBakedEnvironmentPipeline( prepared.bakedProbes, prepared.bentNormals )
+		: VK_Exec_BakedEnvironmentPipeline( prepared.bakedProbes, prepared.bentNormals );
 	if ( prepared.pipeline == VK_NULL_HANDLE ) {
 		return false;
 	}
@@ -3711,7 +3717,7 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 			activeLayout = VK_RayTracing_ShadowInteractionPipelineLayout( true );
 		} else {
 			const bool blendShadow = shadowDraw && interPass.shadowMode != 3;
-			blendPipeline = VK_Exec_PBRBlendInteractionPipeline( blendShadow ? interPass.shadowMode : 0 );
+			blendPipeline = VK_Exec_PBRBlendInteractionPipeline( blendShadow ? interPass.shadowMode : 0, false );
 			activeLayout = VK_Exec_PBRBlendInteractionPipelineLayout( blendShadow );
 		}
 		if ( blendPipeline == VK_NULL_HANDLE || activeLayout == VK_NULL_HANDLE ) {
@@ -6463,7 +6469,7 @@ bool VK_PBR_RetargetTransparentView( const viewDef_t *view ) {
 	}
 	const VkPipeline coverage = VK_Exec_TransparentInteractionPipeline( 0, true );
 	const VkPipeline direct = needDirect ? VK_Exec_TransparentInteractionPipeline( 0, false ) : VK_NULL_HANDLE;
-	const VkPipeline probes = needProbes ? VK_Exec_ProbeEnvironmentPipeline( true ) : VK_NULL_HANDLE;
+	const VkPipeline probes = needProbes ? VK_Exec_ProbeEnvironmentPipeline( true, false ) : VK_NULL_HANDLE;
 	if ( coverage == VK_NULL_HANDLE || ( needDirect && direct == VK_NULL_HANDLE )
 			|| ( needProbes && probes == VK_NULL_HANDLE ) ) { return false; }
 	// The geometry, descriptors, uniforms and their rollback accounting stay
@@ -6493,7 +6499,7 @@ void VK_Interactions_DrawLights( const viewDef_t *viewDef ) {
 	if ( cmd == VK_NULL_HANDLE ) {
 		return;
 	}
-	VkPipeline pipeline = VK_Exec_InteractionPipeline();
+	VkPipeline pipeline = VK_Exec_InteractionPipeline( false );
 	if ( pipeline == VK_NULL_HANDLE ) {
 		return;
 	}

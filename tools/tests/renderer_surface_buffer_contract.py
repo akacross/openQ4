@@ -68,9 +68,12 @@ def validate_agreed_numbers() -> None:
     assert kinds == [("SURFACE_KIND_NONE", "0"), ("SURFACE_KIND_STATIC", "1"), ("SURFACE_KIND_MOVING", "2"),
                      ("SURFACE_KIND_WEAPON", "3")], "SurfaceBufferCore.h: the shaders count on these surface kinds"
     environment = read(SHADERS / "pbr_environment.glsl")
-    require(environment, "(dataFlags & 4096) == 0", "pbr_environment.glsl")
-    require(read(RENDERER / "Vulkan" / "vk_Interactions.cpp"), "VK_PostProcess_SSAOFieldBent( viewDef ) ? 4096 : 0",
-            "vk_Interactions.cpp")
+    # Without bent normals the pipeline compiles to the program it always was.
+    require(environment, "layout(constant_id = 0) const bool kBentNormals = false;", "pbr_environment.glsl")
+    require(read(RENDERER / "Vulkan" / "vk_GuiExecutor.cpp"), "static const vkPostSpecInfo_t vkBentNormalSpec = { 1, { 1, 0, 0, 0 } };",
+            "vk_GuiExecutor.cpp")
+    require(read(RENDERER / "Vulkan" / "vk_Interactions.cpp"),
+            "const bool bentNormals = screenAOUsed && VK_PostProcess_SSAOFieldBent( viewDef );", "vk_Interactions.cpp")
     hooks = read(RENDERER / "Vulkan" / "vk_ExecutorHooks.h")
     bases = sorted(int(value) for value in re.findall(r"VK_EXTRA_KIND_\w+_BASE\s*=\s*(\d+)", hooks))
     assert bases and all(b - a >= 16 for a, b in zip(bases, bases[1:])) and bases[-1] == 112, \

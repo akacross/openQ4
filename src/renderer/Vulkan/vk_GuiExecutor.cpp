@@ -3354,9 +3354,12 @@ static VkPipeline VK_Exec_StoreSpecialPipeline( vkSpecialPipelineKind_t kind,
 // ONE/ONE additive blend (the only state the GL interaction batch ever
 // uses), depth func/write and cull through the shared dynamic state.
 // Lazily built and dropped with the other pipelines on format changes.
-VkPipeline VK_Exec_InteractionPipeline( void ) {
+// kBentNormals (pbr_environment.glsl) leans the environment term it can draw.
+static const vkPostSpecInfo_t vkBentNormalSpec = { 1, { 1, 0, 0, 0 } };
+
+VkPipeline VK_Exec_InteractionPipeline( bool bentNormals ) {
 	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
-	VkPipeline cached = VK_Exec_FindSpecialPipeline( VK_SPECIAL_INTERACTION, target );
+	VkPipeline cached = VK_Exec_FindSpecialPipeline( VK_SPECIAL_INTERACTION, target, bentNormals ? 1u : 0u );
 	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }
 	if ( cached != VK_NULL_HANDLE ) {
 		return cached;
@@ -3375,13 +3378,15 @@ VkPipeline VK_Exec_InteractionPipeline( void ) {
 	return VK_Exec_StoreSpecialPipeline( VK_SPECIAL_INTERACTION, target,
 			VK_Exec_CreatePipeline( vkExec.interactionVertModule, fragment,
 				&vertexInput, GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE,
-				vkExec.directInteractionPipelineLayout, false, false, target ) );
+				vkExec.directInteractionPipelineLayout, false, false, target, false,
+				VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, VK_POLYGON_MODE_FILL, VK_NULL_HANDLE,
+				bentNormals ? &vkBentNormalSpec : NULL ), bentNormals ? 1u : 0u );
 }
 
-VkPipeline VK_Exec_ProbeEnvironmentPipeline( bool transparent ) {
+VkPipeline VK_Exec_ProbeEnvironmentPipeline( bool transparent, bool bentNormals ) {
 	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
 	const vkSpecialPipelineKind_t kind = transparent ? VK_SPECIAL_PROBE_ENVIRONMENT_TRANSPARENT : VK_SPECIAL_PROBE_ENVIRONMENT;
-	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target );
+	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target, bentNormals ? 1u : 0u );
 	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }
 	if ( cached != VK_NULL_HANDLE ) { return cached; }
 	if ( vkExec.probeEnvironmentFragModule == VK_NULL_HANDLE || vkExec.probeEnvironmentPipelineLayout == VK_NULL_HANDLE ) { return VK_NULL_HANDLE; }
@@ -3394,7 +3399,9 @@ VkPipeline VK_Exec_ProbeEnvironmentPipeline( bool transparent ) {
 	return VK_Exec_StoreSpecialPipeline( kind, target,
 		VK_Exec_CreatePipeline( vkExec.interactionVertModule, fragment, &vertexInput,
 			( transparent ? GLS_SRCBLEND_SRC_ALPHA : GLS_SRCBLEND_ONE ) | GLS_DSTBLEND_ONE,
-			vkExec.probeEnvironmentPipelineLayout, false, false, target ) );
+			vkExec.probeEnvironmentPipelineLayout, false, false, target, false,
+			VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, VK_POLYGON_MODE_FILL, VK_NULL_HANDLE,
+			bentNormals ? &vkBentNormalSpec : NULL ), bentNormals ? 1u : 0u );
 }
 
 VkPipelineLayout VK_Exec_ProbeEnvironmentPipelineLayout() { return vkExec.probeEnvironmentPipelineLayout; }
@@ -3421,11 +3428,11 @@ static void VK_Exec_BakedBeginFrame( int slot ) {
 
 VkPipelineLayout VK_Exec_BakedEnvironmentPipelineLayout() { return vkBakedPipelineLayout; }
 
-VkPipeline VK_Exec_BakedEnvironmentPipeline( bool probes ) {
+VkPipeline VK_Exec_BakedEnvironmentPipeline( bool probes, bool bentNormals ) {
 	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
 	if ( vkBakedPipelineLayout == VK_NULL_HANDLE ) { return VK_NULL_HANDLE; }
 	const vkSpecialPipelineKind_t kind = probes ? VK_SPECIAL_BAKED_PROBE_ENVIRONMENT : VK_SPECIAL_BAKED_ENVIRONMENT;
-	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target );
+	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target, bentNormals ? 1u : 0u );
 	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }
 	if ( cached != VK_NULL_HANDLE ) { return cached; }
 	VkVertexInputBindingDescription binding;
@@ -3440,7 +3447,9 @@ VkPipeline VK_Exec_BakedEnvironmentPipeline( bool probes ) {
 	if ( fragment == VK_NULL_HANDLE ) { return VK_NULL_HANDLE; }
 	return VK_Exec_StoreSpecialPipeline( kind, target,
 		VK_Exec_CreatePipeline( vkExec.interactionVertModule, fragment, &vertexInput,
-			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, vkBakedPipelineLayout, false, false, target ) );
+			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, vkBakedPipelineLayout, false, false, target, false,
+			VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, VK_POLYGON_MODE_FILL, VK_NULL_HANDLE,
+			bentNormals ? &vkBentNormalSpec : NULL ), bentNormals ? 1u : 0u );
 }
 
 VkDescriptorSet VK_Exec_BakedDescriptor( idImage * const images[3], VkDescriptorSet probes ) {
@@ -3585,7 +3594,7 @@ VkPipelineLayout VK_Exec_PBRBlendBakedEnvironmentPipelineLayout() {
 	return vkPBRBlendBakedLayout;
 }
 
-VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode ) {
+VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode, bool bentNormals ) {
 	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
 	vkSpecialPipelineKind_t kind;
 	VkShaderModule vertModule;
@@ -3611,7 +3620,7 @@ VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode ) {
 			layout = vkPBRBlendInteractionLayout;
 			break;
 	}
-	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target );
+	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target, bentNormals ? 1u : 0u );
 	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }
 	if ( cached != VK_NULL_HANDLE ) { return cached; }
 	if ( vertModule == VK_NULL_HANDLE || fragModule == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ) {
@@ -3623,12 +3632,14 @@ VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode ) {
 	VK_Exec_InteractionVertexInput( binding, attrs, vertexInput );
 	return VK_Exec_StoreSpecialPipeline( kind, target,
 		VK_Exec_CreatePipeline( vertModule, fragModule, &vertexInput,
-			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, layout, false, false, target ) );
+			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, layout, false, false, target, false,
+			VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, VK_POLYGON_MODE_FILL, VK_NULL_HANDLE,
+			bentNormals ? &vkBentNormalSpec : NULL ), bentNormals ? 1u : 0u );
 }
 
-VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline() {
+VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline( bool bentNormals ) {
 	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
-	VkPipeline cached = VK_Exec_FindSpecialPipeline( VK_SPECIAL_PBR_BLEND_PROBE_ENVIRONMENT, target );
+	VkPipeline cached = VK_Exec_FindSpecialPipeline( VK_SPECIAL_PBR_BLEND_PROBE_ENVIRONMENT, target, bentNormals ? 1u : 0u );
 	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }
 	if ( cached != VK_NULL_HANDLE ) { return cached; }
 	const VkShaderModule fragment = target.hdrAccumulation ? vkPBRBlendHdrModules[3] : vkPBRBlendModules[3];
@@ -3640,15 +3651,17 @@ VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline() {
 	VK_Exec_InteractionVertexInput( binding, attrs, vertexInput );
 	return VK_Exec_StoreSpecialPipeline( VK_SPECIAL_PBR_BLEND_PROBE_ENVIRONMENT, target,
 		VK_Exec_CreatePipeline( vkExec.interactionVertModule, fragment, &vertexInput,
-			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, vkPBRBlendProbeLayout, false, false, target ) );
+			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, vkPBRBlendProbeLayout, false, false, target, false,
+			VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, VK_POLYGON_MODE_FILL, VK_NULL_HANDLE,
+			bentNormals ? &vkBentNormalSpec : NULL ), bentNormals ? 1u : 0u );
 }
 
-VkPipeline VK_Exec_PBRBlendBakedEnvironmentPipeline( bool probes ) {
+VkPipeline VK_Exec_PBRBlendBakedEnvironmentPipeline( bool probes, bool bentNormals ) {
 	const vkPipelineTarget_t target = VK_Exec_CurrentPipelineTarget();
 	if ( vkPBRBlendBakedLayout == VK_NULL_HANDLE ) { return VK_NULL_HANDLE; }
 	const vkSpecialPipelineKind_t kind = probes
 		? VK_SPECIAL_PBR_BLEND_BAKED_PROBE_ENVIRONMENT : VK_SPECIAL_PBR_BLEND_BAKED_ENVIRONMENT;
-	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target );
+	VkPipeline cached = VK_Exec_FindSpecialPipeline( kind, target, bentNormals ? 1u : 0u );
 	if ( cached == VK_NULL_HANDLE && VK_Exec_SpecialPipelineSetFull() ) { return VK_NULL_HANDLE; }
 	if ( cached != VK_NULL_HANDLE ) { return cached; }
 	const int moduleIdx = probes ? 5 : 4;
@@ -3660,7 +3673,9 @@ VkPipeline VK_Exec_PBRBlendBakedEnvironmentPipeline( bool probes ) {
 	VK_Exec_InteractionVertexInput( binding, attrs, vertexInput );
 	return VK_Exec_StoreSpecialPipeline( kind, target,
 		VK_Exec_CreatePipeline( vkExec.interactionVertModule, fragment, &vertexInput,
-			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, vkPBRBlendBakedLayout, false, false, target ) );
+			GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE, vkPBRBlendBakedLayout, false, false, target, false,
+			VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, VK_POLYGON_MODE_FILL, VK_NULL_HANDLE,
+			bentNormals ? &vkBentNormalSpec : NULL ), bentNormals ? 1u : 0u );
 }
 
 VkDescriptorSet VK_Exec_PBRBlendDescriptor( idImage * const images[4] ) {
@@ -22448,10 +22463,10 @@ static const char *VK_Exec_HDRSceneRejection( const viewDef_t *view ) {
 }
 
 bool VK_Exec_HDRScenePipelinesReady( const viewDef_t *view ) {
-	if ( !VK_HDRScene_Accumulating() || VK_Exec_InteractionPipeline() == VK_NULL_HANDLE
+	if ( !VK_HDRScene_Accumulating() || VK_Exec_InteractionPipeline( false ) == VK_NULL_HANDLE
 			|| VK_Exec_ShadowInteractionPipeline() == VK_NULL_HANDLE
 			|| VK_Exec_PointShadowInteractionPipeline() == VK_NULL_HANDLE
-			|| VK_Exec_ProbeEnvironmentPipeline( false ) == VK_NULL_HANDLE ) { return false; }
+			|| VK_Exec_ProbeEnvironmentPipeline( false, false ) == VK_NULL_HANDLE ) { return false; }
 	for ( int i = 0; i < view->numDrawSurfs; ++i ) {
 		const drawSurf_t *surf = view->drawSurfs[i];
 		const idMaterial *material = surf->material;
@@ -23251,7 +23266,7 @@ static void VK_Exec_WarmPBRShadows( const viewDef_t *viewDef ) {
 	const int start = Sys_Milliseconds();
 	(void)VK_Exec_ShadowInteractionPipeline();
 	if ( vkExec.warmPBRBlendShadows ) {
-		(void)VK_Exec_PBRBlendInteractionPipeline( 1 );
+		(void)VK_Exec_PBRBlendInteractionPipeline( 1, false );
 	}
 	common->DPrintf( "Vulkan: projected PBR shadow warm-up (blend=%d) took %d msec\n",
 		vkExec.warmPBRBlendShadows, Sys_Milliseconds() - start );

@@ -40,10 +40,14 @@ vec3 PBREnvironmentWorld(vec3 objectDirection) {
         dot(inter.lightProjectionQ.xyz, objectDirection)));
 }
 
-// Where the least occluded light of the pixel comes from: the occlusion field
-// (PBRScreenAO) also holds a world-space bent normal with flag 4096.
+// Set when the occlusion field (PBRScreenAO) also holds a world-space bent
+// normal. A pipeline constant, so that a view without them runs a program that
+// does not contain them.
+layout(constant_id = 0) const bool kBentNormals = false;
+
+// Where the least occluded light of the pixel comes from.
 vec3 PBRBentNormal(vec3 n, int dataFlags) {
-    if ((dataFlags & 4096) == 0) {
+    if (!kBentNormals) {
         return n;
     }
     ivec2 texel = ivec2(gl_FragCoord.xy);
@@ -128,7 +132,7 @@ vec3 EvaluatePBREnvironment() {
     // Diffuse light arrives around the bent normal; a rough reflection is wide
     // enough to lean the same way.
     vec3 ambientNormal = PBRBentNormal(n, flags);
-    vec3 reflection = (flags & 4096) != 0
+    vec3 reflection = kBentNormals
         ? reflect(-v, SafeNormalize(mix(n, ambientNormal, roughness * roughness))) : reflect(-v, n);
     float lod = roughness * 6.0;
     int low = int(floor(lod));

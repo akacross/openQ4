@@ -155,7 +155,7 @@ bool				VK_Exec_CaptureViewColor( const viewDef_t *viewDef );
 bool				VK_Exec_DrawFullViewTexture( const viewDef_t *viewDef, VkDescriptorSet imageSet );
 bool				VK_Exec_DrawFullViewTextureCAS( const viewDef_t *viewDef, VkDescriptorSet imageSet,
 							VkShaderModule casFragModule, float sharpness, bool linearInput );
-VkPipeline VK_Exec_ProbeEnvironmentPipeline( bool transparent );
+VkPipeline VK_Exec_ProbeEnvironmentPipeline( bool transparent, bool bentNormals );
 VkPipelineLayout VK_Exec_ProbeEnvironmentPipelineLayout();
 // Source-alpha variants of the interaction pipelines; shadowMode is
 // 0 unshadowed, 1 projected, 2 point, matching vkInterPass_t::shadowMode.
@@ -350,7 +350,7 @@ bool VK_PBR_GridOwned( const viewDef_t *view, const drawSurf_t *surf );
 // The ambient walk visits a PBR surface without authored ambient stages when
 // its environment pass has work: environment light, a diagnostic or a grid.
 bool VK_PBR_EnvironmentVisit( const viewDef_t *view, const drawSurf_t *surf );
-VkPipeline VK_Exec_BakedEnvironmentPipeline( bool probes );
+VkPipeline VK_Exec_BakedEnvironmentPipeline( bool probes, bool bentNormals );
 VkPipelineLayout VK_Exec_BakedEnvironmentPipelineLayout();
 VkDescriptorSet VK_Exec_BakedDescriptor( idImage * const images[3], VkDescriptorSet probes );
 void VK_LightGrid_PrepareModernView( const viewDef_t *view );
