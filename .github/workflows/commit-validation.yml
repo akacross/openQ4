@@ -389,6 +389,7 @@ jobs:
             tools/tests/renderer_frame_ownership.py \
             tools/tests/renderer_trisurf_ownership.py \
             tools/tests/renderer_snapshot_copy.py \
+            tools/tests/renderer_occlusion_culling.py \
             tools/tests/renderer_overlap_benchmark_test.py \
             tools/tests/presentation_reference_suite_test.py \
             tools/tests/hdr_postprocess_math.py \

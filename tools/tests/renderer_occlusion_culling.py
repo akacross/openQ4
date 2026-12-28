@@ -32,6 +32,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -43,10 +44,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SCENES = {
     "airdefense1": ("game/airdefense1", ["10324 -6964 420 12 0 0", "10200 -6800 40 0 170 0", "9400 -6700 72 0 90 0"]),
     "convoy1": ("game/convoy1", ["-20115 56796 700 12 0 0", "-20115 56796 300 0 315 0", "-9544 30672 -120 0 20 0"]),
-    "mcc_1": ("game/mcc_1", ["848 -592 130 0 45 0", "848 -592 130 0 180 0", "32 -240 -330 0 90 0"]),
+    "mcc_1": ("game/mcc_1", ["848 -592 130 0 45 0", "848 -592 130 0 180 0", "848 -592 130 0 270 0"]),
     "hub2": ("game/hub2", ["3568 -5780 -296 0 0 0", "2688 -6024 1170 0 90 0", "4344 -3296 -240 0 200 0"]),
     "q4dm1": ("mp/q4dm1", ["-4480 5440 70 0 270 0", "-3216 3760 260 0 90 0", "-4128 3480 480 0 90 0"]),
-    "m01_stranarus_trench1": ("game/m01_stranarus_trench1", []),
+    "m01_stranarus_trench1": ("game/m01_stranarus_trench1", ["-3584 -2700 -100 0 90 0", "-1288 -2368 -110 0 180 0", "-2196 -2300 -150 0 200 0"]),
 }
 
 STAGES = {
@@ -62,10 +63,16 @@ FAILURE_TOKENS = (
 )
 
 
-def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, object], binary: Path | None = None) -> tuple[Path, str, list[str]]:
+def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, object], binary: Path | None = None,
+           configs: dict[str, list[str]] | None = None) -> tuple[Path, str, list[str]]:
     save = (opts.output / name).resolve()
     game_dir = save / ("q4xbase" if scene.startswith("m0") else "baseoq4")
-    (game_dir / "logs").mkdir(parents=True, exist_ok=True)
+    # nothing of an earlier run may stand in for what this one fails to write
+    if save.exists():
+        shutil.rmtree(save)
+    (game_dir / "logs").mkdir(parents=True)
+    for config, content in (configs or {}).items():
+        (game_dir / config).write_text("\n".join(content) + "\n", encoding="utf-8")
     (game_dir / "ren16.cfg").write_text("\n".join(lines + ["quit"]) + "\n", encoding="utf-8")
     exe = (binary or opts.binary).resolve()
     width, height = opts.size
@@ -117,6 +124,8 @@ def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, objec
     log = re.sub(r"\^[0-9:]", "", log_path.read_text(errors="replace")) if log_path.exists() else ""
     if not log:
         failures.append(f"{name}: no log")
+    if str(settings.get("r_vkValidation", 0)) == "1" and opts.api == "vulkan" and "Vulkan: validation enabled" not in log:
+        failures.append(f"{name}: the validation layer did not load")
     for line in log.splitlines():
         if any(token in line for token in FAILURE_TOKENS):
             failures.append(f"{name}: {line.strip()[:200]}")
@@ -141,11 +150,19 @@ def shot(name: str) -> str:
     return f"screenshot screenshots/{name}.tga"
 
 
+def blank(path: Path) -> bool:
+    import numpy as np
+    from PIL import Image
+    return float(np.asarray(Image.open(path).convert("RGB")).std()) < 2.0
+
+
 def compare(game_dir: Path, reference: str, other: str) -> str | None:
     """None when both pictures are the same bytes, otherwise what differs."""
     a, b = (game_dir / "screenshots" / f"{n}.tga" for n in (reference, other))
     if not a.exists() or not b.exists():
         return f"{other}: picture missing"
+    if blank(a):
+        return f"{reference}: shows nothing"
     if hashlib.sha256(a.read_bytes()).digest() == hashlib.sha256(b.read_bytes()).digest():
         return None
     import numpy as np
@@ -202,6 +219,12 @@ def case_parity(opts, scene: str) -> list[str]:
     game_dir, log, failures = launch(opts, f"parity-{opts.api}-{scene}", scene, lines, checks(opts))
     for line in statuses(log):
         print("    " + line)
+    for stage in opts.stages:
+        text = "\n".join(part for part in log.split("OCC_STATUS ")[1:] if f"_{stage}_m2" in part.split(None, 1)[0])
+        if STAGES[stage]["r_occlusionSoftware"] and not re.search(r"views=[1-9]\d* small=", text):
+            failures.append(f"{stage}: the software stage never ran")
+        if STAGES[stage]["r_occlusionGpuDriven"] and not re.search(r"cands=[1-9]", text):
+            failures.append(f"{stage}: the GPU stage never ran")
     return failures + [d for d in (compare(game_dir, a, b) for a, b in pairs) if d]
 
 
@@ -241,19 +264,33 @@ def case_sweep(opts, scene: str) -> list[str]:
 
 def case_live(opts, scene: str) -> list[str]:
     lines = ["wait 60", "god", "notarget", "noclip", "g_showHud 0", "ui_showGun 0"]
-    pairs = []
+    # Every picture is a frame of its own, drawn at its own time. Stopping the
+    # clock for the length of the commands that take them holds the camera and
+    # everything that moves on the tic; multiplayer has no such stop, so there
+    # nothing is drawn between tics.
+    hold, release = ([], []) if opts.multiplayer else (["g_stopTime 1"], ["g_stopTime 0"])
+    if opts.multiplayer:
+        lines.append("g_presentationInterpolation 0")
+    names = []
     for v, view in enumerate(views_of(opts, scene)):
         lines += [f"setviewpos {view}"] + select("both", 2)
         lines += ["wait 30", "rendererOcclusionStatus reset", f"benchmarkViewSweep 720 {opts.steps * 250}"]
         for i in range(opts.steps):
             name = f"v{v}_{i:03d}"
-            lines += ["wait 17", shot(name + "_on"), "r_occlusionCulling 0", shot(name + "_off"), "r_occlusionCulling 2"]
-            pairs.append((name + "_off", name + "_on"))
+            lines += ["wait 17"] + hold + [shot(name + "_on"), "r_occlusionCulling 0", shot(name + "_off"), shot(name + "_off2"),
+                                           "r_occlusionCulling 2"] + release
+            names.append(name)
         lines += status(f"v{v}")
     game_dir, log, failures = launch(opts, f"live-{opts.api}-{scene}", scene, lines, checks(opts))
     for line in statuses(log):
         print("    " + line)
-    return failures + [d for d in (compare(game_dir, a, b) for a, b in pairs) if d]
+    # Two pictures without culling that differ show that time went on between
+    # them: such a triple says nothing about culling, so it is counted apart.
+    held = [name for name in names if not compare(game_dir, name + "_off", name + "_off2")]
+    print(f"    {len(held)} of {len(names)} triples show one moment")
+    if len(held) * 2 < len(names):
+        failures.append(f"live-{opts.api}-{scene}: only {len(held)} of {len(names)} triples show one moment")
+    return failures + [d for d in (compare(game_dir, name + "_off", name + "_on") for name in held) if d]
 
 
 def case_rollback(opts, scene: str) -> list[str]:
@@ -303,11 +340,8 @@ def case_lifetime(opts, scene: str) -> list[str]:
     lines = prepare(opts) + [f"setviewpos {SCENES[other][1][0]}"]
     pair("map")
     second = lines + ["quit"]
-    save = opts.output / f"lifetime-{opts.api}-{scene}" / "baseoq4"
-    save.mkdir(parents=True, exist_ok=True)
-    (save / "ren16b.cfg").write_text("\n".join(second) + "\n", encoding="utf-8")
     first[-1:] = [first[-1], "wait 100000"]
-    game_dir, log, failures = launch(opts, f"lifetime-{opts.api}-{scene}", scene, first, checks(opts))
+    game_dir, log, failures = launch(opts, f"lifetime-{opts.api}-{scene}", scene, first, checks(opts), configs={"ren16b.cfg": second})
     for line in statuses(log):
         print("    " + line)
     return failures + [d for d in (compare(game_dir, a, b) for a, b in pairs) if d]

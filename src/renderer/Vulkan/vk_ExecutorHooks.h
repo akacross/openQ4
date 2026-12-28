@@ -144,6 +144,8 @@ VkPipeline			VK_Exec_CreateGpuDrivenDepthPipeline( VkShaderModule vertModule,
 							VkShaderModule fragModule, VkPipelineLayout layout,
 							bool colorWriteOff );
 VkFormat			VK_Exec_ActiveDepthFormat( void );
+bool				VK_Exec_SampleActiveDepth( VkImageView &outView, bool &outLowerOrigin,
+							uint32_t &outActiveWidth, uint32_t &outActiveHeight );
 bool				VK_Exec_CaptureConservativeHiZDepth( VkImage dstDepthImage,
 							VkImageView dstAttachView, VkFormat dstFormat,
 							uint32_t dstWidth, uint32_t dstHeight,
