@@ -371,9 +371,10 @@ int main() {
 		}
 		const float settled = r.focusDistance;
 		const int pullStart = time;
+		farActor.focusPoint.x = 60.0f;
 		for ( int i = 0; i < 6; ++i ) {
 			time += 16;
-			r = CinematicDofCore_Step( cutSt, true, MakeCamera( 0, 0, 0, 70.0f, time, 10, 1 ), &nearActor, 1, 0.0f, &ov, cfg );
+			r = CinematicDofCore_Step( cutSt, true, MakeCamera( 0, 0, 0, 70.0f, time, 10, 1 ), &farActor, 1, 0.0f, &ov, cfg );
 		}
 		const float expected = 60.0f * std::pow( settled / 60.0f, std::exp( -slowPull * 0.001f * static_cast<float>( time - pullStart ) ) );
 		Check( Near( r.focusDistance, expected, 2.0f ), "within the shot the rule's own pull rate moves the focus" );
@@ -422,6 +423,86 @@ int main() {
 			}
 			Check( chosen, r.label );
 		}
+	}
+
+	// 14. Within a shot the focus waits for a new subject to stay before it racks
+	//     to them, and takes its time over the whole rack.
+	{
+		cinematicDofState_t dw;
+		cinematicDofCandidate_t two[ 2 ] = {
+			MakeActor( 1, 70.0f, 0.0f, 0.0f ),
+			MakeActor( 2, 180.0f, 10.0f, 0.0f ),
+		};
+		auto step = [ & ]( int time, int count, const cinematicDofCandidate_t *cands ) {
+			return CinematicDofCore_Step( dw, true, MakeCamera( 0, 0, 0, 70.0f, time ), cands, count, 400.0f, NULL, cfg );
+		};
+		int t = 1000;
+		for ( ; t < 2000; t += 16 ) {
+			step( t, 2, two );
+		}
+
+		// A word from someone else, shorter than the dwell, does not move the focus.
+		two[ 1 ].isSpeaking = true;
+		bool steady = true;
+		const int wordEnd = t + cfg.subjectDwellMsec - 32;
+		for ( ; t < wordEnd; t += 16 ) {
+			const cinematicDofResult_t r = step( t, 2, two );
+			steady = steady && r.selectedEntityId == 1 && Near( r.focusDistance, 70.0f, 0.5f );
+		}
+		two[ 1 ].isSpeaking = false;
+		for ( const int until = t + 500; t < until; t += 16 ) {
+			const cinematicDofResult_t r = step( t, 2, two );
+			steady = steady && r.selectedEntityId == 1 && Near( r.focusDistance, 70.0f, 0.5f );
+		}
+		Check( steady, "a grunt from another actor does not pump the focus" );
+
+		// Neither does losing the subject behind someone for a moment.
+		for ( const int until = t + 160; t < until; t += 16 ) {
+			const cinematicDofResult_t r = step( t, 1, two + 1 );
+			steady = steady && r.selectedEntityId == 1 && Near( r.focusDistance, 70.0f, 0.5f );
+		}
+		step( t, 2, two );
+		t += 16;
+		for ( const int until = t + 160; t < until; t += 16 ) {
+			const cinematicDofResult_t r = step( t, 0, NULL );
+			steady = steady && r.selectedEntityId == 1 && Near( r.focusDistance, 70.0f, 0.5f );
+		}
+		step( t, 2, two );
+		t += 16;
+		Check( steady, "a subject hidden for a moment keeps the focus" );
+
+		// A line that goes on gets it, at the rack's pace rather than the tracking one.
+		two[ 1 ].isSpeaking = true;
+		const int lineStart = t;
+		int rackStart = -1;
+		float quarterSecond = 0.0f;
+		cinematicDofResult_t rack;
+		for ( ; t < lineStart + 1600; t += 16 ) {
+			rack = step( t, 2, two );
+			if ( rackStart < 0 && rack.selectedEntityId == 2 ) {
+				rackStart = t;
+			}
+			if ( rackStart >= 0 && t <= rackStart + 250 ) {
+				quarterSecond = rack.focusDistance;
+			}
+		}
+		Check( rackStart >= lineStart + cfg.subjectDwellMsec && rackStart <= lineStart + cfg.subjectDwellMsec + 32,
+			"a speaker takes the focus once the line goes on" );
+		Check( quarterSecond > 100.0f && quarterSecond < 145.0f, "the rack between actors is gradual" );
+		Check( Near( rack.focusDistance, 180.0f, 3.0f ), "the rack arrives" );
+
+		// Two others trading places as the best subject do not keep the focus on a missing one.
+		const cinematicDofCandidate_t others[ 2 ] = { MakeActor( 3, 90.0f, 0.0f, 0.0f ), MakeActor( 4, 90.0f, 0.0f, 0.0f ) };
+		cinematicDofResult_t r;
+		for ( const int until = t + cfg.subjectDwellMsec + 48; t < until; t += 16 ) {
+			r = step( t, 1, &others[ ( t / 16 ) & 1 ] );
+		}
+		Check( r.selectedEntityId == 3 || r.selectedEntityId == 4, "a missing subject is let go after the dwell" );
+
+		// A cut never waits.
+		two[ 0 ].isSpeaking = false;
+		const cinematicDofResult_t cut = CinematicDofCore_Step( dw, true, MakeCamera( 0, 0, 0, 70.0f, t, 10, 1 ), two, 1, 0.0f, NULL, cfg );
+		Check( cut.cutDetected && cut.selectedEntityId == 1 && Near( cut.focusDistance, 70.0f, 0.5f ), "a cut takes its subject at once" );
 	}
 
 	if ( gFailures > 0 ) {

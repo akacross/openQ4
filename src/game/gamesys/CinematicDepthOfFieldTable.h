@@ -89,6 +89,11 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		// --- mcc_1 & mcc_2: USS Hannibal briefings ---
 		{ "mcc1_briefing", "mcc_1", "cin_camera_mcc1_briefing_1", -1, -1, -1,
 		  false, NULL, NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
+		// Voss's lines are played as plain sounds, which do not mark him as the speaker.
+		{ "mcc1_voss_wide", "mcc_1", "cin_camera_mcc1_briefing_1", 9, -1, -1,
+		  false, "cin_mcc1_voss", NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
+		{ "mcc1_voss_plan", "mcc_1", "cin_camera_mcc1_briefing_1", 17, -1, -1,
+		  false, "cin_mcc1_voss", NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
 		// Both briefings open on a closed door, whose collision hull does not stop the
 		// trace for the depth at the centre of the picture.
 		{ "mcc1_door", "mcc_1", "cin_camera_mcc1_briefing_1", 0, 0, 44,
@@ -107,10 +112,11 @@ inline const cinematicDofRule_t *CinematicDofTable_Entries( int &outCount ) {
 		  true, NULL, NULL, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f },
 		{ "mcc1_screen_off", "mcc_1", "cin_camera_mcc1_briefing_1", 15, -1, -1,
 		  false, NULL, NULL, 0.0f, 0.0f, 4.0f, 0.0f, 200.0f, 10.0f, 5.5f },
-		{ "mcc2_door", "mcc_2", "cin_camera_mcc2_briefing", 0, 0, 35,
-		  false, "func_door_240", NULL, 0.0f, 0.0f, 2.0f, 0.0f, 20.0f, 15.0f, 5.5f },
+		// Here the camera is on the floor, with the middle of the door above the picture.
+		{ "mcc2_door", "mcc_2", "cin_camera_mcc2_briefing", 0, 0, 13,
+		  false, NULL, NULL, 87.0f, 87.0f, 2.0f, 0.0f, 20.0f, 15.0f, 5.5f },
 		// The camera rises along Kane as he walks in, his head out of the picture.
-		{ "mcc2_kane_enters", "mcc_2", "cin_camera_mcc2_briefing", 0, 36, 319,
+		{ "mcc2_kane_enters", "mcc_2", "cin_camera_mcc2_briefing", 0, 14, 319,
 		  false, "cin_mcc2_player_1", NULL, 0.0f, 0.0f, 2.0f, 0.0f, -1.0f, 15.0f, 5.5f },
 		// The tactical screen fills the picture twice.
 		{ "mcc2_screen", "mcc_2", "cin_camera_mcc2_briefing", 11, -1, -1,

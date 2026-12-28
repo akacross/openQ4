@@ -66,6 +66,8 @@ struct cinematicDofConfig_t {
 	float	cutPullRate = 12.0f;		// fast log-space settle just after a camera cut (/s)
 	int		cutPullMsec = 350;			// how long that lasts
 	float	subjectPullRate = 4.5f;		// smooth rack focus between actors (/s)
+	int		subjectPullMsec = 900;		// how long that lasts
+	int		subjectDwellMsec = 300;		// how long a new subject has to stay the best one
 	float	trackPullRate = 14.0f;		// tight tracking of same moving actor (/s)
 	float	fadeInSeconds = 0.0f;		// 0 = immediate full lens on cinematic cut start
 	float	fadeOutSeconds = 0.35f;
@@ -115,6 +117,8 @@ struct cinematicDofState_t {
 	int					lastSpeakerEntityId = CIN_DOF_NO_ENTITY;
 	int					speakerHoldUntilMsec = 0;
 	int					cutPullUntilMsec = 0;
+	int					subjectPullUntilMsec = 0;
+	int					contestedSinceMsec = -1;	// when the tracked subject stopped being the best one
 	bool				wasCut = false;
 	bool				subjectSeen = false;		// an entity has been in focus since the last cut
 	cinematicDofMode_t	lastMode = CIN_DOF_MODE_OFF;
@@ -412,17 +416,44 @@ inline cinematicDofResult_t CinematicDofCore_Step( cinematicDofState_t &state, b
 	int bestIdx = -1;
 	float bestScore = 0.0f;
 	float bestDepth = 0.0f;
+	int trackedIdx = -1;
+	float trackedScore = 0.0f;
+	float trackedDepth = 0.0f;
 	if ( candidates != NULL && numCandidates > 0 ) {
 		for ( int i = 0; i < numCandidates; ++i ) {
 			float candDepth = 0.0f;
 			const float score = CinematicDofCore_ScoreCandidate(
 				cam, candidates[ i ], state.trackedEntityId, state.lastSpeakerEntityId,
 				speakerHoldActive, isCut, candDepth );
+			if ( score > 0.0f && candidates[ i ].entityId == state.trackedEntityId ) {
+				trackedIdx = i;
+				trackedScore = score;
+				trackedDepth = candDepth;
+			}
 			if ( score > bestScore ) {
 				bestScore = score;
 				bestIdx = i;
 				bestDepth = candDepth;
 			}
+		}
+	}
+
+	// Within a shot the focus waits to see that a new subject stays: it does not
+	// follow someone who only crosses the picture, or leave a subject that is
+	// hidden for a moment. The first frames of a shot settle at once.
+	const bool settling = firstFrame || isCut || cam.timeMsec < state.cutPullUntilMsec;
+	bool holdFocus = false;
+	if ( settling || ( bestIdx >= 0 ? candidates[ bestIdx ].entityId : CIN_DOF_NO_ENTITY ) == state.trackedEntityId ) {
+		state.contestedSinceMsec = -1;
+	} else {
+		if ( state.contestedSinceMsec < 0 ) {
+			state.contestedSinceMsec = cam.timeMsec;
+		}
+		if ( cam.timeMsec - state.contestedSinceMsec < cfg.subjectDwellMsec ) {
+			holdFocus = trackedIdx < 0;
+			bestIdx = trackedIdx;
+			bestScore = trackedScore;
+			bestDepth = trackedDepth;
 		}
 	}
 
@@ -433,6 +464,14 @@ inline cinematicDofResult_t CinematicDofCore_Step( cinematicDofState_t &state, b
 	cinematicDofMode_t mode = hasSubject
 		? ( targetSpeaking ? CIN_DOF_MODE_SPEAKER : CIN_DOF_MODE_ACTOR )
 		: CIN_DOF_MODE_ESTABLISHING;
+	if ( holdFocus ) {
+		targetEntity = state.trackedEntityId;
+		targetDepth = state.currentFocusDistance;
+		if ( targetEntity != CIN_DOF_NO_ENTITY ) {
+			hasSubject = true;
+			mode = CIN_DOF_MODE_ACTOR;
+		}
+	}
 
 	float targetFStop = cfg.fStop;
 	float targetFocusRange = cfg.minFocusRange;
@@ -492,7 +531,15 @@ inline cinematicDofResult_t CinematicDofCore_Step( cinematicDofState_t &state, b
 		state.speakerHoldUntilMsec = 0;
 	}
 
-	const bool subjectChanged = targetEntity != state.trackedEntityId;
+	// A new shot opens in focus. Its subjects can take a frame or two to
+	// reach their marks, so for a moment the focus follows them at the cut's
+	// pace; after that the rule's own rate moves it within the shot.
+	if ( firstFrame || isCut ) {
+		state.cutPullUntilMsec = cam.timeMsec + cfg.cutPullMsec;
+		state.subjectPullUntilMsec = 0;
+	} else if ( targetEntity != state.trackedEntityId ) {
+		state.subjectPullUntilMsec = cam.timeMsec + cfg.subjectPullMsec;
+	}
 
 	if ( firstFrame ) {
 		state.currentFocusDistance = targetDepth;
@@ -504,19 +551,13 @@ inline cinematicDofResult_t CinematicDofCore_Step( cinematicDofState_t &state, b
 			? CinematicDofCore_Clamp( dt > 0.0f ? dt / cfg.fadeInSeconds : 0.25f, 0.25f, 1.0f )
 			: 1.0f;
 	} else {
-		// A new shot opens in focus. Its subjects can take a frame or two to
-		// reach their marks, so for a moment the focus follows them at the cut's
-		// pace; after that the rule's own rate moves it within the shot.
-		if ( isCut ) {
-			state.cutPullUntilMsec = cam.timeMsec + cfg.cutPullMsec;
-		}
 		const bool cutPull = cam.timeMsec < state.cutPullUntilMsec;
 		float pullRate = cfg.trackPullRate;
 		if ( cutPull ) {
 			pullRate = overridePullRate > cfg.cutPullRate ? overridePullRate : cfg.cutPullRate;
 		} else if ( overridePullRate > 0.0f ) {
 			pullRate = overridePullRate;
-		} else if ( subjectChanged ) {
+		} else if ( cam.timeMsec < state.subjectPullUntilMsec ) {
 			pullRate = cfg.subjectPullRate;
 		}
 		const float alpha = dt > 0.0f ? ( 1.0f - std::exp( -pullRate * dt ) ) : 0.0f;
