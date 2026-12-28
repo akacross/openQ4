@@ -798,6 +798,7 @@ jobs:
             tools/tests/openxr_vr_wall_clearance_smoke.py \
             tools/tests/openxr_vr_haptics_smoke.py \
             tools/tests/openxr_vr_detection_smoke.py \
+            tools/tests/openxr_vr_surface_buffer_smoke.py \
             tools/tests/openxr_vr_wrist_smoke.py \
             tools/tests/renderer_display_presentation.py \
             tools/tests/renderer_debug_readback.py \

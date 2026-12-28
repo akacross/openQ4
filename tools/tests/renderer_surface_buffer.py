@@ -39,13 +39,16 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import renderer_ao_reference as ao  # noqa: E402
+import renderer_shared_domain_qualification as shared_domains  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 POSES = {
     **ao.POSES,
     'airdefense1': ('game/airdefense1', None),
-    # A stock wall mirror: its subview declines the buffer by name.
-    'medlabs-mirror': ('game/medlabs', (-1792, -6600, -2136, 0, 270, 0)),
+    # The subview rooms of the shared-domain fixture, beside whose reflection,
+    # mirror, remote-camera and nested mirror views the main view has the buffer.
+    'subviews': (shared_domains.FIXTURE_MAP, (0, -100, 128, 0, 90, 0)),
+    'nested-mirrors': (shared_domains.FIXTURE_MAP, (0, 700, 128, 0, 90, 0)),
 }
 QUALITY, ULTRA = ao.QUALITY, ao.ULTRA
 OFF = {'r_surfaceBuffer': '0', 'r_gtaoTemporal': '0', 'r_gtaoDepthMips': '1', 'r_gtaoBentNormals': '1',
@@ -115,6 +118,9 @@ LIFECYCLE = [
     ('unscaled', ['r_screenFraction 100']),
     ('off', ['r_surfaceBuffer 0']),
     ('on', ['r_surfaceBuffer 1']),
+    ('taa', ['r_temporalAA 1']),
+    ('taa-off', ['r_temporalAA 0']),
+    ('other-map', ['set g_autoExecAfterMapLoad ""', 'g_stopTime 0', 'map game/hub2', 'wait 60', 'god', 'notarget', 'noclip', 'g_stopTime 1']),
 ]
 
 COST_CASES = [
@@ -149,6 +155,13 @@ def launch(args: argparse.Namespace, runtime: Path, backend: str, pose_name: str
         raise SystemExit(f'refusing to reuse {save}')
     (save / 'baseoq4').mkdir(parents=True)
     (save / 'baseoq4/config.spec').write_text('')
+    if map_name == shared_domains.FIXTURE_MAP:
+        if not shared_domains.FIXTURE_FILES:
+            shared_domains.FIXTURE_FILES.update(shared_domains.prepare_fixture(args.runtime_root, args.output_dir, args.timeout))
+        for relative, content in shared_domains.FIXTURE_FILES.items():
+            target = save / 'baseoq4' / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
     cvars = {**ao.BASE, 'r_renderApi': backend, 'fs_game': 'baseoq4', 'fs_savepath': str(save), 'fs_devpath': str(save),
              'r_vkValidation': '1' if backend == 'vulkan' and not args.no_validation else '0', 'r_ignoreGLErrors': '0',
              'r_vkRenderThread': args.render_thread, 'win_allowMultipleInstances': '1', 'com_hiddenWindowCap': '0',
@@ -299,7 +312,8 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
     pose = POSES[pose_name][1]
     body = assign(SURFACE)
     for name, commands in LIFECYCLE:
-        body += [*commands, 'wait 30', *(['setviewpos ' + ' '.join(map(str, pose))] if pose else []), 'wait 30',
+        place = POSES['hub2'][1] if name == 'other-map' else pose
+        body += [*commands, 'wait 30', *(['setviewpos ' + ' '.join(map(str, place))] if place else []), 'wait 30',
                  f'echo {marker(name)}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
     result = launch(args, args.runtime_root, backend, pose_name, f'lifecycle-{backend}-{pose_name}-rt{args.render_thread}', body)
     failures = list(result['failures'])
@@ -312,7 +326,7 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
             continue
         block = re.split(rf'(?m)^{marker(name)}\s*$', result['log'], maxsplit=1)[-1].strip().split('\n')[:4]
         report[name] = {'size': image.shape[1::-1], 'state': block}
-        if name in ('restart', 'resized', 'unscaled', 'on'):
+        if name in ('restart', 'resized', 'unscaled', 'on', 'taa-off'):
             difference = float(np.abs(image - first).mean()) if image.shape == first.shape else 255.0
             report[name]['meanAbsAgainstFirst'] = round(difference, 3)
             if difference > 1.0:
