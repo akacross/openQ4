@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "tr_local.h"
 #include "Model_local.h"
 #include "ShadowMapClassification.h"
+#include "LightProfiles.h"
 #include "../sound/sound.h"
 #include <atomic>
 #include <vector>
@@ -1074,6 +1075,9 @@ viewLight_t *R_SetLightDefViewLight( idRenderLightLocal *light ) {
 	vLight->falloffImage = light->falloffImage;
 	vLight->lightShader = light->lightShader;
 	vLight->shaderRegisters = NULL;		// allocated and evaluated in R_AddLightSurfaces
+	if ( light->lightShader != NULL && light->lightShader->HasLightProfile() ) {
+		R_LightProfiles_Resolve( light, vLight->profileImage, vLight->profileByDirection );
+	}
 
 	// link the view light
 	vLight->next = tr.viewDef->viewLights;

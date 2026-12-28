@@ -160,6 +160,18 @@ typedef struct {
 	bool					boxParallax;
 } specularProbeMaterialInfo_t;
 
+// A photometric light profile named by a light material (LightProfiles.h). It
+// replaces the image of the material's light stages for as long as it can be
+// drawn; the stages keep their own image for everything else. Only the request
+// is parsed: the file is read when a light first needs it.
+typedef struct {
+	bool					enabled;
+	idStr					file;				// an LM-63 file, *.ies
+	float					intensity;			// the light image value of the reference
+	float					referenceCandela;	// 0 = the brightest direction
+	float					rotate;				// degrees about the profile's vertical axis
+} lightProfileMaterialInfo_t;
+
 // moved from image.h for default parm
 typedef enum {
 	TF_LINEAR,
@@ -664,6 +676,8 @@ public:
 	// every public render-light/game ABI remain unchanged.
 	bool				HasSpecularProbe(void) const { return specularProbeInfo.enabled && !TestMaterialFlag( MF_DEFAULTED ); }
 	const specularProbeMaterialInfo_t& GetSpecularProbeInfo(void) const { return specularProbeInfo; }
+	bool				HasLightProfile(void) const { return lightProfileInfo.enabled; }
+	const lightProfileMaterialInfo_t& GetLightProfileInfo(void) const { return lightProfileInfo; }
 
 	// Retarget a parsed stage without rewriting authored declaration text.
 	// Runtime-generated images (for example the scalable console font atlas)
@@ -988,6 +1002,7 @@ private:
 	bool				ParsePBRBlendLayerBlock(idLexer& src, const textureRepeat_t trpDefault);
 	bool				ParsePBRImage(idLexer& src, pbrMaterialTexture_t& target, const int usage, const textureRepeat_t trpDefault);
 	bool				ParseSpecularProbeBlock(idLexer& src);
+	void				ParseLightProfileBlock(idLexer& src);
 	void				AddPBRLegacyFallbackStages(const textureRepeat_t trpDefault);
 	void				ParseDeform(idLexer& src);
 	void				ParseDecalInfo(idLexer& src);
@@ -1101,6 +1116,7 @@ private:
 	bool				portalSky;
 	pbrMaterialInfo_t	pbrInfo;
 	specularProbeMaterialInfo_t specularProbeInfo;
+	lightProfileMaterialInfo_t lightProfileInfo;
 	// parse-time structural fact: some stage carries an active-able customLighting
 	// GLSL program (newStage with customLighting + glslProgram). Lets the hot
 	// per-surface interaction and shadow-receiver chain scans early-out without
@@ -1117,6 +1133,7 @@ bool R_PBRMaterialParserSelfTest( void );
 // Start of a frame: apply a changed image_ignoreHighQuality to parsed materials.
 void R_CheckMaterialQualityInputs( void );
 bool R_SpecularProbeMaterialParserSelfTest( void );
+bool R_LightProfileMaterialParserSelfTest( void );
 
 typedef idList<const idMaterial*> idMatList;
 

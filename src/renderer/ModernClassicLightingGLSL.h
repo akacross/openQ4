@@ -61,13 +61,29 @@ in vec3 vHalf;
 in vec3 vColor;
 layout(location = 0) out vec4 out_Color;
 vec3 SafeNormalize(vec3 v) { return v * inversesqrt(max(dot(v, v), 1e-8)); }
+// uClassicParams[0].w = 1: the projection is a point light's photometric
+// profile, addressed by direction (SampleLightProfileByDirection in
+// material_interaction.fs).
+vec3 LightAttenuation() {
+    if (uClassicParams[0].w > 0.5) {
+        vec3 box = 2.0 * vec3(vProjection.xy / vProjection.w, vFalloff) - 1.0;
+        float radius = length(box);
+        if (radius >= 1.0) { return vec3(0.0); }
+        float around = (box.x != 0.0 || box.y != 0.0) ? atan(box.y, box.x) : 0.0;
+        float down = atan(length(box.xy), -box.z);
+        vec2 angles = vec2(around * 0.15915494309 + 0.5, down * 0.31830988618);
+        return textureLod(uProjection, angles * 0.99609375 + 0.001953125, 0.0).rgb
+            * textureLod(uFalloff, vec2(0.5 + 0.5 * radius, 0.5), 0.0).rgb;
+    }
+    return textureProj(uProjection, vProjection).rgb * texture(uFalloff, vec2(vFalloff, 0.5)).rgb;
+}
 void main() {
     vec4 bump = texture(uBump, vBumpUV);
     vec3 n = vec3(bump.a, bump.g, bump.b) * 2.0 - 1.0;
     float lambert = max(dot(texture(uNormalizationCube, vLight).rgb * 2.0 - 1.0, n), 0.0);
     float specular = clamp(dot(SafeNormalize(vHalf), n) * 4.0 - 3.0, 0.0, 1.0);
     specular = specular * specular * 2.0;
-    vec3 lighting = textureProj(uProjection, vProjection).rgb * texture(uFalloff, vec2(vFalloff, 0.5)).rgb * lambert;
+    vec3 lighting = LightAttenuation() * lambert;
     vec3 diffuse = texture(uDiffuse, vDiffuseUV).rgb * uClassicParams[12].rgb;
     vec3 highlight = texture(uSpecular, vSpecularUV).rgb * uClassicParams[13].rgb * specular;
     out_Color = vec4((diffuse + highlight) * lighting * vColor, 0.0);

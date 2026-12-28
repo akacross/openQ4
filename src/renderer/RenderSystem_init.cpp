@@ -31,6 +31,7 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "tr_local.h"
 #include "EmissiveFillLights.h"
+#include "LightProfiles.h"
 #include "OcclusionCulling.h"
 #include "MaterialLightingHelpers.h"
 #include "RasterSmoke.h"
@@ -564,6 +565,7 @@ idCVar r_hdrOutputPaperWhite( "r_hdrOutputPaperWhite", "0", CVAR_RENDERER | CVAR
 idCVar r_hdrOutputSDRCurve( "r_hdrOutputSDRCurve", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "how HDR output decodes the SDR composition: 0 = gamma 2.2, as an SDR monitor shows it, 1 = piecewise sRGB, as the Windows desktop shows SDR applications in HDR mode", 0, 1, idCmdSystem::ArgCompletion_Integer<0,1> );
 idCVar r_hdrOutputCalibration( "r_hdrOutputCalibration", "0", CVAR_RENDERER | CVAR_INTEGER, "HDR calibration pattern: 0 = off, 1 = top reference strip over the frame (peak clip and paper white), 2 = dedicated full-screen calibration screen (peak clip, paper white, mid-grey/shadow detail, highlight & colour ramps above the bottom UI dock)", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
 // Opt-in auto-synthesized emissive-surface and in-world GUI fill lights (REN-25).
+idCVar r_lightProfiles( "r_lightProfiles", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw lights whose material names a photometric light profile (openQ4LightProfile) with it; 0 keeps the images of their stages. No stock material names one" );
 idCVar r_emissiveFillLights( "r_emissiveFillLights", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "enable opt-in auto-synthesized projected fill lights from bright in-world GUI consoles, emissive panels, and view weapons" );
 idCVar r_emissiveFillMaxLights( "r_emissiveFillMaxLights", "8", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "maximum auto-synthesized emissive fill lights injected per view", 1, 32, idCmdSystem::ArgCompletion_Integer<1,32> );
 idCVar r_emissiveFillRadius( "r_emissiveFillRadius", "128.0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "maximum forward reach / radius soft cap in world units for emissive and GUI fill lights", 24.0f, 384.0f );
@@ -7448,6 +7450,9 @@ void R_InitCommands( void ) {
 	cmdSystem->AddCommand( "rendererModernGLDrawPlanSelfTest", R_RendererModernGLDrawPlanSelfTest_f, CMD_FL_RENDERER, "run renderer modern GL draw-plan self tests" );
 	cmdSystem->AddCommand( "rendererModernGLSubmitPlanSelfTest", R_RendererModernGLSubmitPlanSelfTest_f, CMD_FL_RENDERER, "run renderer modern GL submit-plan self tests" );
 	cmdSystem->AddCommand( "rendererEmissiveFillStatus", R_EmissiveFill_Status_f, CMD_FL_RENDERER, "prints status and active candidate diagnostics for REN-25 emissive fill lights (pass 'verbose' for per-light details)" );
+	cmdSystem->AddCommand( "listLightProfiles", R_LightProfiles_List_f, CMD_FL_RENDERER, "lists the photometric light profile files and images in use; 'write <directory>' saves the images as TGA files" );
+	cmdSystem->AddCommand( "reloadLightProfiles", R_LightProfiles_Reload_f, CMD_FL_RENDERER, "reads the photometric light profile files again" );
+	cmdSystem->AddCommand( "rendererLightProfileSelfTest", R_LightProfiles_SelfTest_f, CMD_FL_RENDERER, "run the openQ4LightProfile material parser self test" );
 	cmdSystem->AddCommand( "rendererSmokeLightingStatus", R_RasterSmoke_Status_f, CMD_FL_RENDERER, "prints status and active smoke surface diagnostics for REN-24 raster smoke lighting (pass 'verbose' for per-surface details)" );
 	cmdSystem->AddCommand( "rendererTransparencyStatus", R_TransparencyBatch_Status_f, CMD_FL_RENDERER, "prints status, draw-call reduction, and tile overdraw capping telemetry for REN-29 transparency batching (pass 'verbose' for per-material details)" );
 	cmdSystem->AddCommand( "rendererOcclusionStatus", R_Occlusion_Status_f, CMD_FL_RENDERER, "prints status and culling/indirect draw-reduction stats for REN-16 occlusion culling (pass 'reset' to clear counters)" );
@@ -7716,6 +7721,7 @@ void idRenderSystemLocal::Shutdown( void ) {
 	delete guiModel;
 	R_ShutdownStereoGuiShare();
 	R_EmissiveFill_ClearCache();
+	R_LightProfiles_Shutdown();
 	delete demoGuiModel;
 	delete demoFrameGuiModel;
 	demoFrameGuiModel = NULL;
@@ -7736,6 +7742,7 @@ idRenderSystemLocal::BeginLevelLoad
 ========================
 */
 void idRenderSystemLocal::BeginLevelLoad( void ) {
+	R_LightProfiles_BeginLevelLoad();
 	R_RendererMetrics_ResetGpuFrameTiming( "begin level load" );
 #ifdef OPENQ4_RENDERER_VK_MODULE
 	// keep what the last map compiled even if this session never exits cleanly

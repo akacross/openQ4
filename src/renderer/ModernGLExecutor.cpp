@@ -10424,7 +10424,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 					ensureLegacyGLSaved();
 					rg_modernClassicCollectCommand = &translucentCommand;
 					rg_modernClassicCollectTranslucent = true;
-					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, true );
 					rg_modernClassicCollectTranslucent = false;
 					if ( !rg_modernClassicCollectValid ) { R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() ); }
 					else { rg_modernClassicTranslucentSurfaces.Append( surface ); }
@@ -10449,7 +10449,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 				}
 				ensureLegacyGLSaved();
 				rg_modernClassicCollectTranslucent = false;
-				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, true );
 				if ( !rg_modernClassicCollectValid ) { R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() ); }
 			}
 		}
@@ -10675,7 +10675,7 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 					}
 					rg_modernClassicCollectCommand = &translucentCommand;
 					rg_modernClassicCollectTranslucent = true;
-					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, true );
 					rg_modernClassicCollectTranslucent = false;
 					if ( !rg_modernClassicCollectValid ) {
 						R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() );
@@ -10689,7 +10689,7 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 					break;
 				}
 				rg_modernClassicCollectTranslucent = false;
-				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, true );
 				if ( !rg_modernClassicCollectValid ) {
 					R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() );
 				}

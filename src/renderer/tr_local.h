@@ -334,7 +334,23 @@ typedef struct viewLight_s {
 	bool					noSpecular;
 	// True for transient front-end synthesized emissive fill lights (REN-25).
 	bool					isEmissiveFillLight;
+	// The image that stands in for the image and the texture matrix of every
+	// light stage while the material's light profile is drawn (LightProfiles.h),
+	// or NULL. With profileByDirection it is addressed by direction instead of
+	// by lightProject, which a caller has to support to use it.
+	idImage *				profileImage;
+	bool					profileByDirection;
 } viewLight_t;
+
+// The image one stage of a light is drawn with. A caller that knows only the
+// planar lookup passes false and gets the stage's own image for a light whose
+// profile is addressed by direction.
+ID_INLINE idImage *R_LightProfileImage( const viewLight_t *vLight, const bool canLookUpByDirection ) {
+	return vLight->profileImage != NULL && ( canLookUpByDirection || !vLight->profileByDirection ) ? vLight->profileImage : NULL;
+}
+ID_INLINE bool R_LightDrawsByDirection( const viewLight_t *vLight ) {
+	return vLight->profileImage != NULL && vLight->profileByDirection;
+}
 
 
 // a viewEntity is created whenever a idRenderEntityLocal is considered for inclusion
@@ -2023,6 +2039,7 @@ extern idCVar r_skipNewAmbient;			// bypasses all vertex/fragment program ambien
 extern idCVar r_forceAmbient;			// level of the ambient light added over the whole map
 const idMaterial *R_ForcedAmbientLightMaterial( void );	// that light's generated shader (RenderWorld.cpp)
 // Opt-in auto-synthesized emissive-surface and in-world GUI fill lights (REN-25).
+extern idCVar r_lightProfiles;
 extern idCVar r_emissiveFillLights;
 extern idCVar r_emissiveFillMaxLights;
 extern idCVar r_emissiveFillRadius;
@@ -2678,8 +2695,11 @@ void RB_RenderDrawSurfChainWithFunction( const drawSurf_t *drawSurfs,
 void RB_DrawShaderPasses( drawSurf_t **drawSurfs, int numDrawSurfs );
 void RB_LoadShaderTextureMatrix( const float *shaderRegisters, const textureStage_t *texture );
 void RB_GetShaderTextureMatrix( const float *shaderRegisters, const textureStage_t *texture, float matrix[16] );
-void RB_CreateSingleDrawInteractions( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *) );
-void RB_CreateSingleDrawInteractionsFiltered( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *), drawInteractionStageFilter_t StageFilter );
+// profileByDirection: DrawInteraction looks a light's profile up by direction
+// where drawInteraction_t::localLightOrigin[3] is 1. A caller that does not gets
+// the authored images of such a light.
+void RB_CreateSingleDrawInteractions( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *), bool profileByDirection = false );
+void RB_CreateSingleDrawInteractionsFiltered( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *), drawInteractionStageFilter_t StageFilter, bool profileByDirection = false );
 void R_SetDrawInteraction( const shaderStage_t *surfaceStage, const float *surfaceRegs,
 						  idImage **image, idVec4 matrix[2], float color[4] );
 bool RB_FlatDiffuseSurfaceActive( const drawSurf_t *surf );

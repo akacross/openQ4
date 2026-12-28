@@ -13,6 +13,7 @@
 // gradients, so the hit never selects a wrong mip. Flat surfaces sample
 // exactly as they always did.
 #include "../../ParallaxOcclusion.h"
+#include "interaction_light.glsl"
 
 #ifdef VK_PBR_BLEND_LAYER
 layout(set = 0, binding = 1) uniform sampler2D blendAlbedoMap;
@@ -341,9 +342,7 @@ vec3 EvaluatePBRDirect(vec3 localNormal, vec2 albedoTexCoord,
     aoValue = mix(clamp(ao1, 0.0, 1.0), aoValue, blendW);
 #endif
     vec3 baseRadiance = PBRClassicLightIrradianceColor(
-        textureProj(lightFalloffMap, vLightFalloffTexCoord).rgb
-        * textureProj(lightProjectionMap, vLightProjectionTexCoord).rgb
-        * inter.diffuseColor.rgb);
+        InteractionLightAttenuation() * inter.diffuseColor.rgb);
     vec3 radiance = baseRadiance * shadowFactor;
     float roughness = PBRRoughness(rawRoughness);
     // A flat tangent-space normal still varies across a curved surface.

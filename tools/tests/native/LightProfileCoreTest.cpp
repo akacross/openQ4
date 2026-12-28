@@ -293,6 +293,29 @@ static void PointFrame( lightProfileFrame_t &frame ) {
 	CHECK( LightProfile_FrameFromAxes( nadir, c0, frame ), "the frame of a point light" );
 }
 
+static void TestPolarWire( const lightProfile_t &profile, const char *name ) {
+	lightProfileFrame_t frame;
+	PointFrame( frame );
+	const double rotate = 40.0;
+	int segments = 0;
+	int wrong = 0;
+	double longest = 0.0;
+	LightProfile_PolarWire( profile, frame, rotate, 24, 48, [&]( const double from[3], const double to[3] ) {
+		segments++;
+		const double *ends[2] = { from, to };
+		for ( int i = 0; i < 2; i++ ) {
+			const double length = std::sqrt( LightProfile_Dot( ends[i], ends[i] ) );
+			longest = std::max( longest, length );
+			if ( length > 1.0e-6 && std::fabs( LightProfile_CandelaInDirection( profile, frame, rotate, ends[i] ) - length * profile.maxCandela )
+					> 1.0e-6 * profile.maxCandela ) {
+				wrong++;
+			}
+		}
+	} );
+	CHECK( segments == 24 * ( 48 + 5 ), name );
+	CHECK( wrong == 0 && longest > 0.5 && longest <= 1.0 + 1.0e-12, name );
+}
+
 static void TestImages( const lightProfile_t &profile, const char *name ) {
 	const int size = LIGHT_PROFILE_IMAGE_SIZE;
 	const double scale = LightProfile_ImageScale( profile, 1.0, 0.0 );
@@ -615,6 +638,7 @@ int main( int argc, char **argv ) {
 		}
 		CHECK( profile.revision == PROFILES[i].revision && profile.symmetry == PROFILES[i].symmetry && profile.tiltIncluded == PROFILES[i].tilt,
 			PROFILES[i].file );
+		TestPolarWire( profile, PROFILES[i].file );
 		TestImages( profile, PROFILES[i].file );
 		seeds.push_back( text );
 	}

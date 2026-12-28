@@ -87,6 +87,14 @@ static void R_ResetSpecularProbeMaterialInfo( specularProbeMaterialInfo_t &info 
 	info.blendFraction = 0.25f;
 }
 
+static void R_ResetLightProfileMaterialInfo( lightProfileMaterialInfo_t &info ) {
+	info.enabled = false;
+	info.file.Clear();
+	info.intensity = 1.0f;
+	info.referenceCandela = 0.0f;
+	info.rotate = 0.0f;
+}
+
 // `glslPrograms` is an authored material-capability condition, while
 // glConfig.GLSLProgramAvailable also advertises the OpenGL renderer's broad
 // post-processing and modern-feature surface. Vulkan implements the stock
@@ -361,6 +369,7 @@ void idMaterial::CommonInit() {
 	pbrInfo.blendLayer.heightReferenceRegister = -1;
 	pbrInfo.blendLayer.heightBlendRegister = -1;
 	R_ResetSpecularProbeMaterialInfo( specularProbeInfo );
+	R_ResetLightProfileMaterialInfo( lightProfileInfo );
 
 	decalInfo.stayTime = 10000;
 	decalInfo.maxAngle = 0.1f;
@@ -540,6 +549,7 @@ void idMaterial::FreeData() {
 	pbrInfo.blendLayer.heightReferenceRegister = -1;
 	pbrInfo.blendLayer.heightBlendRegister = -1;
 	R_ResetSpecularProbeMaterialInfo( specularProbeInfo );
+	R_ResetLightProfileMaterialInfo( lightProfileInfo );
 }
 
 /*
@@ -3760,6 +3770,135 @@ bool idMaterial::ParseSpecularProbeBlock( idLexer &src ) {
 
 /*
 ================
+R_ReadLightProfileNumber
+
+One finite number of an openQ4LightProfile block. A brace is left for the
+caller, which still has to find the end of the block.
+================
+*/
+static bool R_ReadLightProfileNumber( idLexer &src, const float minimum, const float maximum, float &value ) {
+	idToken token;
+	bool negative = false;
+	if ( !src.ReadToken( &token ) ) {
+		return false;
+	}
+	if ( token == "-" ) {
+		negative = true;
+		if ( !src.ReadToken( &token ) ) {
+			return false;
+		}
+	}
+	if ( token.type != TT_NUMBER ) {
+		src.UnreadToken( &token );
+		return false;
+	}
+	value = negative ? -token.GetFloatValue() : token.GetFloatValue();
+	return std::isfinite( value ) && value >= minimum && value <= maximum;
+}
+
+/*
+================
+idMaterial::ParseLightProfileBlock
+
+	openQ4LightProfile {
+		ies			"lights/ies/downlight.ies"
+		intensity	1		// light image value of the brightest direction
+		candela		1200	// or of this many candela
+		rotate		90		// degrees about the profile's vertical axis
+	}
+
+A block with anything wrong in it is dropped with a warning and the light keeps
+the image its stages name, so a mistake in a profile never costs a light.
+================
+*/
+void idMaterial::ParseLightProfileBlock( idLexer &src ) {
+	if ( !src.ExpectTokenString( "{" ) ) {
+		SetMaterialFlag( MF_DEFAULTED );
+		return;
+	}
+
+	enum {
+		SEEN_IES		= BIT( 0 ),
+		SEEN_INTENSITY	= BIT( 1 ),
+		SEEN_CANDELA	= BIT( 2 ),
+		SEEN_ROTATE		= BIT( 3 )
+	};
+	int seen = 0;
+	const char *problem = lightProfileInfo.enabled ? "a second block" : NULL;
+	lightProfileMaterialInfo_t parsed;
+	R_ResetLightProfileMaterialInfo( parsed );
+
+	idToken token;
+	while ( problem == NULL ) {
+		if ( !src.ReadToken( &token ) ) {
+			src.Warning( "unterminated openQ4LightProfile block in material '%s'", GetName() );
+			SetMaterialFlag( MF_DEFAULTED );
+			return;
+		}
+		if ( token == "}" ) {
+			if ( ( seen & SEEN_IES ) == 0 ) {
+				src.Warning( "openQ4LightProfile names no ies file in material '%s'; the light keeps its own image", GetName() );
+				return;
+			}
+			parsed.enabled = true;
+			lightProfileInfo = parsed;
+			return;
+		}
+
+		int field = 0;
+		if ( !token.Icmp( "ies" ) ) {
+			field = SEEN_IES;
+			idToken file;
+			if ( !src.ReadToken( &file ) || file == "}" || file.type == TT_NUMBER ) {
+				src.UnreadToken( &file );
+				problem = "ies expects a file name";
+				break;
+			}
+			parsed.file = file;
+			parsed.file.BackSlashesToSlashes();
+			// A path of the game's own search paths, where the pure server rules apply.
+			if ( parsed.file.Length() < 5 || parsed.file.Length() >= MAX_IMAGE_NAME
+					|| idStr::Icmp( parsed.file.c_str() + parsed.file.Length() - 4, ".ies" ) != 0
+					|| parsed.file[0] == '/' || parsed.file.Find( ':' ) >= 0 || parsed.file.Find( ".." ) >= 0 ) {
+				problem = "ies expects the relative path of an .ies file";
+			}
+		} else if ( !token.Icmp( "intensity" ) ) {
+			field = SEEN_INTENSITY;
+			if ( !R_ReadLightProfileNumber( src, 1e-4f, 64.0f, parsed.intensity ) ) {
+				problem = "intensity must be in (0,64]";
+			}
+		} else if ( !token.Icmp( "candela" ) ) {
+			field = SEEN_CANDELA;
+			if ( !R_ReadLightProfileNumber( src, 1e-3f, 1e9f, parsed.referenceCandela ) ) {
+				problem = "candela must be in (0,1000000000]";
+			}
+		} else if ( !token.Icmp( "rotate" ) ) {
+			field = SEEN_ROTATE;
+			if ( !R_ReadLightProfileNumber( src, -360.0f, 360.0f, parsed.rotate ) ) {
+				problem = "rotate must be in [-360,360]";
+			}
+		} else {
+			problem = "an unknown parameter";
+			break;
+		}
+		if ( problem == NULL && ( seen & field ) != 0 ) {
+			problem = "a parameter is given twice";
+		}
+		seen |= field;
+	}
+
+	src.Warning( "openQ4LightProfile in material '%s': %s; the light keeps its own image", GetName(), problem );
+	R_ResetLightProfileMaterialInfo( lightProfileInfo );
+	if ( token == "{" ) {
+		src.UnreadToken( &token );
+	}
+	if ( !src.SkipBracedSection( false ) ) {
+		SetMaterialFlag( MF_DEFAULTED );
+	}
+}
+
+/*
+================
 idMaterial::AddPBRLegacyFallbackStages
 ================
 */
@@ -4415,6 +4554,13 @@ void idMaterial::ParseMaterial( idLexer &src ) {
 			}
 			continue;
 		}
+		else if ( !token.Icmp( "openQ4LightProfile" ) ) {
+			ParseLightProfileBlock( src );
+			if ( TestMaterialFlag( MF_DEFAULTED ) ) {
+				return;
+			}
+			continue;
+		}
 		// diffusemap for stage shortcut
 		else if ( !token.Icmp( "diffusemap" ) ) {
 			str = R_ParsePastImageProgram( src );
@@ -5019,6 +5165,10 @@ void idMaterial::Print() const {
 	}
 	if ( specularProbeInfo.enabled && specularProbeInfo.cubeImage != NULL ) {
 		common->Printf( "Specular probe: cubeMap=%s\n", specularProbeInfo.cubeImage->GetName() );
+	}
+	if ( lightProfileInfo.enabled ) {
+		common->Printf( "Light profile: ies=%s intensity=%g candela=%g rotate=%g\n", lightProfileInfo.file.c_str(),
+			lightProfileInfo.intensity, lightProfileInfo.referenceCandela, lightProfileInfo.rotate );
 	}
 }
 
@@ -6045,6 +6195,71 @@ bool R_SpecularProbeMaterialParserSelfTest( void ) {
 		&& rejectsProbeDeclaration( imageProgram, "R_SpecularProbeMaterialParserSelfTest image program" )
 		&& rejectsProbeDeclaration( zeroIntensity, "R_SpecularProbeMaterialParserSelfTest zero intensity" )
 		&& rejectsProbeDeclaration( fractionalPriority, "R_SpecularProbeMaterialParserSelfTest fractional priority" );
+}
+
+/*
+===================
+R_LightProfileMaterialParserSelfTest
+
+A sound block is recorded and changes no stage. An unsound one is dropped as a
+whole while the rest of the material, on both sides of it, still parses.
+===================
+*/
+bool R_LightProfileMaterialParserSelfTest( void ) {
+	static const struct {
+		const char *	block;
+		bool			sound;
+	} blocks[] = {
+		{ "{ ies \"lights/ies/a.ies\" intensity 2.5 candela 1200 rotate -45 }", true },
+		{ "{\n ies lights/ies/a.ies\n intensity 2.5\n candela 1200\n rotate -45\n}", true },
+		{ "{ IES \"lights\\\\ies\\\\a.IES\" rotate -45 candela 1200 intensity 2.5 }", true },
+		{ "{ }", false },
+		{ "{ intensity 1 }", false },
+		{ "{ ies }", false },
+		{ "{ ies 12 }", false },
+		{ "{ ies \"lights/ies/a.tga\" }", false },
+		{ "{ ies \"../a.ies\" }", false },
+		{ "{ ies \"/etc/a.ies\" }", false },
+		{ "{ ies \"c:/a.ies\" }", false },
+		{ "{ ies \"a.ies\" ies \"b.ies\" }", false },
+		{ "{ ies \"a.ies\" intensity }", false },
+		{ "{ ies \"a.ies\" intensity 0 }", false },
+		{ "{ ies \"a.ies\" intensity -1 }", false },
+		{ "{ ies \"a.ies\" intensity 65 }", false },
+		{ "{ ies \"a.ies\" intensity parm3 }", false },
+		{ "{ ies \"a.ies\" candela 0 }", false },
+		{ "{ ies \"a.ies\" rotate 361 }", false },
+		{ "{ ies \"a.ies\" rotate 1 rotate 1 }", false },
+		{ "{ ies \"a.ies\" bogus { 1 { 2 } } intensity 1 }", false },
+		{ "{ ies \"a.ies\" { 1 } }", false },
+		{ "{ ies \"a.ies\" } openQ4LightProfile { ies \"b.ies\" }", false },
+	};
+	bool ok = true;
+	for ( int i = 0; i < static_cast<int>( sizeof( blocks ) / sizeof( blocks[0] ) ); ++i ) {
+		idDecl *decl = declManager->AllocateDecl( DECL_MATERIAL );
+		if ( decl == NULL ) {
+			return false;
+		}
+		const idStr text = va( "material _light_profile_selftest {\n noShadows\n openQ4LightProfile %s\n"
+			" { map _white\n }\n noPortalFog\n }\n", blocks[i].block );
+		idMaterial *material = static_cast<idMaterial *>( decl );
+		const bool parsed = material->Parse( text.c_str(), text.Length() );
+		const lightProfileMaterialInfo_t &info = material->GetLightProfileInfo();
+		bool sound = parsed && !material->TestMaterialFlag( MF_DEFAULTED ) && material->TestMaterialFlag( MF_NOSHADOWS )
+			&& material->TestMaterialFlag( MF_NOPORTALFOG ) && material->GetNumStages() == 1
+			&& material->GetStage( 0 )->texture.image == globalImages->whiteImage
+			&& material->HasLightProfile() == blocks[i].sound;
+		if ( sound && blocks[i].sound ) {
+			sound = !info.file.Icmp( "lights/ies/a.ies" ) && info.intensity == 2.5f && info.referenceCandela == 1200.0f
+				&& info.rotate == -45.0f;
+		}
+		if ( !sound ) {
+			common->Printf( "RendererLightProfile material parser self-test: block %d failed: %s\n", i, blocks[i].block );
+			ok = false;
+		}
+		DeclManager_FreeAllocatedDecl( decl );
+	}
+	return ok;
 }
 
 /*

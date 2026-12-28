@@ -7,6 +7,8 @@
 // VK_Exec_CopyRender depth capture stores them: bottom-up, like OpenGL.
 // Variants define VOL_SHADOW_PROJECTED or VOL_SHADOW_POINT.
 
+#include "light_profile.glsl"
+
 layout(set = 0, binding = 0) uniform sampler2D uDepth;
 layout(set = 1, binding = 0) uniform sampler2D uProjection;
 layout(set = 2, binding = 0) uniform sampler2D uFalloff;
@@ -36,7 +38,8 @@ layout(std140, set = 6, binding = 0) uniform VolumetricBlock {
     vec4 projT;
     vec4 projQ;
     vec4 falloffS;
-    vec4 lightColor;    // rgb stage colour (with fog albedo * fogIntensity in a fog pass)
+    vec4 lightColor;    // rgb stage colour (with fog albedo * fogIntensity in a fog pass),
+                        // w 1 when uProjection is a point light's profile, looked up by direction
     vec4 boundsMin;     // xyz overlap AABB min
     vec4 boundsMax;     // xyz overlap AABB max
 } vol;
@@ -332,6 +335,15 @@ void main() {
         float q = lq0 + t * ldq;
         vec2 projUv = vec2(ls0 + t * lds, lt0 + t * ldt) / q;
         float fall = lf0 + t * ldf;
+        if (vol.lightColor.w > 0.5) {
+            vec3 box = 2.0 * vec3(projUv, fall) - 1.0;
+            float radius = length(box);
+            if (radius >= 1.0) {
+                continue;
+            }
+            projUv = LightProfileImageUV(box);
+            fall = 0.5 + 0.5 * radius;
+        }
         vec3 light = textureLod(uProjection, projUv, 0.0).rgb
             * textureLod(uFalloff, vec2(fall, 0.5), 0.0).rgb;
         if (light.r + light.g + light.b <= 0.0001) {

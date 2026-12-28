@@ -6112,6 +6112,7 @@ static bool VK_Post_VolumetricDrawLight( const viewLight_t *vLight, const volume
 			block.boundsMin[ c ] = boundsMin[ c ];
 			block.boundsMax[ c ] = boundsMax[ c ];
 		}
+		block.lightColor[ 3 ] = stage.color[ 3 ];
 		const int uniformOffset = VK_Exec_InteractionUniformAlloc( &block, sizeof( block ) );
 		if ( uniformOffset < 0 ) {
 			continue;

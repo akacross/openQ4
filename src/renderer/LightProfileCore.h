@@ -256,7 +256,7 @@ inline bool LightProfile_ParseNumber( const char *token, const size_t length, do
 		int exponent = 0;
 		int exponentDigits = 0;
 		for ( ; i < length && token[i] >= '0' && token[i] <= '9'; i++, exponentDigits++ ) {
-			exponent = std::min( exponent * 10 + ( token[i] - '0' ), 1000 );
+			exponent = ( std::min )( exponent * 10 + ( token[i] - '0' ), 1000 );
 		}
 		if ( exponentDigits == 0 ) {
 			return false;
@@ -609,7 +609,7 @@ inline lightProfileError_t LightProfile_ParseInto( const char *data, const size_
 		if ( !( candela >= 0.0 && candela <= LIGHT_PROFILE_MAX_CANDELA ) ) {
 			return LIGHT_PROFILE_ERROR_CANDELA;
 		}
-		profile.maxCandela = std::max( profile.maxCandela, candela );
+		profile.maxCandela = ( std::max )( profile.maxCandela, candela );
 		profile.candela.push_back( candela );
 	}
 	LightProfile_SkipSeparators( text );
@@ -676,9 +676,9 @@ inline double LightProfile_FoldHorizontal( const lightProfileSymmetry_t symmetry
 inline int LightProfile_FindSpan( const std::vector<double> &angles, const double value, double &fraction ) {
 	const int count = static_cast<int>( angles.size() );
 	const int upper = static_cast<int>( std::upper_bound( angles.begin(), angles.end(), value ) - angles.begin() );
-	const int first = std::max( 0, std::min( upper - 1, count - 2 ) );
+	const int first = ( std::max )( 0, ( std::min )( upper - 1, count - 2 ) );
 	const double span = angles[first + 1] - angles[first];
-	fraction = std::max( 0.0, std::min( 1.0, ( value - angles[first] ) / span ) );
+	fraction = ( std::max )( 0.0, ( std::min )( 1.0, ( value - angles[first] ) / span ) );
 	return first;
 }
 
@@ -707,7 +707,7 @@ inline double LightProfile_Candela( const lightProfile_t &profile, const double 
 			// A full turn written without its closing 360 column.
 			column = profile.horizontal.size() - 1;
 			const double span = 360.0 - profile.horizontal.back();
-			horizontalFraction = span > 0.0 ? std::min( 1.0, ( angle - profile.horizontal.back() ) / span ) : 0.0;
+			horizontalFraction = span > 0.0 ? ( std::min )( 1.0, ( angle - profile.horizontal.back() ) / span ) : 0.0;
 		} else {
 			column = static_cast<size_t>( LightProfile_FindSpan( profile.horizontal, angle, horizontalFraction ) );
 			nextColumn = column + 1;
@@ -899,6 +899,52 @@ inline void LightProfile_BakePoint( const lightProfile_t &profile, const lightPr
 
 /*
 ==================
+LightProfile_PolarWire
+
+The light distribution as line segments about the light, `emit( from, to )`:
+meridians in `planes` horizontal directions and a ring at every sixth of their
+`steps` from the nadir to the zenith.  A point is as far out as its direction is
+bright, 1 for the brightest.
+==================
+*/
+template< typename Emit >
+inline void LightProfile_PolarWire( const lightProfile_t &profile, const lightProfileFrame_t &frame, const double rotateDegrees,
+		const int planes, const int steps, Emit emit ) {
+	const double scale = profile.maxCandela > 0.0 ? 1.0 / profile.maxCandela : 0.0;
+	const auto point = [&]( const int plane, const int step, double out[3] ) {
+		const double vertical = LIGHT_PROFILE_PI * step / steps;
+		const double horizontal = 2.0 * LIGHT_PROFILE_PI * plane / planes;
+		const double radial = ( step == 0 || step == steps ) ? 0.0 : std::sin( vertical );
+		for ( int i = 0; i < 3; i++ ) {
+			out[i] = std::cos( vertical ) * frame.nadir[i]
+				+ radial * ( std::cos( horizontal ) * frame.c0[i] + std::sin( horizontal ) * frame.c90[i] );
+		}
+		const double length = LightProfile_CandelaInDirection( profile, frame, rotateDegrees, out ) * scale;
+		for ( int i = 0; i < 3; i++ ) {
+			out[i] *= length;
+		}
+	};
+	const int ringSteps = steps >= 6 ? steps / 6 : 1;
+	double from[3];
+	double to[3];
+	for ( int plane = 0; plane < planes; plane++ ) {
+		point( plane, 0, from );
+		for ( int step = 1; step <= steps; step++ ) {
+			point( plane, step, to );
+			emit( from, to );
+			std::memcpy( from, to, sizeof( from ) );
+		}
+		for ( int step = ringSteps; step < steps; step += ringSteps ) {
+			double beside[3];
+			point( plane, step, to );
+			point( plane + 1, step, beside );
+			emit( to, beside );
+		}
+	}
+}
+
+/*
+==================
 LightProfile_PointImageUV
 
 Where a point light's image holds a position in the light's unit box, x, y and z
@@ -942,7 +988,7 @@ inline bool LightProfile_QuantizeShape( const double *values, const int count, i
 		if ( !std::isfinite( values[i] ) ) {
 			return false;
 		}
-		largest = std::max( largest, std::fabs( values[i] ) );
+		largest = ( std::max )( largest, std::fabs( values[i] ) );
 	}
 	if ( largest <= 0.0 ) {
 		return false;

@@ -54,6 +54,7 @@ const int MODERN_CLUSTER_LIGHT_FLAG_PROJ_REPEAT = 1 << 12;
 const int MODERN_CLUSTER_LIGHT_FLAG_FALLOFF_REPEAT = 1 << 13;
 const int MODERN_CLUSTER_LIGHT_FLAG_CORRIDOR_OWNED = 1 << 14;
 const int MODERN_CLUSTER_LIGHT_FLAG_BACKSIDES = 1 << 15;
+const int MODERN_CLUSTER_LIGHT_FLAG_BY_DIRECTION = 1 << 16;	// projection image is a point light's profile
 
 static bool ( *rg_clusteredCorridorOwnedLightFilter )( const viewLight_t * ) = NULL;
 
@@ -1991,6 +1992,9 @@ static const idImage *R_ModernClusteredLighting_FirstStageImage( const viewLight
 }
 
 static const idImage *R_ModernClusteredLighting_ProjectionImageForStage( const viewLight_t *vLight, const shaderStage_t *lightStage ) {
+	if ( vLight != NULL && vLight->profileImage != NULL ) {
+		return vLight->profileImage;
+	}
 	if ( lightStage != NULL && lightStage->texture.image != NULL ) {
 		return lightStage->texture.image;
 	}
@@ -2050,7 +2054,7 @@ static void R_ModernClusteredLighting_LightProjectionForStage( const viewLight_t
 	lightProject[0] = vLight->lightProject[0];
 	lightProject[1] = vLight->lightProject[1];
 	lightProject[2] = vLight->lightProject[2];
-	if ( lightStage == NULL || !lightStage->texture.hasMatrix || vLight->shaderRegisters == NULL ) {
+	if ( lightStage == NULL || !lightStage->texture.hasMatrix || vLight->shaderRegisters == NULL || vLight->profileImage != NULL ) {
 		return;
 	}
 
@@ -2144,6 +2148,9 @@ static void R_ModernClusteredLighting_FillDescriptor( modernClusterLightRecord_t
 	}
 	if ( vLight != NULL && vLight->lightShader != NULL && vLight->lightShader->LightEffectsBackSides() ) {
 		record.flags |= MODERN_CLUSTER_LIGHT_FLAG_BACKSIDES;
+	}
+	if ( vLight != NULL && R_LightDrawsByDirection( vLight ) ) {
+		record.flags |= MODERN_CLUSTER_LIGHT_FLAG_BY_DIRECTION;
 	}
 	if ( vLight != NULL && rg_clusteredCorridorOwnedLightFilter != NULL && rg_clusteredCorridorOwnedLightFilter( vLight ) ) {
 		record.flags |= MODERN_CLUSTER_LIGHT_FLAG_CORRIDOR_OWNED;
