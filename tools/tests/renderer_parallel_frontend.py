@@ -12,8 +12,8 @@ writable files under .tmp/, and checks in each mode:
           forced on, play the same fixed-step game and stop its time at the
           same moments, where every interaction is made anew. The draw lists of
           those views, with their geometry and order, the front end's counters
-          and the captures must be the same, bit for bit. Effects and the
-          game's own jobs are off, so that the renderer sees one game (see
+          and the captures must be the same, bit for bit. Effects and
+          parallel physics are off, so that the renderer sees one game (see
           SAME_GAME). A weapon's screen still starts its pulse a tic sooner or
           later, by the wall clock, so two processes of one kind can already
           differ: the pair is repeated, up to --tries times, until each moment
@@ -63,10 +63,9 @@ FORCED = ("r_parallelFrontEnd 1", "r_parallelFrontEndStages 3", "r_parallelFront
 SERIAL = ("r_parallelFrontEnd 0", "bse_parallelMinCost 100000")
 
 # What makes one process's game differ from the next one's, apart from the
-# renderer: effects and interpolation follow the wall clock, and the game's own
-# waves (animation, perception, physics) move monsters slightly differently.
-SAME_GAME = {"bse_enabled": 0, "g_presentationInterpolation": 0, "g_parallelAnimPose": 0,
-             "g_parallelPerception": 0, "g_parallelPhysics": 0}
+# renderer: effects and interpolation follow the wall clock, and physics solved
+# in parallel leaves some monsters in a slightly different place.
+SAME_GAME = {"bse_enabled": 0, "g_presentationInterpolation": 0, "g_parallelPhysics": 0}
 
 
 def combat_wave() -> list[str]:
