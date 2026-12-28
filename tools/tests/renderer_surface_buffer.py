@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -124,6 +125,11 @@ COST_CASES = [
 ]
 
 
+def marker(name: str) -> str:
+    # The console prints a dash as a token of its own.
+    return 'SURFACE_' + name.replace('-', '_')
+
+
 def assign(settings: dict) -> list[str]:
     return [f'set {name} "{value}"' for name, value in settings.items()]
 
@@ -134,7 +140,10 @@ def launch(args: argparse.Namespace, runtime: Path, backend: str, pose_name: str
     save = args.output_dir / label
     if save.exists():
         raise SystemExit(f'refusing to reuse {save}')
-    (save / 'baseoq4').mkdir(parents=True)
+    if args.overlay:
+        shutil.copytree(args.overlay, save / 'baseoq4')
+    else:
+        (save / 'baseoq4').mkdir(parents=True)
     (save / 'baseoq4/config.spec').write_text('')
     cvars = {**ao.BASE, 'r_renderApi': backend, 'fs_game': 'baseoq4', 'fs_savepath': str(save), 'fs_devpath': str(save),
              'r_vkValidation': '1' if backend == 'vulkan' and not args.no_validation else '0', 'r_ignoreGLErrors': '0',
@@ -181,7 +190,7 @@ def captures(cases, pose, settle: int) -> list[str]:
     for name, settings, shifted in cases:
         target = moved(pose) if shifted else pose
         body += ['setviewpos ' + ' '.join(map(str, target))] if target else []
-        body += [*assign(settings), f'wait {settle}', f'echo SURFACE_{name}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
+        body += [*assign(settings), f'wait {settle}', f'echo {marker(name)}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
     return body
 
 
@@ -272,7 +281,7 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
     body = assign(SURFACE)
     for name, commands in LIFECYCLE:
         body += [*commands, 'wait 30', *(['setviewpos ' + ' '.join(map(str, pose))] if pose else []), 'wait 30',
-                 f'echo SURFACE_{name}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
+                 f'echo {marker(name)}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
     result = launch(args, args.runtime_root, backend, pose_name, f'lifecycle-{backend}-{pose_name}-rt{args.render_thread}', body)
     failures = list(result['failures'])
     first = load(result, 'first', 'RGB')
@@ -282,7 +291,7 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
         if image is None or first is None:
             failures.append(f'missing capture {name}')
             continue
-        block = result['log'].split(f'SURFACE_{name}\n', 1)[-1].split('\n', 3)[:2]
+        block = re.split(rf'(?m)^{marker(name)}\s*$', result['log'], maxsplit=1)[-1].strip().split('\n')[:4]
         report[name] = {'size': image.shape[1::-1], 'state': block}
         if name in ('restart', 'resized', 'unscaled', 'on'):
             difference = float(np.abs(image - first).mean()) if image.shape == first.shape else 255.0
@@ -296,7 +305,7 @@ def run_cost(args, backend: str, pose_name: str) -> dict:
     body = ['r_rendererMetrics 0', 'wait 60']
     for name, settings in COST_CASES * args.rounds:
         body += [*assign(settings), 'wait 30', 'r_rendererGpuTimers 1', 'r_rendererMetrics 1',
-                 f'echo SURFACE_COST_{name}', *(['r_vkGpuPhaseProfile 150'] if backend == 'vulkan' else []), 'wait 170',
+                 f'echo {marker(name)}', *(['r_vkGpuPhaseProfile 150'] if backend == 'vulkan' else []), 'wait 170',
                  'rendererBenchmarkCapture', 'r_rendererMetrics 0', 'wait 4']
     args.no_validation = True
     width, _, height = args.size.partition('x')
@@ -307,9 +316,9 @@ def run_cost(args, backend: str, pose_name: str) -> dict:
     phases: dict[str, dict[str, list[float]]] = {}
     current = None
     for line in result['log'].splitlines():
-        marker = re.match(r'^SURFACE_COST_(\S+)', line.strip())
-        if marker:
-            current = marker.group(1)
+        begin = re.match(r'^SURFACE_(\S+)$', line.strip())
+        if begin:
+            current = begin.group(1).replace('_', '-')
         elif current:
             phase = re.match(r'^Vulkan GPU phase=(\S+) samples=(\d+) mean_us=([0-9.]+)', line.strip())
             if phase and int(phase.group(2)) and phase.group(1).startswith(('surface', 'ssao', 'worldDepth', 'worldView')):
@@ -336,6 +345,7 @@ def main() -> int:
     parser.add_argument('--render-thread', default='0', help='r_vkRenderThread')
     parser.add_argument('--no-validation', action='store_true')
     parser.add_argument('--set', action='append', default=[], metavar='CVAR=VALUE')
+    parser.add_argument('--overlay', type=Path, help='loose files for the save path, such as glprogs being worked on')
     parser.add_argument('--size', default='2560x1440', help='window of the cost case')
     parser.add_argument('--rounds', type=int, default=2, help='passes over the cost settings')
     parser.add_argument('--timeout', type=int, default=600)

@@ -5,15 +5,16 @@
 //
 // Passes, each a full target: SURFACE_AO_LINEAR and SURFACE_AO_MIP build the
 // view-depth pyramid (Vulkan does both in surface_depth.comp);
-// SURFACE_AO_OCCLUSION writes ( visibility, bent-normal change ) per occlusion
-// texel; SURFACE_AO_TEMPORAL joins it with the last frames; SURFACE_AO_FILTER
-// is one axis of a tent; SURFACE_AO_FIELD writes the field the lit passes
-// read; SURFACE_AO_DEBUG shows one input.
+// SURFACE_AO_OCCLUSION writes what each occlusion texel sees of its
+// surroundings (SurfaceVisibility below); SURFACE_AO_TEMPORAL joins it with the
+// last frames; SURFACE_AO_FILTER is one axis of a tent; SURFACE_AO_FIELD
+// evaluates it with every pixel's own normal and writes the field the lit
+// passes read; SURFACE_AO_DEBUG shows one input.
 // [surface-ao-body]
 const float kPi = 3.14159265;
 const float kHalfPi = 1.57079633;
 const float kMaxDepth = 60000.0;
-const float kOpenBentLength = 2.0 / 3.0;
+const vec4 kNoOcclusion = vec4( -4.0, 0.0, 0.0, 0.0 );
 
 vec2 EncodeOctahedral( vec3 n ) {
 	vec3 a = abs( n );
@@ -53,8 +54,11 @@ float LinearizeDepth( float depth ) {
 // One coarser texel from four view depths: the reciprocal mean of the texels
 // that belong to the nearest surface.
 float FilterDepthBlock( vec4 depths, float radius ) {
-	vec4 present = step( vec4( 0.0 ), depths );
-	vec4 candidates = mix( vec4( 1.0e30 ), depths, present );
+	bvec4 drawn = greaterThanEqual( depths, vec4( 0.0 ) );
+	vec4 present = vec4( drawn );
+	// Selected, not computed: arithmetic beside 1.0e30, which a compiler may
+	// reorder, loses the depth.
+	vec4 candidates = mix( vec4( 1.0e30 ), depths, drawn );
 	float nearest = min( min( candidates.x, candidates.y ), min( candidates.z, candidates.w ) );
 	if ( nearest > 1.0e29 ) {
 		return -1.0;
@@ -122,10 +126,8 @@ vec2 DepthSlope( ivec2 pixel, float viewDepth ) {
 	return vec2( AxisSlope( viewDepth, left, right ), AxisSlope( viewDepth, down, up ) );
 }
 
-// The normal of the depth buffer itself, for pixels the surface buffer does
-// not cover.
-vec3 DepthNormal( ivec2 pixel, float viewDepth ) {
-	vec2 slope = DepthSlope( pixel, viewDepth );
+// The normal of the plane the depth buffer shows at a pixel.
+vec3 PlaneNormal( ivec2 pixel, float viewDepth, vec2 slope ) {
 	vec2 centre = vec2( pixel ) + 0.5;
 	vec3 position = ViewPosition( centre, viewDepth );
 	vec3 right = ViewPosition( centre + vec2( 1.0, 0.0 ), max( viewDepth + slope.x, 0.01 ) );
@@ -146,8 +148,9 @@ float SurfaceKind( vec4 surface ) {
 	return floor( surface.w + 0.125 );
 }
 
-// The shading normal of a world pixel, kept on the viewer's side.
-vec3 WorldNormal( ivec2 pixel, float viewDepth, vec4 surface ) {
+// The shading normal of a world pixel, kept on the viewer's side: the surface
+// buffer's, or the plane's where the buffer does not cover the pixel.
+vec3 WorldNormal( ivec2 pixel, float viewDepth, vec4 surface, vec3 plane ) {
 	float kind = SurfaceKind( surface );
 	vec3 position = ViewPosition( vec2( pixel ) + 0.5, viewDepth );
 	vec3 view = normalize( -position );
@@ -157,11 +160,10 @@ vec3 WorldNormal( ivec2 pixel, float viewDepth, vec4 surface ) {
 		if ( frameInfo.w > 0.5 ) {
 			// The buffer kept its own depth at pixel centres: at a silhouette it
 			// can hold the other surface.
-			vec3 depthNormal = DepthNormal( pixel, viewDepth );
-			normal = dot( normal, depthNormal ) > 0.0 ? normal : depthNormal;
+			normal = dot( normal, plane ) > 0.0 ? normal : plane;
 		}
 	} else {
-		normal = DepthNormal( pixel, viewDepth );
+		normal = plane;
 	}
 	float facing = dot( normal, view );
 	return facing < 0.02 ? normalize( normal + view * ( 0.02 - facing ) ) : normal;
@@ -183,6 +185,31 @@ bool PixelIsForeground( ivec2 pixel, float viewDepth ) {
 
 float FilterRange() {
 	return max( depthInfo.z, 1.0 ) * 1.04 + 2.0;
+}
+
+// An occlusion texel is what occluders take from the open half space over the
+// texel's own plane, as a first-order fit: a surface there with any normal
+// loses -( x + 2 * dot( yzw, normal ) ) of its cosine-weighted hemisphere, on
+// top of what the plane hides from it. The fit is exact for the normal the
+// texel was drawn with, zero over an open plane however it is turned, and
+// linear: texels average without regard to their normals, and each pixel reads
+// the average with its own normal and plane.
+bool HasOcclusion( vec4 occlusion ) {
+	return occlusion.x > -3.0;
+}
+
+float SurfaceVisibility( vec4 occlusion, vec3 normal, vec3 plane ) {
+	float open = 0.5 + 0.5 * dot( normal, plane );
+	return HasOcclusion( occlusion ) ? clamp( open + occlusion.x + 2.0 * dot( occlusion.yzw, normal ), 0.0, 1.0 ) : 1.0;
+}
+
+// The mean unoccluded direction of the same fit, weighted by the cosine.
+vec3 BentNormal( vec4 occlusion, vec3 normal, vec3 plane ) {
+	if ( !HasOcclusion( occlusion ) ) {
+		return normal;
+	}
+	vec3 directions = 0.25 * plane + occlusion.yzw;
+	return SafeNormal( normal * ( ( 0.5 + occlusion.x ) * 2.0 / 3.0 + 0.75 * dot( directions, normal ) ) + 0.75 * directions, normal );
 }
 
 #if SURFACE_AO_MODE == SURFACE_AO_OCCLUSION
@@ -208,20 +235,18 @@ float IntegrateArc( float h, float n, float cosN, float sinN ) {
 	return 0.25 * ( -cos( 2.0 * h - n ) + cosN + 2.0 * h * sinN );
 }
 
-// The visible directions of one side of a slice: x along the slice, y along
-// the view direction.
-vec2 IntegrateBentArc( float h, float cosN, float sinN ) {
-	float side = h < 0.0 ? -1.0 : 1.0;
-	float cosine = cos( h );
-	float sine = abs( sin( h ) );
-	float sided = sinN * side;
-	float sine3 = sine * sine * sine / 3.0;
-	float cosine3 = cosine * cosine * cosine / 3.0;
-	return vec2( side * ( cosN * sine3 + sided * ( cosine3 - cosine + 2.0 / 3.0 ) ),
-		cosN * ( 1.0 / 3.0 - cosine3 ) + sided * sine3 );
+// The sum of the visible directions of one side of a slice, each weighted by
+// its solid angle: x along the slice, y along the view direction.
+vec2 IntegrateDirections( float h ) {
+	float sine = sin( h );
+	return vec2( 0.5 * abs( h ) - 0.5 * abs( sine ) * cos( h ), 0.5 * abs( sine ) ) * vec2( h < 0.0 ? -1.0 : 1.0, abs( sine ) );
 }
 
-void HorizonSample( ivec2 pixel, int level, vec3 centre, vec3 view, float low, inout float horizon ) {
+// Raises the cosine of a horizon to a sample. The sample stands on a texel
+// centre beside the slice, so it is moved into the slice along the surface's
+// plane (lift): a sample on the plane then gives the plane's own horizon
+// however far beside the slice it was.
+void HorizonSample( ivec2 pixel, int level, vec3 centre, vec3 ortho, vec3 lift, float low, inout float horizon ) {
 	ivec2 cell = pixel >> level;
 	float depth = texelFetch( LinearDepth, cell, level ).x;
 	if ( depth < 0.0 || abs( depth + centre.z ) >= params.x ) {
@@ -230,15 +255,24 @@ void HorizonSample( ivec2 pixel, int level, vec3 centre, vec3 view, float low, i
 	vec3 delta = ViewPosition( ( vec2( cell ) + 0.5 ) * float( 1 << level ), depth ) - centre;
 	float distanceSq = dot( delta, delta );
 	if ( distanceSq < params.x * params.x && distanceSq > 1.0e-8 ) {
-		float inverse = inversesqrt( distanceSq );
-		float weight = clamp( ( params.x - distanceSq * inverse ) * 5.0 / max( params.x, 1.0e-5 ), 0.0, 1.0 );
-		horizon = max( horizon, mix( low, dot( delta, view ) * inverse, weight ) );
+		float weight = clamp( ( params.x - sqrt( distanceSq ) ) * 5.0 / max( params.x, 1.0e-5 ), 0.0, 1.0 );
+		vec2 inSlice = vec2( dot( delta, ortho ), dot( delta, lift ) );
+		horizon = max( horizon, mix( low, inSlice.y * inversesqrt( max( dot( inSlice, inSlice ), 1.0e-8 ) ), weight ) );
 	}
 }
 
+// The angle from the view direction of a normal projected into a slice.
+float SliceAngle( vec3 projected, float projectedLength, vec3 ortho, vec3 view ) {
+	float cosine = clamp( dot( projected, view ) / max( projectedLength, 0.00001 ), -1.0, 1.0 );
+	return ( dot( projected, ortho ) >= 0.0 ? 1.0 : -1.0 ) * FastAcos( cosine );
+}
+
 // Ground-truth ambient occlusion: one or two slices per texel, every step
-// reading the pyramid level that matches its distance.
-vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, float pattern ) {
+// reading the pyramid level that matches its distance. A horizon starts at the
+// surface's plane or at the edge of the normal's hemisphere, whichever is
+// lower: what rises above the plane occludes, and a surface that curves away
+// from its plane sees past it. Beyond the view's edge the plane goes on.
+vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, vec3 plane, float pattern ) {
 	vec3 view = normalize( -centre );
 	vec3 sliceX = SafeNormal( vec3( view.z, 0.0, -view.x ), vec3( 1.0, 0.0, 0.0 ) );
 	vec3 sliceY = cross( view, sliceX );
@@ -251,8 +285,8 @@ vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, float pattern 
 	ivec2 last = ivec2( viewInfo.xy ) - 1;
 	float phi = ( ( pattern + 0.5 + frameInfo.x ) / 16.0 ) / sliceCount * kPi;
 	vec2 slice = vec2( cos( phi ), sin( phi ) );
-	float visibility = 0.0;
-	vec3 bent = vec3( 0.0 );
+	float lost = 0.0;
+	vec3 directions = vec3( 0.0 );
 	for ( int i = 0; i < 2; ++i ) {
 		if ( float( i ) >= sliceCount ) {
 			break;
@@ -265,14 +299,16 @@ vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, float pattern 
 		vec3 axis = cross( ortho, view );
 		vec3 projected = normal - axis * dot( normal, axis );
 		float projectedLength = length( projected );
-		float cosine = clamp( dot( projected, view ) / max( projectedLength, 0.00001 ), -1.0, 1.0 );
-		float n = ( dot( projected, ortho ) >= 0.0 ? 1.0 : -1.0 ) * FastAcos( cosine );
-		float cosN = cos( n );
-		float sinN = sin( n );
-		float lowAhead = -sinN;
-		float lowBehind = sinN;
+		float n = SliceAngle( projected, projectedLength, ortho, view );
+		vec3 projectedPlane = plane - axis * dot( plane, axis );
+		float p = SliceAngle( projectedPlane, length( projectedPlane ), ortho, view );
+		vec3 lift = view + axis * ( dot( axis, plane ) / max( dot( view, plane ), 0.05 ) );
+		float lowAhead = cos( max( n, p ) + kHalfPi );
+		float lowBehind = cos( min( n, p ) - kHalfPi );
 		float ahead = lowAhead;
 		float behind = lowBehind;
+		bool aheadSeen = false;
+		bool behindSeen = false;
 		for ( int j = 0; j < 8; ++j ) {
 			if ( float( j ) >= stepCount ) {
 				break;
@@ -284,40 +320,45 @@ vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, float pattern 
 			ivec2 a = pixel + offset;
 			ivec2 b = pixel - offset;
 			if ( a.x >= 0 && a.y >= 0 && a.x <= last.x && a.y <= last.y ) {
-				HorizonSample( a, level, centre, view, lowAhead, ahead );
+				HorizonSample( a, level, centre, ortho, lift, lowAhead, ahead );
+				aheadSeen = true;
 			}
 			if ( b.x >= 0 && b.y >= 0 && b.x <= last.x && b.y <= last.y ) {
-				HorizonSample( b, level, centre, view, lowBehind, behind );
+				HorizonSample( b, level, centre, ortho, lift, lowBehind, behind );
+				behindSeen = true;
 			}
 		}
-		if ( ahead <= lowAhead && behind <= lowBehind ) {
-			visibility += projectedLength * ( cosN + n * sinN );
-		} else {
-			float open1 = n + kHalfPi;
-			float open0 = n - kHalfPi;
-			float h1 = ahead > lowAhead ? n + clamp( FastAcos( ahead ) - n, -kHalfPi, kHalfPi ) : open1;
-			float h0 = behind > lowBehind ? n + clamp( -FastAcos( behind ) - n, -kHalfPi, kHalfPi ) : open0;
-			visibility += projectedLength * ( IntegrateArc( h0, n, cosN, sinN ) + IntegrateArc( h1, n, cosN, sinN ) );
-			vec2 change = IntegrateBentArc( h0, cosN, sinN ) + IntegrateBentArc( h1, cosN, sinN )
-				- IntegrateBentArc( open0, cosN, sinN ) - IntegrateBentArc( open1, cosN, sinN );
-			bent += projectedLength * ( change.x * ortho + change.y * view );
+		float cosN = cos( n );
+		float sinN = sin( n );
+		vec2 change = vec2( 0.0 );
+		if ( aheadSeen ) {
+			float h1 = FastAcos( ahead );
+			lost += projectedLength * ( IntegrateArc( min( h1, n + kHalfPi ), n, cosN, sinN )
+				- IntegrateArc( min( n, p ) + kHalfPi, n, cosN, sinN ) );
+			change += IntegrateDirections( h1 ) - IntegrateDirections( p + kHalfPi );
 		}
+		if ( behindSeen ) {
+			float h0 = -FastAcos( behind );
+			lost += projectedLength * ( IntegrateArc( max( h0, n - kHalfPi ), n, cosN, sinN )
+				- IntegrateArc( max( n, p ) - kHalfPi, n, cosN, sinN ) );
+			change += IntegrateDirections( h0 ) - IntegrateDirections( p - kHalfPi );
+		}
+		directions += change.x * ortho + change.y * view;
 		slice = vec2( -slice.y, slice.x );
 	}
-	// One slice of a tilted surface can exceed 1; only the mean over slices is
-	// 1, so the clamp waits for the filtered value.
-	return vec4( clamp( visibility / sliceCount, 0.0, 2.0 ), bent / sliceCount );
+	directions *= 0.25 / sliceCount;
+	return vec4( lost / sliceCount - 2.0 * dot( directions, normal ), directions );
 }
 
 // The brute-force reference: 256 cosine-weighted rays per pixel, 24 steps
 // each through the full-size depth.
-vec4 ReferenceOcclusion( vec3 centre, vec3 normal, float pattern ) {
+vec4 ReferenceOcclusion( vec3 centre, vec3 normal, vec3 plane, float pattern ) {
 	vec3 helper = abs( normal.z ) < 0.999 ? vec3( 0.0, 0.0, 1.0 ) : vec3( 1.0, 0.0, 0.0 );
 	vec3 tangent = normalize( cross( normal, helper ) );
 	vec3 bitangent = cross( normal, tangent );
 	float rotation = ( pattern + 0.5 ) / 16.0;
 	float visible = 0.0;
-	vec3 blocked = vec3( 0.0 );
+	vec3 open = vec3( 0.0 );
 	for ( int ray = 0; ray < 256; ++ray ) {
 		float u = ( float( ray ) + 0.5 ) / 256.0;
 		float phi = fract( float( ray ) * 0.618033989 + rotation ) * 2.0 * kPi;
@@ -343,30 +384,31 @@ vec4 ReferenceOcclusion( vec3 centre, vec3 normal, float pattern ) {
 			}
 		}
 		visible += 1.0 - hit;
-		blocked += direction * hit;
+		open += direction * ( 1.0 - hit );
 	}
-	return vec4( visible, -blocked ) / 256.0;
+	visible /= 256.0;
+	open /= 256.0;
+	// The texel whose fit gives this pixel back its visibility and direction.
+	float along = dot( open, normal );
+	float facing = 6.0 * along - 4.0 * visible;
+	return vec4( visible - 2.0 * facing - 0.5, ( open - normal * along ) / 0.75 + normal * facing - 0.25 * plane );
 }
 
 void main() {
 	ivec2 texel = min( ivec2( gl_FragCoord.xy ), ivec2( viewInfo.zw ) - 1 );
 	ivec2 pixel = OcclusionPixel( texel );
 	float viewDepth = ViewDepthAt( pixel );
-	float fadeEnd = max( depthInfo.z, 1.0 );
-	float fade = 1.0 - smoothstep( fadeEnd * 0.5, fadeEnd, viewDepth );
-	if ( !( viewDepth > 0.0 ) || !( fade > 0.0 ) || PixelIsForeground( pixel, viewDepth ) ) {
-		SURFACE_AO_OUT = vec4( 1.0, 0.0, 0.0, 0.0 );
+	if ( !( viewDepth > 0.0 ) || !( viewDepth < FilterRange() ) || PixelIsForeground( pixel, viewDepth ) ) {
+		SURFACE_AO_OUT = kNoOcclusion;
 		return;
 	}
 	vec3 centre = ViewPosition( vec2( pixel ) + 0.5, viewDepth );
-	vec3 normal = WorldNormal( pixel, viewDepth, SurfaceAt( pixel ) );
+	vec3 plane = PlaneNormal( pixel, viewDepth, DepthSlope( pixel, viewDepth ) );
+	vec3 normal = WorldNormal( pixel, viewDepth, SurfaceAt( pixel ), plane );
 	float pattern = PatternIndex( texel );
-	vec4 occlusion = params.z > 2.5 ? ReferenceOcclusion( centre, normal, pattern )
-		: GroundTruthOcclusion( pixel, centre, normal, pattern );
-	if ( !( occlusion.x >= 0.0 ) ) {
-		occlusion = vec4( 1.0, 0.0, 0.0, 0.0 );
-	}
-	SURFACE_AO_OUT = vec4( mix( 1.0, occlusion.x, fade ), occlusion.yzw * fade );
+	vec4 occlusion = params.z > 2.5 ? ReferenceOcclusion( centre, normal, plane, pattern )
+		: GroundTruthOcclusion( pixel, centre, normal, plane, pattern );
+	SURFACE_AO_OUT = occlusion.x > -3.0 && occlusion.x < 4.0 ? occlusion : kNoOcclusion;
 }
 
 #elif SURFACE_AO_MODE == SURFACE_AO_TEMPORAL
@@ -375,19 +417,20 @@ void main() {
 // shows. Only world geometry and models that stand still reproject with the
 // camera alone; every other surface starts over. History that no longer agrees
 // with the frame around it (an occluder moved) is pulled to its range.
-// Writes ( visibility, bent-normal change ) and ( view depth, normal, frames ).
+// Writes the occlusion and ( view depth, plane normal, frames ).
 void main() {
 	ivec2 texel = min( ivec2( gl_FragCoord.xy ), ivec2( viewInfo.zw ) - 1 );
 	ivec2 pixel = OcclusionPixel( texel );
 	vec4 current = texelFetch( Occlusion, texel, 0 );
 	float viewDepth = ViewDepthAt( pixel );
-	if ( !( viewDepth > 0.0 ) || !( viewDepth < FilterRange() ) ) {
+	if ( !HasOcclusion( current ) ) {
 		SURFACE_AO_OUT = current;
 		SURFACE_AO_OUT_INFO = vec4( -1.0, 0.0, 0.0, 0.0 );
 		return;
 	}
 	vec4 surface = SurfaceAt( pixel );
-	vec3 normal = WorldNormal( pixel, viewDepth, surface );
+	vec2 slope = DepthSlope( pixel, viewDepth );
+	vec3 normal = PlaneNormal( pixel, viewDepth, slope );
 	float frames = 1.0;
 	vec4 result = current;
 	float kind = SurfaceKind( surface );
@@ -400,8 +443,7 @@ void main() {
 			vec2 st = ( ( ndc * 0.5 + 0.5 ) * viewInfo.xy - 0.5 ) / sourceInfo.w;
 			vec2 base = floor( st );
 			vec2 fraction = st - base;
-			vec2 slope = abs( DepthSlope( pixel, viewDepth ) ) * sourceInfo.w;
-			float tolerance = max( -previous.z * 0.01, 0.5 ) + slope.x + slope.y;
+			float tolerance = max( -previous.z * 0.01, 0.5 ) + ( abs( slope.x ) + abs( slope.y ) ) * sourceInfo.w;
 			vec4 history = vec4( 0.0 );
 			float length = 0.0;
 			float total = 0.0;
@@ -414,7 +456,7 @@ void main() {
 				vec4 info = texelFetch( HistoryInfo, source, 0 );
 				float weight = ( corner.x == 1 ? fraction.x : 1.0 - fraction.x ) * ( corner.y == 1 ? fraction.y : 1.0 - fraction.y );
 				if ( info.x > 0.0 && abs( info.x + previous.z ) < tolerance
-						&& dot( DecodeOctahedral( info.yz ), previousNormal ) > 0.85 ) {
+						&& dot( DecodeOctahedral( info.yz ), previousNormal ) > 0.5 ) {
 					history += texelFetch( History, source, 0 ) * weight;
 					length += info.w * weight;
 					total += weight;
@@ -423,7 +465,7 @@ void main() {
 			if ( total > 0.05 ) {
 				history /= total;
 				length /= total;
-				// The stored change is in last frame's eye space.
+				// The stored directions are in last frame's eye space.
 				history.yzw = reproject0.xyz * history.y + reproject1.xyz * history.z + reproject2.xyz * history.w;
 				vec4 mean = vec4( 0.0 );
 				vec4 square = vec4( 0.0 );
@@ -431,6 +473,7 @@ void main() {
 				for ( int y = -1; y <= 1; ++y ) {
 					for ( int x = -1; x <= 1; ++x ) {
 						vec4 value = texelFetch( Occlusion, clamp( texel + ivec2( x, y ), ivec2( 0 ), last ), 0 );
+						value = HasOcclusion( value ) ? value : current;
 						mean += value;
 						square += value * value;
 					}
@@ -456,11 +499,11 @@ void main() {
 	ivec2 texel = min( ivec2( gl_FragCoord.xy ), ivec2( viewInfo.zw ) - 1 );
 	ivec2 pixel = OcclusionPixel( texel );
 	vec4 centre = texelFetch( Occlusion, texel, 0 );
-	float viewDepth = ViewDepthAt( pixel );
-	if ( !( viewDepth > 0.0 ) || !( viewDepth < FilterRange() ) ) {
+	if ( !HasOcclusion( centre ) ) {
 		SURFACE_AO_OUT = centre;
 		return;
 	}
+	float viewDepth = ViewDepthAt( pixel );
 	vec2 slope = DepthSlope( pixel, viewDepth );
 	float invTolerance = 1.0 / max( viewDepth * 0.03, 1.0 );
 	ivec2 axis = ivec2( filterInfo.xy );
@@ -472,12 +515,13 @@ void main() {
 		ivec2 tapTexel = clamp( texel + axis * along, ivec2( 0 ), last );
 		ivec2 tapPixel = OcclusionPixel( tapTexel );
 		float tapDepth = ViewDepthAt( tapPixel );
-		if ( tapDepth < 0.0 ) {
+		vec4 tap = texelFetch( Occlusion, tapTexel, 0 );
+		if ( !HasOcclusion( tap ) ) {
 			continue;
 		}
 		float difference = abs( viewDepth + dot( slope, vec2( tapPixel - pixel ) ) - tapDepth );
 		float weight = ( abs( along ) == 2 ? 0.5 : 1.0 ) * max( 0.0, 1.0 - difference * invTolerance );
-		total += texelFetch( Occlusion, tapTexel, 0 ) * weight;
+		total += tap * weight;
 		weightSum += weight;
 	}
 	SURFACE_AO_OUT = total / weightSum;
@@ -498,7 +542,7 @@ float ClassicOcclusionFactor( float ao ) {
 
 // The occlusion of a view pixel: its own texel at full size, else the texels
 // around it, bilinearly over those its own surface plane reaches.
-vec4 ResolvedOcclusion( ivec2 pixel, float viewDepth ) {
+vec4 ResolvedOcclusion( ivec2 pixel, float viewDepth, vec2 slope ) {
 	int scale = int( sourceInfo.w );
 	ivec2 last = ivec2( viewInfo.zw ) - 1;
 	ivec2 base = pixel / scale;
@@ -507,11 +551,10 @@ vec4 ResolvedOcclusion( ivec2 pixel, float viewDepth ) {
 		return texelFetch( Occlusion, min( base, last ), 0 );
 	}
 	vec2 fraction = vec2( rest ) / float( scale );
-	vec2 slope = DepthSlope( pixel, viewDepth );
 	float invTolerance = 1.0 / max( viewDepth * 0.03, 1.0 );
 	vec4 total = vec4( 0.0 );
 	float weightSum = 0.0;
-	vec4 closest = vec4( 1.0, 0.0, 0.0, 0.0 );
+	vec4 closest = kNoOcclusion;
 	float closestDifference = 1.0e30;
 	for ( int i = 0; i < 4; ++i ) {
 		ivec2 corner = ivec2( i & 1, i >> 1 );
@@ -522,10 +565,10 @@ vec4 ResolvedOcclusion( ivec2 pixel, float viewDepth ) {
 		ivec2 texel = min( base + corner, last );
 		ivec2 tapPixel = OcclusionPixel( texel );
 		float tapDepth = ViewDepthAt( tapPixel );
-		if ( tapDepth < 0.0 ) {
+		vec4 tap = texelFetch( Occlusion, texel, 0 );
+		if ( !HasOcclusion( tap ) ) {
 			continue;
 		}
-		vec4 tap = texelFetch( Occlusion, texel, 0 );
 		float difference = abs( viewDepth + dot( slope, vec2( tapPixel - pixel ) ) - tapDepth );
 		weight *= max( 0.0, 1.0 - difference * invTolerance );
 		total += tap * weight;
@@ -559,11 +602,21 @@ void main() {
 		SURFACE_AO_OUT = vec4( 1.0, 1.0, 1.0, 2.0 );
 		return;
 	}
-	vec4 occlusion = vec4( 1.0, 0.0, 0.0, 0.0 );
-	if ( viewDepth < depthInfo.z ) {
-		occlusion = ResolvedOcclusion( pixel, viewDepth );
+	float ao = 1.0;
+	vec3 normal = vec3( 0.0, 0.0, 1.0 );
+	vec3 direction = normal;
+	float fade = 1.0 - smoothstep( depthInfo.z * 0.5, max( depthInfo.z, 1.0 ), viewDepth );
+	if ( fade > 0.0 || bentInfo.x > 0.0 ) {
+		vec2 slope = DepthSlope( pixel, viewDepth );
+		vec3 plane = PlaneNormal( pixel, viewDepth, slope );
+		normal = WorldNormal( pixel, viewDepth, SurfaceAt( pixel ), plane );
+		direction = normal;
+		if ( fade > 0.0 ) {
+			vec4 occlusion = ResolvedOcclusion( pixel, viewDepth, slope );
+			ao = mix( 1.0, SurfaceVisibility( occlusion, normal, plane ), fade );
+			direction = SafeNormal( mix( normal, BentNormal( occlusion, normal, plane ), bentInfo.x * fade ), normal );
+		}
 	}
-	float ao = clamp( occlusion.x, 0.0, 1.0 );
 	bool classic = true;
 	if ( bentInfo.z > 0.5 ) {
 		ivec2 source = pixel;
@@ -575,8 +628,6 @@ void main() {
 	}
 	vec2 bent = vec2( 0.0, 2.0 );
 	if ( bentInfo.x > 0.0 ) {
-		vec3 normal = WorldNormal( pixel, viewDepth, SurfaceAt( pixel ) );
-		vec3 direction = SafeNormal( kOpenBentLength * normal + bentInfo.x * occlusion.yzw, normal );
 		vec3 world = vec3( dot( viewToWorld0.xyz, direction ), dot( viewToWorld1.xyz, direction ), dot( viewToWorld2.xyz, direction ) );
 		bent = clamp( EncodeOctahedral( normalize( world ) ) * 0.5 + 0.5, 0.0, 1.0 );
 	}

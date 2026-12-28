@@ -130,46 +130,94 @@ static void TestArcs() {
 			if ( h == 0.0f || ( h > 0.0f ) != ( horizon > 0 ) ) {
 				continue;
 			}
-			double visible = 0.0, along = 0.0, view = 0.0;
+			double visible = 0.0, along = 0.0, view = 0.0;	// weighted by the cosine, then by solid angle alone
 			const double width = h / steps;
 			for ( int i = 0; i < steps; i++ ) {
 				const double angle = ( i + 0.5 ) * width;
-				const double weight = std::cos( angle - n ) * std::fabs( std::sin( angle ) ) * std::fabs( width );
-				visible += weight;
+				const double weight = std::fabs( std::sin( angle ) ) * std::fabs( width );
+				visible += std::cos( angle - n ) * weight;
 				along += std::sin( angle ) * weight;
 				view += std::cos( angle ) * weight;
 			}
 			float alongSlice, alongView;
-			IntegrateBentArc( h, n, alongSlice, alongView );
+			IntegrateDirections( h, alongSlice, alongView );
 			CHECK( std::fabs( IntegrateArc( h, n ) - visible ) < 1.0e-4, "the visibility integral matches quadrature" );
-			CHECK( std::fabs( alongSlice - along ) < 1.0e-4 && std::fabs( alongView - view ) < 1.0e-4, "the bent integral matches quadrature" );
+			CHECK( std::fabs( alongSlice - along ) < 1.0e-4 && std::fabs( alongView - view ) < 1.0e-4, "the direction integral matches quadrature" );
 		}
 	}
 
-	// All slices of an open hemisphere: the mean direction is 2/3 of the normal.
-	for ( int tilt = 0; tilt < 8; tilt++ ) {
-		const float angle = tilt * 0.17f;
-		const float normal[3] = { std::sin( angle ), 0.0f, std::cos( angle ) };
-		double visibility = 0.0;
-		double bent[3] = { 0.0, 0.0, 0.0 };
-		const int slices = 720;
-		for ( int i = 0; i < slices; i++ ) {
-			const float phi = ( i + 0.5f ) * SURFACE_PI / slices;
-			const float ortho[3] = { std::cos( phi ), std::sin( phi ), 0.0f };
-			const float across = normal[0] * ortho[0] + normal[1] * ortho[1];
-			const float length = std::sqrt( across * across + normal[2] * normal[2] );
-			const float n = std::atan2( across, normal[2] );
-			float ahead[2], behind[2];
-			IntegrateBentArc( n + SURFACE_PI * 0.5f, n, ahead[0], ahead[1] );
-			IntegrateBentArc( n - SURFACE_PI * 0.5f, n, behind[0], behind[1] );
-			visibility += length * ( IntegrateArc( n + SURFACE_PI * 0.5f, n ) + IntegrateArc( n - SURFACE_PI * 0.5f, n ) );
-			bent[0] += length * ( ahead[0] + behind[0] ) * ortho[0];
-			bent[1] += length * ( ahead[0] + behind[0] ) * ortho[1];
-			bent[2] += length * ( ahead[1] + behind[1] );
-		}
-		CHECK( std::fabs( visibility / slices - 1.0 ) < 1.0e-3, "an open surface is fully visible" );
-		for ( int c = 0; c < 3; c++ ) {
-			CHECK( std::fabs( bent[c] / slices - SURFACE_OPEN_BENT_LENGTH * normal[c] ) < 1.0e-3, "an open surface bends nowhere" );
+	// A wall along the plane's edge hides every direction past an elevation from
+	// a surface with this normal. All slices of it, as the shader sums them,
+	// against the sphere itself.
+	const int slices = 360;
+	for ( int tilt = -2; tilt <= 2; tilt++ ) {
+		for ( int wall = 0; wall < 4; wall++ ) {
+			const float plane[3] = { 0.0f, 0.0f, 1.0f };
+			const float lean = tilt * 0.25f;
+			const float normal[3] = { std::sin( lean ), 0.0f, std::cos( lean ) };
+			const float rise = wall * 0.35f;	// of the horizon above the plane, on the +x side
+			occlusionTexel_t texel = { 0.0f, { 0.0f, 0.0f, 0.0f } };
+			double lost = 0.0;
+			for ( int i = 0; i < slices; i++ ) {
+				const float phi = ( i + 0.5f ) * SURFACE_PI / slices;
+				const float ortho[3] = { std::cos( phi ), std::sin( phi ), 0.0f };
+				const float across = normal[0] * ortho[0];
+				const float length = std::sqrt( across * across + normal[2] * normal[2] );
+				const float n = std::atan2( across, normal[2] );
+				for ( int side = -1; side <= 1; side += 2 ) {
+					const float edge = side * SURFACE_PI * 0.5f;
+					const float open = side > 0 ? ( n < 0.0f ? n : 0.0f ) + edge : ( n > 0.0f ? n : 0.0f ) + edge;
+					const float horizon = ortho[0] * side > 0.0f ? edge - side * rise : edge;
+					if ( std::fabs( horizon ) >= std::fabs( open ) ) {
+						continue;
+					}
+					lost += length * ( IntegrateArc( horizon, n ) - IntegrateArc( open, n ) );
+					float seen[2], whole[2];
+					IntegrateDirections( horizon, seen[0], seen[1] );
+					IntegrateDirections( edge, whole[0], whole[1] );
+					for ( int c = 0; c < 3; c++ ) {
+						texel.directions[c] += ( ( seen[0] - whole[0] ) * ortho[c] + ( seen[1] - whole[1] ) * plane[c] ) * 0.25f / slices;
+					}
+				}
+			}
+			texel.rest = (float)( lost / slices ) - 2.0f * Dot( texel.directions, normal );
+
+			for ( int turn = -2; turn <= 2; turn++ ) {
+				const float other[3] = { std::sin( turn * 0.25f ), 0.0f, std::cos( turn * 0.25f ) };
+				double visible = 0.0, bent[3] = { 0.0, 0.0, 0.0 };
+				const int rows = 400, columns = 400;
+				for ( int row = 0; row < rows; row++ ) {
+					const float z = ( row + 0.5f ) / rows;
+					const float r = std::sqrt( 1.0f - z * z );
+					for ( int column = 0; column < columns; column++ ) {
+						const float angle = ( column + 0.5f ) * 2.0f * SURFACE_PI / columns;
+						const float direction[3] = { r * std::cos( angle ), r * std::sin( angle ), z };
+						const float cosine = Dot( direction, other );
+						if ( cosine <= 0.0f || ( direction[0] > 0.0f && std::asin( z ) < rise ) ) {
+							continue;
+						}
+						visible += cosine;
+						for ( int c = 0; c < 3; c++ ) {
+							bent[c] += direction[c] * cosine;
+						}
+					}
+				}
+				visible *= 2.0 / ( rows * (double)columns );
+				const float fitted = SurfaceVisibility( texel, other, plane );
+				if ( wall == 0 ) {
+					CHECK( texel.rest == 0.0f && fitted == OpenVisibility( other, plane ), "an open plane stores nothing" );
+				}
+				// Second-order detail is what the fit drops, so the error of another
+				// normal grows with the angle to the texel's own.
+				const int apart = turn > tilt ? turn - tilt : tilt - turn;
+				CHECK( std::fabs( fitted - visible ) < ( apart == 0 || wall == 0 ? 0.004f : 0.055f * apart ),
+					"a texel gives back the visibility of its normal, and of others nearly" );
+				float exact[3] = { (float)bent[0], (float)bent[1], (float)bent[2] };
+				float fit[3];
+				Normalize( exact );
+				BentNormal( texel, other, plane, fit );
+				CHECK( Dot( exact, fit ) > ( apart == 0 ? 0.97f : 0.94f ), "the bent normal points where the open part does" );
+			}
 		}
 	}
 }

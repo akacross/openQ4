@@ -37,8 +37,11 @@ float LinearizeDepth( float depth ) {
 }
 
 float FilterDepthBlock( vec4 depths, float radius ) {
-	vec4 present = step( vec4( 0.0 ), depths );
-	vec4 candidates = mix( vec4( 1.0e30 ), depths, present );
+	bvec4 drawn = greaterThanEqual( depths, vec4( 0.0 ) );
+	vec4 present = vec4( drawn );
+	// Selected, not computed: arithmetic beside 1.0e30, which a compiler may
+	// reorder, loses the depth.
+	vec4 candidates = mix( vec4( 1.0e30 ), depths, drawn );
 	float nearest = min( min( candidates.x, candidates.y ), min( candidates.z, candidates.w ) );
 	if ( nearest > 1.0e29 ) {
 		return -1.0;

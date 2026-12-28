@@ -93,7 +93,7 @@ typedef struct rbSurfaceState_s {
 	rbSurfaceProgram_t	programs[RB_SURFACE_PROGRAM_COUNT];
 	surfaceBufferImages_t images;
 	GLuint				depthTexture;		// R32F, SURFACE_DEPTH_MIPS + 1 levels
-	GLuint				depthTargets[SURFACE_DEPTH_MIPS + 1];
+	GLuint				depthTarget;		// draws one level at a time
 	int					depthWidth;
 	int					depthHeight;
 	int					generation;			// tr.glContextGeneration of the objects above
@@ -120,10 +120,8 @@ Resources
 
 static void RB_SurfaceBuffer_FreeDepthPyramid( bool contextLive ) {
 	if ( contextLive ) {
-		for ( int i = 0; i <= SURFACE_DEPTH_MIPS; i++ ) {
-			if ( rbSurface.depthTargets[i] != 0 ) {
-				glDeleteFramebuffers( 1, &rbSurface.depthTargets[i] );
-			}
+		if ( rbSurface.depthTarget != 0 ) {
+			glDeleteFramebuffers( 1, &rbSurface.depthTarget );
 		}
 		if ( rbSurface.depthTexture != 0 ) {
 			glDeleteTextures( 1, &rbSurface.depthTexture );
@@ -131,7 +129,7 @@ static void RB_SurfaceBuffer_FreeDepthPyramid( bool contextLive ) {
 		// The deleted name can come back for another image.
 		R_GLStateCache().InvalidateAll( "surface buffer depth pyramid freed" );
 	}
-	memset( rbSurface.depthTargets, 0, sizeof( rbSurface.depthTargets ) );
+	rbSurface.depthTarget = 0;
 	rbSurface.depthTexture = 0;
 	rbSurface.depthWidth = rbSurface.depthHeight = 0;
 }
@@ -204,6 +202,27 @@ static void RB_SurfaceBuffer_Upload( const rbSurfaceProgram_t *program, const fl
 	}
 }
 
+static void RB_SurfaceBuffer_DepthLevels( int base, int last ) {
+	GL_SelectTexture( RB_UNIT_LINEAR_DEPTH );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, base );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, last );
+}
+
+// The coarser levels need immutable storage: a level of a mutable texture can
+// only be drawn while the sampled range holds it, which would be a feedback
+// loop. Without it every sample reads the full-size depth.
+static int RB_SurfaceBuffer_AllocatedLevels( void ) {
+	return glConfig.backendCaps.hasTextureStorage && glTexStorage2D != NULL ? SURFACE_DEPTH_MIPS : 0;
+}
+
+// Draw into a level of the bound pyramid while only the finer one is sampled.
+static void RB_SurfaceBuffer_BeginDepthLevel( int level ) {
+	const int sampled = level > 0 ? level - 1 : RB_SurfaceBuffer_AllocatedLevels();
+	RB_SurfaceBuffer_DepthLevels( sampled, sampled );
+	R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rbSurface.depthTarget );
+	glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rbSurface.depthTexture, level );
+}
+
 static bool RB_SurfaceBuffer_EnsureDepthPyramid( int targetWidth, int targetHeight ) {
 	const int width = PyramidExtent( targetWidth );
 	const int height = PyramidExtent( targetHeight );
@@ -214,24 +233,25 @@ static bool RB_SurfaceBuffer_EnsureDepthPyramid( int targetWidth, int targetHeig
 	GL_SelectTexture( RB_UNIT_LINEAR_DEPTH );
 	glGenTextures( 1, &rbSurface.depthTexture );
 	glBindTexture( GL_TEXTURE_2D, rbSurface.depthTexture );
-	for ( int level = 0; level <= SURFACE_DEPTH_MIPS; level++ ) {
-		glTexImage2D( GL_TEXTURE_2D, level, GL_R32F, width >> level, height >> level, 0, GL_RED, GL_FLOAT, NULL );
+	const int levels = RB_SurfaceBuffer_AllocatedLevels();
+	if ( levels > 0 ) {
+		glTexStorage2D( GL_TEXTURE_2D, levels + 1, GL_R32F, width, height );
+	} else {
+		glTexImage2D( GL_TEXTURE_2D, 0, GL_R32F, width, height, 0, GL_RED, GL_FLOAT, NULL );
 	}
 	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST );
 	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
 	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
 	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
-	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0 );
-	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, SURFACE_DEPTH_MIPS );
+	glGenFramebuffers( 1, &rbSurface.depthTarget );
 	bool complete = true;
-	glGenFramebuffers( SURFACE_DEPTH_MIPS + 1, rbSurface.depthTargets );
-	for ( int level = 0; level <= SURFACE_DEPTH_MIPS; level++ ) {
-		R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rbSurface.depthTargets[level] );
-		glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rbSurface.depthTexture, level );
+	for ( int level = 0; level <= levels; level++ ) {
+		RB_SurfaceBuffer_BeginDepthLevel( level );
 		glDrawBuffer( GL_COLOR_ATTACHMENT0 );
 		glReadBuffer( GL_COLOR_ATTACHMENT0 );
 		complete = glCheckFramebufferStatus( GL_FRAMEBUFFER ) == GL_FRAMEBUFFER_COMPLETE && complete;
 	}
+	RB_SurfaceBuffer_DepthLevels( 0, RB_SurfaceBuffer_AllocatedLevels() );
 	backEnd.glState.tmu[RB_UNIT_LINEAR_DEPTH].current2DMap = -1;
 	globalImages->BindNull();
 	rbSurface.depthWidth = width;
@@ -395,12 +415,6 @@ static void RB_SurfaceBuffer_BindImage( idImage *image, int unit ) {
 	image->Bind();
 }
 
-static void RB_SurfaceBuffer_DepthLevels( int base, int last ) {
-	GL_SelectTexture( RB_UNIT_LINEAR_DEPTH );
-	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, base );
-	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, last );
-}
-
 static void RB_SurfaceBuffer_BindPyramid( void ) {
 	GL_SelectTexture( RB_UNIT_LINEAR_DEPTH );
 	glBindTexture( GL_TEXTURE_2D, rbSurface.depthTexture );
@@ -429,21 +443,17 @@ static bool RB_SurfaceBuffer_DrawPass( int index, idRenderTexture *target, int x
 
 static bool RB_SurfaceBuffer_BuildPyramid( idImage *worldDepth, int viewWidth, int viewHeight ) {
 	RB_SurfaceBuffer_BindDepthTexture( worldDepth, RB_UNIT_WORLD_DEPTH );
-	// Sampling one level while another is drawn needs the sampled range to
-	// exclude the drawn level.
 	RB_SurfaceBuffer_BindPyramid();
-	RB_SurfaceBuffer_DepthLevels( SURFACE_DEPTH_MIPS, SURFACE_DEPTH_MIPS );
-	R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rbSurface.depthTargets[0] );
+	RB_SurfaceBuffer_BeginDepthLevel( 0 );
 	bool drawn = RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_LINEAR, NULL, 0, 0, viewWidth, viewHeight );
 	for ( int level = 1; level <= rbSurface.depthLevels && drawn; level++ ) {
-		RB_SurfaceBuffer_DepthLevels( level - 1, level - 1 );
-		R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rbSurface.depthTargets[level] );
+		RB_SurfaceBuffer_BeginDepthLevel( level );
 		rbSurface.block.filterInfo[0] = static_cast<float>( LevelExtent( viewWidth, level - 1 ) );
 		rbSurface.block.filterInfo[1] = static_cast<float>( LevelExtent( viewHeight, level - 1 ) );
 		drawn = RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_MIP, NULL, 0, 0,
 			LevelExtent( viewWidth, level ), LevelExtent( viewHeight, level ) );
 	}
-	RB_SurfaceBuffer_DepthLevels( 0, SURFACE_DEPTH_MIPS );
+	RB_SurfaceBuffer_DepthLevels( 0, RB_SurfaceBuffer_AllocatedLevels() );
 	return drawn;
 }
 
@@ -657,6 +667,7 @@ bool RB_SurfaceBuffer_DrawView( drawSurf_t **drawSurfs, int numDrawSurfs, bool d
 			rbSurface.block.sourceInfo[0] = static_cast<float>( current.originX );
 			rbSurface.block.sourceInfo[1] = static_cast<float>( current.originY );
 			rbSurface.block.frameInfo[3] = ownDepth ? 1.0f : 0.0f;
+			rbSurface.block.params[3] = Min( rbSurface.block.params[3], static_cast<float>( RB_SurfaceBuffer_AllocatedLevels() ) );
 			rbSurface.depthLevels = static_cast<int>( rbSurface.block.params[3] );
 			status.depthLevels = rbSurface.depthLevels;
 

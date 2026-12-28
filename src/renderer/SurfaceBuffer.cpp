@@ -523,7 +523,8 @@ const char *R_SurfaceBuffer_HistoryDecline( const viewDef_t *viewDef ) {
 		// Splitscreen players share slot 0 and one set of textures.
 		return "splitscreen";
 	}
-	if ( tr.tiledViewport[0] != 0 ) {
+	if ( tr.tiledViewport[0] != 0
+			&& ( tr.tiledViewport[0] != tr.tiledWindow[0] || tr.tiledViewport[1] != tr.tiledWindow[1] ) ) {
 		// The tiles of one oversized capture are not consecutive frames.
 		return "tiled capture";
 	}

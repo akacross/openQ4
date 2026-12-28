@@ -211,7 +211,7 @@ inline int SampleLevel( float pixels, float bias, int maxLevel ) {
 	return (int)Clamp( level, 0.0f, (float)maxLevel );
 }
 
-// ---- occlusion and bent normal of one slice
+// ---- occlusion and bent normal
 
 // The cosine-weighted visible arc of one side of a slice, from the view
 // direction out to horizon angle h, with the normal at angle n in the slice.
@@ -219,32 +219,52 @@ inline float IntegrateArc( float h, float n ) {
 	return 0.25f * ( -std::cos( 2.0f * h - n ) + std::cos( n ) + 2.0f * h * std::sin( n ) );
 }
 
-// The visible directions of the same arc, summed with the same weight: x along
-// the slice's screen-plane axis, y along the view direction. h is negative on
-// the far side of the slice.
-inline void IntegrateBentArc( float h, float n, float &alongSlice, float &alongView ) {
-	const float side = h < 0.0f ? -1.0f : 1.0f;
-	const float angle = h * side;
-	const float cosine = std::cos( angle );
-	const float sine = std::sin( angle );
-	const float cosN = std::cos( n );
-	const float sinN = std::sin( n ) * side;
-	const float sine3 = sine * sine * sine * ( 1.0f / 3.0f );
-	const float cosine3 = cosine * cosine * cosine * ( 1.0f / 3.0f );
-	alongSlice = side * ( cosN * sine3 + sinN * ( cosine3 - cosine + 2.0f / 3.0f ) );
-	alongView = cosN * ( 1.0f / 3.0f - cosine3 ) + sinN * sine3;
+// The visible directions of the same arc, each weighted by its solid angle: x
+// along the slice's screen-plane axis, y along the view direction. h is
+// negative on the far side of the slice.
+inline void IntegrateDirections( float h, float &alongSlice, float &alongView ) {
+	const float sine = std::fabs( std::sin( h ) );
+	alongSlice = ( h < 0.0f ? -0.5f : 0.5f ) * ( std::fabs( h ) - sine * std::cos( h ) );
+	alongView = 0.5f * sine * sine;
 }
 
-// The mean visible direction of an open hemisphere is two thirds of its
-// normal. The occlusion pass stores what occluders take from it.
-static const float SURFACE_OPEN_BENT_LENGTH = 2.0f / 3.0f;
+// What a surface sees of its cosine-weighted hemisphere over an open plane.
+inline float OpenVisibility( const float normal[3], const float plane[3] ) {
+	return 0.5f + 0.5f * Dot( normal, plane );
+}
+
+// An occlusion texel fits what occluders take from the open half space over
+// its plane to first order: `directions` is the change of the mean visible
+// direction over the sphere, a quarter of the plane's normal when open, and
+// `rest` what remains of the visibility the texel's own normal lost. Both are
+// zero over an open plane however it is turned, and linear, so texels average
+// without regard to their normals and planes.
+struct occlusionTexel_t {
+	float	rest;
+	float	directions[3];
+};
+
+inline float SurfaceVisibility( const occlusionTexel_t &texel, const float normal[3], const float plane[3] ) {
+	return Clamp( OpenVisibility( normal, plane ) + texel.rest + 2.0f * Dot( texel.directions, normal ), 0.0f, 1.0f );
+}
+
+// The cosine-weighted mean direction of the same fit.
+inline void BentNormal( const occlusionTexel_t &texel, const float normal[3], const float plane[3], float out[3] ) {
+	const float directions[3] = { 0.25f * plane[0] + texel.directions[0], 0.25f * plane[1] + texel.directions[1],
+		0.25f * plane[2] + texel.directions[2] };
+	const float along = ( 0.5f + texel.rest ) * ( 2.0f / 3.0f ) + 0.75f * Dot( directions, normal );
+	for ( int c = 0; c < 3; c++ ) {
+		out[c] = normal[c] * along + 0.75f * directions[c];
+	}
+	Normalize( out );
+}
 
 // ---- history
 
 // Whether last frame's texel shows the surface the reprojected pixel shows.
 inline bool HistoryMatches( float historyDepth, float expectedDepth, float depthSlope, float normalCosine ) {
 	const float tolerance = ( expectedDepth * 0.01f > 0.5f ? expectedDepth * 0.01f : 0.5f ) + depthSlope;
-	return historyDepth > 0.0f && std::fabs( historyDepth - expectedDepth ) < tolerance && normalCosine > 0.85f;
+	return historyDepth > 0.0f && std::fabs( historyDepth - expectedDepth ) < tolerance && normalCosine > 0.5f;
 }
 
 // Weight of the current frame after `length` accumulated ones.
