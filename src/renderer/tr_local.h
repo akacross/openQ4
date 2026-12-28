@@ -380,6 +380,10 @@ typedef struct viewEntity_s {
 	const float *		shaderRegisterMemoRegs[16];
 	int					numShaderRegisterMemos;
 
+	// the software occlusion stage found the entity hidden: it draws nothing
+	// itself, but what it casts is as it would be without that stage
+	bool				occluded;
+
 	// REN-16: per-view frame-allocated mask of software-occluded static world
 	// surfaces (1 = occluded from camera; shadow casting remains untouched).
 	byte *				occludedSurfaceMask;
@@ -1890,7 +1894,12 @@ void R_ShadowMapReceiverScanChanged( const idRenderLightLocal *lightDef, const c
 void R_ShadowMapReceiverScanPrintInfo( const bool reset );
 // sizes the projected atlas tiles of a finished view so its lights all fit (tr_light.cpp)
 void R_ShadowMapAssignAtlasTiles( viewDef_t *viewDef );
-bool R_ShadowMapLightIsIndependent( const viewDef_t *viewDef, const viewLight_t *vLight );
+// whether the view can lose lights and receivers without another light's shadow map changing
+bool R_ShadowMapViewHasRoom( const viewDef_t *viewDef );
+// whether this light is certain to draw its prelight volume if a surface in the view receives it
+bool R_LightDrawsPrelightVolume( viewLight_t *vLight );
+// whether no light can be held to stencil shadows by this entity
+bool R_ShadowMapReceiverIsPlain( idRenderEntityLocal *def );
 // backend-published: shadow-map resources were successfully prepared this video generation (draw_arb2.cpp)
 bool RB_ShadowMapResourcesKnownGood( bool pointLight );
 // Whether every point pass of the next view is sure of a cube to render into.

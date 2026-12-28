@@ -392,6 +392,8 @@ static void R_ForgetParsedMaterial( idMaterial *material ) {
 	registry.materials.erase( material );
 }
 
+bool idMaterial::translucentPBRParsed = false;
+
 /*
 =============
 idMaterial::idMaterial
@@ -4671,6 +4673,9 @@ bool idMaterial::Parse( const char *text, const int textLength ) {
 	// translucent automatically implies noshadows
 	if ( coverage == MC_TRANSLUCENT ) {
 		SetMaterialFlag( MF_NOSHADOWS );
+		if ( HasPBR() ) {
+			translucentPBRParsed = true;
+		}
 	} else {
 		// mark the contents as opaque
 		contentFlags |= CONTENTS_OPAQUE;

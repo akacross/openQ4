@@ -658,6 +658,8 @@ public:
 	// PBR metadata is consumed only by explicitly enabled modern renderer paths.
 	// Classic callers continue to use the unchanged stage list.
 	bool				HasPBR(void) const { return pbrInfo.enabled; }
+	// Whether any translucent material with PBR metadata has been parsed.
+	static bool			AnyTranslucentPBR(void) { return translucentPBRParsed; }
 	const pbrMaterialInfo_t& GetPBRInfo(void) const { return pbrInfo; }
 
 	// openQ4-authored light-material metadata. Classic material stages and
@@ -968,6 +970,8 @@ public:
 	virtual void		ResolveUse();
 
 private:
+	static bool			translucentPBRParsed;
+
 	materialConsumedPolicy_t consumedPolicy{};
 	uint64_t consumedParseRevision = 0;
 	uint32_t consumedParseDepth = 0;

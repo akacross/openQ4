@@ -44,14 +44,34 @@ resolution at which a gap can be missed. The box is grown by one unit plus 0.3%
 of its distance before the test.
 
 **What is asked.** Entities, bounded lights and the static surfaces of the world.
-A culled entity keeps its shadows. A culled light must not own shadow map space
-that other lights are placed around (`R_ShadowMapLightIsIndependent`). An object
-found visible is asked again after 1, 2, 4 up to 16 frames and a few more that
-differ per object; a hidden one is asked every frame. Each view asks for at most 32 new occluders in auto mode.
+An object found visible is asked again after 1, 2, 4 up to 16 frames and a few
+more that differ per object; a hidden one is asked every frame. Each view asks
+for at most 32 new occluders in auto mode.
+
+**What hidden things still do.** An object can be out of sight and still have a
+part in the picture. These rules keep it:
+
+- *Shadows.* A culled entity still casts them, built from its full model and
+  with the shadow detail that its place on the screen gives it.
+- *Volumetric haze* shows a light in the air while the surfaces that it lights
+  are out of sight, and draws at most `r_volumetricMaxLights` lights. With haze
+  on, an object stays if a light that may scatter reaches it, and such a light
+  stays when there are more of them than the budget. Lights with a prelight
+  stencil volume do not scatter unless `r_volumetricStencilLights` is on.
+- *Shadow maps* share an atlas, a cube pool and an update budget. The stage
+  leaves a view alone unless its lights all fit at the size each would have by
+  itself (`R_ShadowMapViewHasRoom`). On Vulkan an entity that can hold a light to
+  stencil shadows stays (`R_ShadowMapReceiverIsPlain`).
+- *Motion.* Temporal anti-aliasing and motion blur take the motion of an entity
+  from the frame before, so with either on no entity is culled.
 
 **Views it leaves alone.** Mirrors, portal skies, x-ray, editor and independent
-views, oblique near planes, and frames with traced light or emissive fill
-lights, which read objects that the view does not show.
+views and oblique near planes. Every view, too, while a feature is on that
+chooses among all the lights or surfaces of a view: traced light, emissive fill
+lights, lit smoke, decal surface response, the transparency layer cap, clustered
+decals, clustered forward lighting, the modern OpenGL executor, the linear PBR
+scene and translucent PBR materials. A new feature of this kind belongs in
+`R_Occ_FeaturesShareTheView`.
 
 **Auto mode.** `OcclusionGovernor_t` compares the stage's measured time with the
 estimated cost of what it removed. It looks at 32 frames after 16 to settle,
@@ -101,4 +121,6 @@ includes OpenGL ES and the OpenGL 2.1 path on macOS.
   pixel they stand for, frustum planes and the two phases.
 - `tools/tests/renderer_occlusion_culling.py`: live runs of the staged game. Its
   cases are `parity`, `sweep`, `live`, `rollback`, `lifetime`, `timing` and
-  `phases`; the head of the file says what each proves.
+  `phases`; the head of the file says what each proves. `--haze 8` and
+  `--shadow-maps` turn on the features that share a budget, which the harness
+  otherwise keeps off whatever preset the machine would get.

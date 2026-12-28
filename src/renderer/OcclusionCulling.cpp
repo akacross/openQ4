@@ -4,6 +4,8 @@
 #include "tr_local.h"
 #include "OcclusionCulling.h"
 #include "OcclusionCullingCore.h"
+#include "RendererBootstrap.h"
+#include "VolumetricLighting.h"
 
 #include <chrono>
 #include <mutex>
@@ -24,6 +26,10 @@
 */
 
 using namespace openq4::occlusion;
+
+#ifdef OPENQ4_RENDERER_VK_MODULE
+extern idCVar r_vkClusteredForwardPlus;
+#endif
 
 namespace {
 
@@ -88,6 +94,7 @@ struct occWorld_t {
 	std::vector<occSurface_t>	surfaces;
 	std::vector<occEntityInfo_t> entities;
 	occViewSlot_t				slots[ OCC_VIEW_SLOTS ];
+	std::vector<idBounds>		hazeLights;		// see occHaze_t
 	OcclusionScratch_t			scratch;
 	OcclusionGovernor_t			governor;
 	uint32_t					viewStamp = 0;
@@ -423,6 +430,31 @@ void R_Occlusion_WorldFreed( const idRenderWorldLocal *world ) {
 
 /*
 ====================
+R_Occ_FeaturesShareTheView
+
+Some features choose among all the lights or surfaces of a view: the nearest
+few, as many as a buffer holds, or none if one of them does not qualify. What
+is out of sight takes part in the choice, so none of it may be missing.
+====================
+*/
+static bool R_Occ_FeaturesShareTheView( void ) {
+#ifdef OPENQ4_RENDERER_VK_MODULE
+	if ( r_vkClusteredForwardPlus.GetBool() ) {
+		return true;
+	}
+#else
+	if ( r_rendererModernExecutor.GetBool() || r_rendererModernVisible.GetBool() || r_rendererModernVisibleDepth.GetBool()
+			|| RendererBootstrap_ShouldAutoPromoteModernVisible() ) {
+		return true;
+	}
+#endif
+	return r_smokeLighting.GetBool() || r_decalSurfaceResponse.GetBool() || r_transparencyOverdrawCap.GetBool()
+		|| r_rendererClusteredDecals.GetBool() || r_pbrLinearScene.GetBool()
+		|| ( r_pbrMaterials.GetBool() && idMaterial::AnyTranslucentPBR() );
+}
+
+/*
+====================
 R_Occ_ViewIsPlain
 
 The stage leaves alone the views whose picture is not that of the opaque world
@@ -431,6 +463,9 @@ does not show.
 ====================
 */
 static bool R_Occ_ViewIsPlain( const viewDef_t *viewDef ) {
+	if ( R_Occ_FeaturesShareTheView() ) {
+		return false;
+	}
 	if ( viewDef->isXraySubview || viewDef->isEditor || viewDef->isMirror || viewDef->obliqueNearPlane
 			|| ( viewDef->renderFlags & ( RF_PORTAL_SKY | RF_INDEPENDENT_VIEW ) ) != 0 ) {
 		return false;
@@ -504,6 +539,73 @@ static bool R_Occ_SetLightBox( const idRenderLightLocal *light, const idVec3 &ey
 
 /*
 ====================
+occHaze_t
+
+Volumetric haze shows a light in the air of the view while the surfaces that it
+lights are out of sight, but only a light that lights something. A light that
+may scatter therefore keeps every object it reaches. The lights also share a
+budget, so with more of them than it holds none can go.
+====================
+*/
+struct occHaze_t {
+	volumetricViewSettings_t	settings;
+
+	void	Begin( const viewDef_t *viewDef ) {
+		std::vector<idBounds> &lights = g_occWorld.hazeLights;
+		lights.clear();
+		R_Volumetric_BuildViewSettings( viewDef, NULL, settings );
+		if ( !settings.active ) {
+			return;
+		}
+		for ( viewLight_t *vLight = viewDef->viewLights; vLight != NULL; vLight = vLight->next ) {
+			if ( !Scatters( vLight ) ) {
+				continue;
+			}
+			const srfTriangles_t *frustum = vLight->lightDef != NULL ? vLight->lightDef->frustumTris : NULL;
+			const bool bounded = frustum != NULL && !frustum->bounds.IsCleared();
+			lights.push_back( bounded ? frustum->bounds.Expand( 16.0f ) : idBounds( vec3_origin ).Expand( 1.0e6f ) );
+		}
+	}
+
+	// A light with a stencil shadow volume scatters only by a setting.
+	bool	Scatters( viewLight_t *vLight ) const {
+		const idMaterial *shader = vLight->lightDef != NULL ? vLight->lightDef->lightShader : NULL;
+		if ( shader != NULL && ( shader->IsAmbientLight() || shader->IsFogLight() || shader->IsBlendLight() ) ) {
+			return false;
+		}
+		return settings.stencilPolicy != 0 || !R_LightDrawsPrelightVolume( vLight );
+	}
+
+	bool	Holds( const OcclusionBox_t &box ) const {
+		const std::vector<idBounds> &lights = g_occWorld.hazeLights;
+		if ( lights.empty() ) {
+			return false;
+		}
+		idVec3 center, extents;
+		for ( int i = 0; i < 3; i++ ) {
+			center[ i ] = box.center[ i ];
+			extents[ i ] = 0.0f;
+			for ( int k = 0; k < 3; k++ ) {
+				extents[ i ] += fabsf( box.axis[ k ][ i ] ) * box.extents[ k ];
+			}
+		}
+		const idBounds bounds( center - extents, center + extents );
+		for ( const idBounds &light : lights ) {
+			if ( light.IntersectsBounds( bounds ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool	Holds( viewLight_t *vLight ) const {
+		return settings.active && settings.maxLights > 0
+			&& static_cast<int>( g_occWorld.hazeLights.size() ) > settings.maxLights && Scatters( vLight );
+	}
+};
+
+/*
+====================
 R_Occ_ViewIsSmall
 
 A view that the portals already hold to a room or two.
@@ -570,6 +672,11 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 	if ( w.mesh.NumTris() == 0 ) {
 		return;
 	}
+	if ( !R_ShadowMapViewHasRoom( viewDef ) ) {
+		std::lock_guard<std::mutex> lock( g_occStatsMutex );
+		g_occStats.viewsSkippedSpecial++;
+		return;
+	}
 
 	const auto start = std::chrono::steady_clock::now();
 	const int slotFrame = tr.frameCount;
@@ -589,6 +696,8 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 	query.Begin( viewDef );
 	query.frame = slotFrame;
 	query.searchesLeft = mode == 1 ? OCC_AUTO_SEARCHES : OCC_FORCE_SEARCHES;
+	occHaze_t haze;
+	haze.Begin( viewDef );
 
 	uint32_t entitiesTested = 0, entitiesCulled = 0;
 	uint32_t lightsTested = 0, lightsCulled = 0;
@@ -597,10 +706,42 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 	float saving = 0.0f;
 	const idVec3 &eye = viewDef->renderView.vieworg;
 
-	// Entities. An empty scissor rectangle is what an entity outside every visible
-	// portal has: it still casts shadows into the view.
-	for ( viewEntity_t *vEnt = viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next ) {
-		const idRenderEntityLocal *def = vEnt->entityDef;
+	// Lights. A render demo records the lights of the view, so none is dropped
+	// from one.
+	if ( session == NULL || session->writeDemo == NULL ) {
+		for ( viewLight_t **link = &viewDef->viewLights; *link != NULL; ) {
+			viewLight_t *vLight = *link;
+			idRenderLightLocal *light = vLight->lightDef;
+			OcclusionBox_t box;
+			bool hidden = false;
+			if ( light != NULL && light->index >= 0 && light->index < static_cast<int>( slot.lights.size() )
+					&& ItemIsDue( slot.lights[ light->index ], query.frame ) && R_Occ_SetLightBox( light, eye, box )
+					&& !haze.Holds( vLight ) ) {
+				lightsTested++;
+				hidden = R_Occ_ObjectHidden( query, slot.lights[ light->index ], light->index, box, vLight->scissorRect );
+			}
+			if ( !hidden ) {
+				link = &vLight->next;
+				continue;
+			}
+			// as R_AddLightSurfaces drops a light that is switched off
+			*link = vLight->next;
+			light->viewCount = -1;
+			lightsCulled++;
+			saving += light->lightShader->LightCastsShadows() && !light->parms.noShadows
+				? OCC_SAVED_SHADOWED_LIGHT_US : OCC_SAVED_LIGHT_US;
+		}
+	}
+	if ( lightsCulled > 0 ) {
+		haze.Begin( viewDef );
+	}
+
+	// Entities. One that is hidden can still cast shadows into the view. Where
+	// the motion of each entity counts, the frame before the one that shows it
+	// has to have drawn it.
+	const bool motion = viewDef->temporalJitterEnabled || r_motionBlur.GetBool();
+	for ( viewEntity_t *vEnt = motion ? NULL : viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next ) {
+		idRenderEntityLocal *def = vEnt->entityDef;
 		if ( def == NULL || vEnt->scissorRect.IsEmpty() || def->index < 0 || def->index >= static_cast<int>( slot.entities.size() ) ) {
 			continue;
 		}
@@ -617,41 +758,15 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 		// An animated pose may leave its bounds a little.
 		const bool dynamic = parms.hModel->IsDynamicModel() != DM_STATIC || parms.callback != NULL;
 		OcclusionBox_t box;
-		if ( !R_Occ_SetModelBox( vEnt->modelMatrix, def->referenceBounds, dynamic ? 4.0f : 0.0f, box ) ) {
+		if ( !R_Occ_SetModelBox( vEnt->modelMatrix, def->referenceBounds, dynamic ? 4.0f : 0.0f, box ) || haze.Holds( box ) ) {
 			continue;
 		}
 		entitiesTested++;
-		if ( R_Occ_ObjectHidden( query, item, def->index, box, vEnt->scissorRect ) && R_Occ_EntityStaysInBounds( def ) ) {
-			vEnt->scissorRect.Clear();
+		if ( R_Occ_ObjectHidden( query, item, def->index, box, vEnt->scissorRect ) && R_Occ_EntityStaysInBounds( def )
+				&& R_ShadowMapReceiverIsPlain( def ) ) {
+			vEnt->occluded = true;
 			entitiesCulled++;
 			saving += dynamic ? OCC_SAVED_DYNAMIC_ENTITY_US : OCC_SAVED_STATIC_ENTITY_US;
-		}
-	}
-
-	// Lights. A render demo records the lights of the view, so none is dropped
-	// from one.
-	if ( session == NULL || session->writeDemo == NULL ) {
-		for ( viewLight_t **link = &viewDef->viewLights; *link != NULL; ) {
-			viewLight_t *vLight = *link;
-			idRenderLightLocal *light = vLight->lightDef;
-			OcclusionBox_t box;
-			bool hidden = false;
-			if ( light != NULL && light->index >= 0 && light->index < static_cast<int>( slot.lights.size() )
-					&& ItemIsDue( slot.lights[ light->index ], query.frame ) && R_Occ_SetLightBox( light, eye, box ) ) {
-				lightsTested++;
-				hidden = R_Occ_ObjectHidden( query, slot.lights[ light->index ], light->index, box, vLight->scissorRect )
-					&& R_ShadowMapLightIsIndependent( viewDef, vLight );
-			}
-			if ( !hidden ) {
-				link = &vLight->next;
-				continue;
-			}
-			// as R_AddLightSurfaces drops a light that is switched off
-			*link = vLight->next;
-			light->viewCount = -1;
-			lightsCulled++;
-			saving += light->lightShader->LightCastsShadows() && !light->parms.noShadows
-				? OCC_SAVED_SHADOWED_LIGHT_US : OCC_SAVED_LIGHT_US;
 		}
 	}
 
@@ -673,6 +788,9 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 			OcclusionBox_t box;
 			R_Occ_SetBox( idVec3( surface.center[ 0 ], surface.center[ 1 ], surface.center[ 2 ] ),
 				idVec3( surface.extents[ 0 ], surface.extents[ 1 ], surface.extents[ 2 ] ), box );
+			if ( haze.Holds( box ) ) {
+				continue;
+			}
 			surfacesTested++;
 			if ( R_Occ_ObjectHidden( query, item, s, box, vEnt->scissorRect ) ) {
 				if ( vEnt->occludedSurfaceMask == NULL ) {
