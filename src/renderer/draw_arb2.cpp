@@ -2097,6 +2097,9 @@ typedef struct {
 	GLint			diffuseMap;
 	GLint			specularMap;
 	GLint			pointShadowMap;
+	GLint			pointShadowMoversMap;	// the split variant's three; -1 in the others
+	GLint			pointShadowMoversCone;
+	GLint			pointShadowMoversParams;
 	GLint			translucentShadowMap[3];
 	GLint			shadowBlueNoiseMap;
 	GLint			shadowBlueNoiseParams;
@@ -2264,6 +2267,19 @@ static bool		g_pointShadowMapPBRAttemptCompare = false;
 // REN-11: whether the variant was built with parallax occlusion.
 static bool		g_shadowMapPBRAttemptParallax = false;
 static bool		g_pointShadowMapPBRAttemptParallax = false;
+// r_shadowMapPointSplit: the point receivers built to read the resident static
+// cube and the movers cube together, [0] classic and [1] native PBR.
+typedef struct {
+	pointShadowMapProgram_t	program;
+	glPBRReceiverUniforms_t	pbrUniforms;
+	bool					attempted;
+	int						attemptGeneration;
+	bool					attemptParallax;
+} pointShadowSplitProgram_t;
+static pointShadowSplitProgram_t	g_pointShadowSplitPrograms[2];
+// Set while one of them is built: hardware compare works, the ordinary
+// receiver proved it, so a failure is the variant's own.
+static bool		g_receiverProgramPointSplit = false;
 // Set while a PBR variant runs its receiver pass over the owned surfaces.
 static const glPBRReceiverUniforms_t *g_activeReceiverPBRUniforms = NULL;
 static void RB_ShadowMapFreePBRPrograms( void );
@@ -2287,6 +2303,14 @@ static idRenderTexture *	g_translucentShadowMapRenderTexture = NULL;
 static idImage *			g_pointShadowMapColorImage = NULL;
 static idImage *			g_pointShadowMapDepthImage = NULL;
 static idRenderTexture *	g_pointShadowMapRenderTexture = NULL;
+// The live casters of the selected resident cube, in a scratch cube of their
+// own (r_shadowMapPointSplit). Selecting any point cube clears it.
+typedef struct {
+	idImage *				depthImage;		// NULL = the selected cube holds every caster
+	int						faceSize;
+	float					cone[4];		// the directions they cover, PointShadowCone_Pack
+} pointShadowMovers_t;
+static pointShadowMovers_t	g_pointShadowMovers;
 // One lazily-allocated scratch cube per power-of-two tier (128..2048) so mixed
 // adaptive point lights compose/render without resizing a shared scratch cube.
 // When adaptive tiers are off, only the active r_shadowMapPointSize tier allocates.
@@ -2429,6 +2453,15 @@ typedef struct {
 	int					pointCacheSlotsUsed;
 	int					pointCacheSlotsTotal;
 	int					pointFacesRendered;
+	// static cubes copied to compose over, cubes left in place beside a
+	// movers cube, and why a light that asked for the split was composed
+	int					pointStaticCubeCopies;
+	int					pointSplitPasses;
+	int					pointSplitMoverFaces;
+	int					pointSplitDeclines[POINT_SHADOW_SPLIT_REASON_COUNT];
+	// cached cubes brought up to date face by face, and the faces left alone
+	int					pointFaceRefreshes;
+	int					pointFacesKept;
 	int					pointHighPrecisionPasses;
 	int					casterCount;
 	int					alphaCasterCount;
@@ -2569,6 +2602,11 @@ typedef struct {
 	idRenderTexture *			renderTexture;
 	std::uint64_t				colorStorageGeneration;
 	std::uint64_t				depthStorageGeneration;
+	// r_shadowMapPointFaceCache: what each face holds, and the signature
+	// without its casters, which every face depends on
+	bool						faceKeysValid;
+	int							faceLightSignature;
+	pointShadowFaceKeys_t		faceKeys;
 } pointShadowMapCacheEntry_t;
 
 // Shared-domain ownership prepares every mapped pass before the first write to
@@ -2670,6 +2708,7 @@ typedef struct {
 	int								signature;
 	projectedShadowMapCacheEntry_t *	projectedEntry;
 	pointShadowMapCacheEntry_t *		pointEntry;
+	int								pointFaceMask;	// faces of pointEntry an update has to render
 } shadowMapSchedule_t;
 
 void RB_ARB2_CreateDrawInteractions( const drawSurf_t *surf );
@@ -3299,7 +3338,8 @@ static void RB_ShadowMapFillTextureBinding( rendererShadowTextureBinding_t &bind
 // contains current, globally complete shadow data.
 static bool RB_ShadowMapActivePointCacheContentReady( void ) {
 	pointShadowMapCacheEntry_t *entry = g_activePointShadowMapCache;
-	if ( entry == NULL || !entry->valid ) {
+	// beside a movers cube the selected one lacks the live casters
+	if ( entry == NULL || !entry->valid || g_pointShadowMovers.depthImage != NULL ) {
 		return false;
 	}
 
@@ -3944,7 +3984,12 @@ static void RB_ShadowMapSelectProjectedScratchResources( void ) {
 	g_shadowMapActiveSlotOriginY = 0;
 }
 
+static void RB_PointShadowMoversClear( void ) {
+	memset( &g_pointShadowMovers, 0, sizeof( g_pointShadowMovers ) );
+}
+
 static void RB_ShadowMapSelectPointScratchResources( const int requestedSize = 0 ) {
+	RB_PointShadowMoversClear();
 	const int targetSize = requestedSize >= 128 ? requestedSize : RB_ShadowMapPointSizeValue();
 	const int tier = RB_ShadowMapPointScratchTierIndex( targetSize );
 	g_pointShadowMapActiveScratchTier = tier;
@@ -3973,7 +4018,7 @@ static int RB_ShadowMapMapNameHash( const viewDef_t *viewDef ) {
 		? idStr::Hash( viewDef->renderWorld->mapName.c_str() ) : 0;
 }
 
-static int RB_ShadowMapBuildPassSignatureForView( const viewLight_t *vLight, const viewDef_t *viewDef, const shadowMapPassKind_t passKind, const bool pointLight, const bool wholeLightOnly = false ) {
+static int RB_ShadowMapBuildPassSignatureForView( const viewLight_t *vLight, const viewDef_t *viewDef, const shadowMapPassKind_t passKind, const bool pointLight, const bool wholeLightOnly = false, const bool withCasters = true ) {
 	int hash = static_cast<int>( 2166136261u );
 	const int cascadeCount = RB_ShadowMapCascadeCountForLight( vLight );
 	const idRenderWorldLocal *renderWorld =
@@ -3987,8 +4032,10 @@ static int RB_ShadowMapBuildPassSignatureForView( const viewLight_t *vLight, con
 	hash = RB_ShadowMapHashInt( hash, pointLight ? 1 : 0 );
 	// Resident depth contains only the static opaque chains. Live caster
 	// counts must not evict it when a character or cutout enters the light.
-	hash = RB_ShadowMapHashInt( hash, vLight != NULL ? vLight->shadowMapStaticCasterCount : 0 );
-	hash = RB_ShadowMapHashInt( hash, vLight != NULL ? vLight->shadowMapCasterSignature : 0 );
+	// Without the casters it names what every face of a point cube depends on
+	// (RB_PointShadowMapDirtyFaces).
+	hash = RB_ShadowMapHashInt( hash, vLight != NULL && withCasters ? vLight->shadowMapStaticCasterCount : 0 );
+	hash = RB_ShadowMapHashInt( hash, vLight != NULL && withCasters ? vLight->shadowMapCasterSignature : 0 );
 	hash = RB_ShadowMapHashInt( hash, vLight != NULL ? vLight->shadowMapIncompleteMapMask : 0 );
 	hash = RB_ShadowMapHashInt( hash, vLight != NULL ? vLight->shadowMapHybridIncompleteMask : 0 );
 	hash = RB_ShadowMapHashInt( hash, vLight != NULL ? vLight->shadowMapPrelightMapMissingMask : 0 );
@@ -4193,6 +4240,7 @@ bool RB_ShadowMapPrepareCacheView( const viewDef_t *viewDef ) {
 	g_pointShadowMapColorImage = NULL;
 	g_pointShadowMapDepthImage = NULL;
 	g_pointShadowMapRenderTexture = NULL;
+	RB_PointShadowMoversClear();
 	memset( &g_projectedShadowMapState, 0, sizeof( g_projectedShadowMapState ) );
 	g_projectedTranslucentShadowPassReady = false;
 	g_pointTranslucentShadowPassReady = false;
@@ -4508,10 +4556,14 @@ static void RB_ShadowMapExpireCaches( void ) {
 		}
 	} else {
 		// When adaptive resolution is off, release any extra scratch tier cubes
-		// so rollback leaves only the single active r_shadowMapPointSize tier.
+		// so rollback leaves only the single active r_shadowMapPointSize tier,
+		// and the split's movers tier while it is on.
 		const int activeTier = RB_ShadowMapPointScratchTierIndex( RB_ShadowMapPointSizeValue() );
+		const int moversTier = r_shadowMapPointSplit.GetBool()
+			? RB_ShadowMapPointScratchTierIndex( PointShadowSplit_MoversSize( RB_ShadowMapPointSizeValue(), r_shadowMapPointSplitTier.GetInteger() ) )
+			: activeTier;
 		for ( int tier = 0; tier < SHADOWMAP_POINT_SCRATCH_TIER_COUNT; tier++ ) {
-			if ( tier == activeTier ) {
+			if ( tier == activeTier || tier == moversTier ) {
 				continue;
 			}
 			if ( g_pointShadowMapScratchRenderTextures[tier] != NULL
@@ -4960,13 +5012,47 @@ static pointShadowMapCacheEntry_t *RB_ShadowMapAllocPointCacheEntry(
 	return oldest;
 }
 
+// The static casters each face of an ownership's map holds.
+static void RB_PointShadowMapFaceKeys( const viewLight_t *vLight,
+		const shadowMapPassKind_t passKind, pointShadowFaceKeys_t &keys ) {
+	keys = vLight->shadowMapFaceKeys[0];
+	if ( passKind == SHADOWMAP_PASS_GLOBAL ) {
+		PointShadowFaceKeys_Combine( keys, vLight->shadowMapFaceKeys[1], keys );
+	}
+}
+
+// The faces of a light's own cube that no longer hold what the light wants. A
+// different light state, size or format, or storage that was made again, leaves
+// none of them.
+static int RB_PointShadowMapDirtyFaces( const pointShadowMapCacheEntry_t *entry,
+		const viewLight_t *vLight, const shadowMapPassKind_t passKind ) {
+	if ( !r_shadowMapPointFaceCache.GetBool() ) {
+		return POINT_SHADOW_ALL_FACES;
+	}
+	const bool usable = entry->faceKeysValid
+		&& RB_ShadowMapPointCacheEntryStorageValid( entry )
+		&& entry->size == RB_ShadowMapPointSizeForLight( vLight )
+		&& entry->highPrecision == RB_PointShadowMapHighPrecisionEnabled()
+		&& entry->depthCompare == RB_PointShadowMapDepthCompareEnabled()
+		&& RB_ShadowMapPointCacheEntryProjectionMatches( entry, vLight )
+		&& entry->faceLightSignature == RB_ShadowMapBuildPassSignatureForView(
+			vLight, backEnd.viewDef, passKind, true, false, false );
+	pointShadowFaceKeys_t wanted;
+	RB_PointShadowMapFaceKeys( vLight, passKind, wanted );
+	return PointShadowFaceKeys_DirtyMask( usable, entry->faceKeys, wanted );
+}
+
 // A miss for a light that still owns a cube means the static scene under it
 // changed: a door moved, a caster came to rest. Render the new depth into that
 // cube instead of taking a second slot for the same light and leaving the
 // obsolete one resident until it expires. An entry some view used this frame
 // is left alone.
+//
+// faceMask names the faces it lacks. The keys and the storage are compared
+// here, while the entry still stands for what is in it.
 static pointShadowMapCacheEntry_t *RB_ShadowMapRecyclePointCacheEntry(
-		const int lightIndex, const shadowMapPassKind_t passKind ) {
+		const viewLight_t *vLight, const shadowMapPassKind_t passKind, int &faceMask ) {
+	const int lightIndex = RB_ShadowMapLightIndex( vLight );
 	const int slotLimit = RB_ShadowMapPointCacheSlotLimit();
 	pointShadowMapCacheEntry_t *newest = NULL;
 	for ( int i = 0; i < slotLimit; i++ ) {
@@ -4980,7 +5066,9 @@ static pointShadowMapCacheEntry_t *RB_ShadowMapRecyclePointCacheEntry(
 			newest = entry;
 		}
 	}
+	faceMask = POINT_SHADOW_ALL_FACES;
 	if ( newest != NULL ) {
+		faceMask = RB_PointShadowMapDirtyFaces( newest, vLight, passKind );
 		newest->valid = false;
 	}
 	return newest;
@@ -4997,6 +5085,7 @@ static void RB_ShadowMapSelectProjectedCacheEntry( projectedShadowMapCacheEntry_
 }
 
 static void RB_ShadowMapSelectPointCacheEntry( pointShadowMapCacheEntry_t *entry ) {
+	RB_PointShadowMoversClear();
 	g_activePointShadowMapCache = entry;
 	if ( entry != NULL ) {
 		g_pointShadowMapColorImage = entry->colorImage;
@@ -5074,6 +5163,7 @@ static shadowMapSchedule_t RB_ShadowMapSchedulePass( const viewLight_t *vLight, 
 	memset( &schedule, 0, sizeof( schedule ) );
 	schedule.action = SHADOWMAP_SCHEDULE_UPDATE;
 	schedule.signature = RB_ShadowMapBuildPassSignature( vLight, passKind, pointLight );
+	schedule.pointFaceMask = POINT_SHADOW_ALL_FACES;
 
 	// Subview policy may prefer complete stencil coverage. Policy 1 accepts
 	// exact cache hits; policy 2 prefers stencil even when a cached map exists.
@@ -5147,7 +5237,7 @@ static shadowMapSchedule_t RB_ShadowMapSchedulePass( const viewLight_t *vLight, 
 
 	if ( schedule.cacheable ) {
 		if ( pointLight ) {
-			schedule.pointEntry = RB_ShadowMapRecyclePointCacheEntry( lightIndex, passKind );
+			schedule.pointEntry = RB_ShadowMapRecyclePointCacheEntry( vLight, passKind, schedule.pointFaceMask );
 			if ( schedule.pointEntry == NULL ) {
 				schedule.pointEntry = RB_ShadowMapAllocPointCacheEntry( true, RB_ShadowMapPointSizeForLight( vLight ) );
 			}
@@ -5206,6 +5296,12 @@ static void RB_ShadowMapCompleteCacheUpdate( const shadowMapSchedule_t &schedule
 			? entry->colorImage->GetStorageGeneration() : 0;
 		entry->depthStorageGeneration = entry->depthImage != NULL
 			? entry->depthImage->GetStorageGeneration() : 0;
+		entry->faceKeysValid = r_shadowMapPointFaceCache.GetBool();
+		if ( entry->faceKeysValid ) {
+			entry->faceLightSignature = RB_ShadowMapBuildPassSignatureForView(
+				vLight, backEnd.viewDef, passKind, true, false, false );
+			RB_PointShadowMapFaceKeys( vLight, passKind, entry->faceKeys );
+		}
 	} else {
 		projectedShadowMapCacheEntry_t *entry = schedule.projectedEntry;
 		if ( entry == NULL ) {
@@ -5805,6 +5901,7 @@ static void RB_ShadowMapResetProgramStateNoGL( void ) {
 	memset( &g_translucentShadowCasterProgram, 0, sizeof( g_translucentShadowCasterProgram ) );
 	RB_MaterialInteractionResetProgramState();
 	memset( &g_pointShadowMapProgram, 0, sizeof( g_pointShadowMapProgram ) );
+	memset( g_pointShadowSplitPrograms, 0, sizeof( g_pointShadowSplitPrograms ) );
 	memset( &g_pointShadowCasterProgram, 0, sizeof( g_pointShadowCasterProgram ) );
 	memset( &g_pointTranslucentShadowCasterProgram, 0, sizeof( g_pointTranslucentShadowCasterProgram ) );
 	memset( &g_shadowDebugOverlayProgram, 0, sizeof( g_shadowDebugOverlayProgram ) );
@@ -5867,6 +5964,7 @@ void RB_ShutdownShadowMapResources( void ) {
 	g_pointShadowMapColorImage = NULL;
 	g_pointShadowMapDepthImage = NULL;
 	g_pointShadowMapRenderTexture = NULL;
+	RB_PointShadowMoversClear();
 	memset( g_pointShadowMapScratchColorImages, 0, sizeof( g_pointShadowMapScratchColorImages ) );
 	memset( g_pointShadowMapScratchDepthImages, 0, sizeof( g_pointShadowMapScratchDepthImages ) );
 	memset( g_pointShadowMapScratchRenderTextures, 0, sizeof( g_pointShadowMapScratchRenderTextures ) );
@@ -6761,7 +6859,7 @@ static const char *programBaseName = "glprogs/shadow_point_interaction";
 			glDeleteObjectARB( programObject );
 			g_pointShadowMapProgram.programGeneration = tr.videoRestartCount;
 			g_pointShadowMapProgram.programValid = false;
-			if ( depthCompareMode ) {
+			if ( depthCompareMode && !g_receiverProgramPointSplit ) {
 				common->Warning( "Point shadow-map depth compare GLSL failed; falling back to color-depth cubemap for this video generation" );
 				RB_PointShadowMapDisableDepthCompareForGeneration();
 				return RB_PointShadowMapLoadProgram();
@@ -6789,7 +6887,7 @@ static const char *programBaseName = "glprogs/shadow_point_interaction";
 			glDeleteObjectARB( programObject );
 			g_pointShadowMapProgram.programGeneration = tr.videoRestartCount;
 			g_pointShadowMapProgram.programValid = false;
-			if ( depthCompareMode ) {
+			if ( depthCompareMode && !g_receiverProgramPointSplit ) {
 				common->Warning( "Point shadow-map depth compare GLSL link failed; falling back to color-depth cubemap for this video generation" );
 				RB_PointShadowMapDisableDepthCompareForGeneration();
 				return RB_PointShadowMapLoadProgram();
@@ -6857,6 +6955,9 @@ static const char *programBaseName = "glprogs/shadow_point_interaction";
 	g_pointShadowMapProgram.diffuseMap = glGetUniformLocationARB( programObject, "uDiffuseMap" );
 	g_pointShadowMapProgram.specularMap = glGetUniformLocationARB( programObject, "uSpecularMap" );
 	g_pointShadowMapProgram.pointShadowMap = glGetUniformLocationARB( programObject, "uPointShadowMap" );
+	g_pointShadowMapProgram.pointShadowMoversMap = glGetUniformLocationARB( programObject, "uPointShadowMoversMap" );
+	g_pointShadowMapProgram.pointShadowMoversCone = glGetUniformLocationARB( programObject, "uPointShadowMoversCone" );
+	g_pointShadowMapProgram.pointShadowMoversParams = glGetUniformLocationARB( programObject, "uPointShadowMoversParams" );
 	g_pointShadowMapProgram.translucentShadowMap[0] = glGetUniformLocationARB( programObject, "uPointTranslucentShadowMapR" );
 	g_pointShadowMapProgram.translucentShadowMap[1] = glGetUniformLocationARB( programObject, "uPointTranslucentShadowMapG" );
 	g_pointShadowMapProgram.translucentShadowMap[2] = glGetUniformLocationARB( programObject, "uPointTranslucentShadowMapB" );
@@ -7806,6 +7907,7 @@ static void RB_PointShadowMapSyncColorCubes( void ) {
 		g_pointShadowMapColorImage = NULL;
 		g_pointShadowMapDepthImage = NULL;
 		g_pointShadowMapRenderTexture = NULL;
+		RB_PointShadowMoversClear();
 		g_shadowMapGlobalPassMapped = SHADOWMAP_GLOBAL_MAPPED_NONE;
 		g_shadowMapLocalPassMapped = SHADOWMAP_GLOBAL_MAPPED_NONE;
 	}
@@ -8103,6 +8205,26 @@ static void RB_ShadowMapStatsReport( void ) {
 		// 0 = point cubes are depth only
 		RB_PointShadowMapColorCubeNeeded() ? 1 : 0,
 		RB_ShadowMapResidentBytes() / ( 1024.0 * 1024.0 ) );
+	if ( r_shadowMapPointSplit.GetBool() || r_shadowMapPointFaceCache.GetBool() ) {
+		idStr declines;
+		for ( int i = POINT_SHADOW_SPLIT_DISABLED; i < POINT_SHADOW_SPLIT_REASON_COUNT; i++ ) {
+			if ( g_shadowMapStats.pointSplitDeclines[i] > 0 ) {
+				declines += va( "%s%s:%d", declines.Length() > 0 ? "," : "", PointShadowSplit_ReasonName( i ),
+					g_shadowMapStats.pointSplitDeclines[i] );
+			}
+		}
+		common->Printf( "SM point cubes: split=%d tier=%d faceCache=%d splitPasses=%d moverFaces=%d staticCopies=%d declined=%s faceRefreshes=%d facesRendered=%d facesKept=%d\n",
+			r_shadowMapPointSplit.GetBool() ? 1 : 0,
+			r_shadowMapPointSplitTier.GetInteger(),
+			r_shadowMapPointFaceCache.GetBool() ? 1 : 0,
+			g_shadowMapStats.pointSplitPasses,
+			g_shadowMapStats.pointSplitMoverFaces,
+			g_shadowMapStats.pointStaticCubeCopies,
+			declines.Length() > 0 ? declines.c_str() : "none",
+			g_shadowMapStats.pointFaceRefreshes,
+			g_shadowMapStats.pointFacesRendered,
+			g_shadowMapStats.pointFacesKept );
+	}
 	if ( R_ShadowMapAdaptiveActive() || r_shadowMapDistanceFade.GetFloat() > 0.0f ) {
 		const shadowMapAdaptiveViewStats_t adaptiveStats = R_ShadowMapAdaptiveGetViewStats();
 		common->Printf(
@@ -9638,7 +9760,8 @@ typedef enum {
 	SHADOWMAP_RENDER_FULL = 0,
 	SHADOWMAP_RENDER_STATIC_ONLY,
 	SHADOWMAP_RENDER_COMPOSE_DYNAMIC,
-	SHADOWMAP_RENDER_LAYER_ON_LOCAL
+	SHADOWMAP_RENDER_LAYER_ON_LOCAL,
+	SHADOWMAP_RENDER_MOVERS_ONLY	// point cubes: the live chains alone, into a cleared cube
 } shadowMapRenderMode_t;
 
 // Tracks whether g_shadowMapScratchRenderTexture still holds the valid LOCAL
@@ -10018,9 +10141,14 @@ static void RB_PointShadowMapCopyCube( idRenderTexture *from, idRenderTexture *t
 // chains; the copy and the cache share one projection because the cache
 // signature, which the hit required, holds the light's origin, far distance
 // and face size.
+//
+// faceMask names the faces of a resident cube to render again. The others are
+// neither attached nor cleared, so a partial mask goes face by face.
 static bool RB_RenderPointShadowMap( const drawSurf_t *primaryCasters, const drawSurf_t *secondaryCasters, const drawSurf_t *tertiaryCasters, const drawSurf_t *quaternaryCasters,
-	const shadowMapRenderMode_t renderMode = SHADOWMAP_RENDER_FULL, const pointShadowMapCacheEntry_t *composeFrom = NULL, const int forcedFaceSize = 0 ) {
+	const shadowMapRenderMode_t renderMode = SHADOWMAP_RENDER_FULL, const pointShadowMapCacheEntry_t *composeFrom = NULL, const int forcedFaceSize = 0,
+	const int faceMask = POINT_SHADOW_ALL_FACES ) {
 	const bool composeMode = renderMode == SHADOWMAP_RENDER_COMPOSE_DYNAMIC;
+	const bool moversMode = renderMode == SHADOWMAP_RENDER_MOVERS_ONLY;
 	const int requestedFaceSize = ( composeMode && composeFrom != NULL )
 		? composeFrom->size
 		: ( forcedFaceSize >= 128 ? forcedFaceSize : RB_ShadowMapPointSizeForLight( backEnd.vLight ) );
@@ -10028,8 +10156,17 @@ static bool RB_RenderPointShadowMap( const drawSurf_t *primaryCasters, const dra
 		return false;
 	}
 
-	const bool drawStaticChains = renderMode != SHADOWMAP_RENDER_COMPOSE_DYNAMIC;
+	const bool drawStaticChains = !composeMode && !moversMode;
 	const bool drawDynamicChains = renderMode != SHADOWMAP_RENDER_STATIC_ONLY;
+	if ( faceMask != POINT_SHADOW_ALL_FACES ) {
+		const int faceCount = PointShadowFaceMask_Count( faceMask );
+		g_shadowMapStats.pointFaceRefreshes++;
+		g_shadowMapStats.pointFacesKept += POINT_SHADOW_CUBE_FACES - faceCount;
+		if ( faceCount == 0 ) {
+			// the change is outside this ownership's map
+			return true;
+		}
+	}
 	if ( composeMode ) {
 		if ( composeFrom == NULL || !RB_ShadowMapPointComposeAvailable()
 				|| !RB_ShadowMapPointCacheEntryStorageValid( composeFrom )
@@ -10054,13 +10191,16 @@ static bool RB_RenderPointShadowMap( const drawSurf_t *primaryCasters, const dra
 	RB_PointShadowMapBuildProjectionMatrix( nearClip, farClip, projectionMatrix );
 	if ( composeMode ) {
 		g_shadowMapStats.composePasses++;
+		g_shadowMapStats.pointStaticCubeCopies++;
+	} else if ( moversMode ) {
+		g_shadowMapStats.pointSplitMoverFaces += POINT_SHADOW_CUBE_FACES;
 	} else {
 		// a compose is not an update: the budget counts static renders
 		g_shadowMapStats.shadowMapUpdates++;
 		if ( backEnd.viewDef != NULL && backEnd.viewDef->isSubview ) {
 			g_shadowMapSubviewUpdates++;
 		}
-		g_shadowMapStats.pointFacesRendered += 6;
+		g_shadowMapStats.pointFacesRendered += PointShadowFaceMask_Count( faceMask );
 		if ( RB_PointShadowMapHighPrecisionEnabled() ) {
 			g_shadowMapStats.pointHighPrecisionPasses++;
 		}
@@ -10084,6 +10224,7 @@ static bool RB_RenderPointShadowMap( const drawSurf_t *primaryCasters, const dra
 	// One layered bind serves all six faces (and a compose copies the cached
 	// cube in one call per image), instead of a render-target switch per face.
 	bool layered = g_pointShadowCasterProgram.layered && g_pointShadowCasterProgram.pointShadowLayer >= 0
+		&& faceMask == POINT_SHADOW_ALL_FACES
 		&& ( !composeMode || RB_PointShadowMapCanCopyCube( composeFrom->renderTexture, g_pointShadowMapRenderTexture ) );
 
 	// probe framebuffer completeness before touching pass state: an
@@ -10091,7 +10232,11 @@ static bool RB_RenderPointShadowMap( const drawSurf_t *primaryCasters, const dra
 	// fallback instead of FatalError'ing the whole session
 	if ( !layered || !g_pointShadowMapRenderTexture->MakeCurrentLayered() ) {
 		layered = false;
-		g_pointShadowMapRenderTexture->MakeCurrent( 0 );
+		int firstFace = 0;
+		while ( firstFace < 5 && ( faceMask & ( 1 << firstFace ) ) == 0 ) {
+			firstFace++;
+		}
+		g_pointShadowMapRenderTexture->MakeCurrent( firstFace );
 	}
 	if ( g_pointShadowMapRenderTexture->IsKnownIncomplete() ) {
 		if ( g_pointShadowMapRenderTexture->GetNumColorImages() == 0 ) {
@@ -10173,6 +10318,9 @@ static bool RB_RenderPointShadowMap( const drawSurf_t *primaryCasters, const dra
 		}
 	}
 	for ( int cubeFace = 0; cubeFace < 6; cubeFace++ ) {
+		if ( ( faceMask & ( 1 << cubeFace ) ) == 0 ) {
+			continue;
+		}
 		float lightModelViewMatrix[16];
 		RB_PointShadowMapBuildModelViewMatrix( backEnd.vLight->globalLightOrigin, cubeFace, lightModelViewMatrix );
 
@@ -10618,6 +10766,7 @@ struct modernShadowMapBatchState_t {
 	idImage *						savedPointDepth;
 	idRenderTexture *				savedProjectedTarget;
 	idRenderTexture *				savedPointTarget;
+	pointShadowMovers_t				savedPointMovers;
 	int								savedOriginX;
 	int								savedOriginY;
 	shadowMapProjectedLightState_t	savedProjection;
@@ -10644,6 +10793,7 @@ static void RB_ModernShadowMapBatchMaterialize( const viewDef_t *view ) {
 	b.savedPointDepth = g_pointShadowMapDepthImage;
 	b.savedProjectedTarget = g_shadowMapRenderTexture;
 	b.savedPointTarget = g_pointShadowMapRenderTexture;
+	b.savedPointMovers = g_pointShadowMovers;
 	b.savedOriginX = g_shadowMapActiveSlotOriginX;
 	b.savedOriginY = g_shadowMapActiveSlotOriginY;
 	b.savedProjection = g_projectedShadowMapState;
@@ -10712,6 +10862,7 @@ bool RB_ModernShadowMapBatchEnd() {
 	g_pointShadowMapDepthImage = b.savedPointDepth;
 	g_shadowMapRenderTexture = b.savedProjectedTarget;
 	g_pointShadowMapRenderTexture = b.savedPointTarget;
+	g_pointShadowMovers = b.savedPointMovers;
 	g_shadowMapActiveSlotOriginX = b.savedOriginX;
 	g_shadowMapActiveSlotOriginY = b.savedOriginY;
 	g_projectedShadowMapState = b.savedProjection;
@@ -13261,6 +13412,11 @@ static void RB_ShadowMapFreePBRPrograms( void ) {
 	g_pointShadowMapProgram = g_pointShadowMapPBRProgram;
 	RB_PointShadowMapFreeProgram();
 	g_pointShadowMapPBRProgram = g_pointShadowMapProgram;
+	for ( int i = 0; i < 2; i++ ) {
+		g_pointShadowMapProgram = g_pointShadowSplitPrograms[i].program;
+		RB_PointShadowMapFreeProgram();
+		memset( &g_pointShadowSplitPrograms[i], 0, sizeof( g_pointShadowSplitPrograms[i] ) );
+	}
 	g_pointShadowMapProgram = pointClassic;
 	g_shadowMapPBRAttempt = g_pointShadowMapPBRAttempt = -1;
 }
@@ -13309,6 +13465,77 @@ static bool RB_ShadowMapLoadPBRVariant( bool point ) {
 	attemptParallax = parallax;
 	return valid;
 }
+
+// The receiver that reads a resident static cube and a movers cube together,
+// built through the same loader as the PBR variants. Hardware compare only.
+static bool RB_PointShadowMapLoadSplitVariant( const bool pbr ) {
+	pointShadowSplitProgram_t &split = g_pointShadowSplitPrograms[ pbr ? 1 : 0 ];
+	const bool parallax = pbr && RB_GLPBR_ParallaxCompiled();
+	if ( split.attempted && split.attemptGeneration == tr.videoRestartCount && split.attemptParallax == parallax ) {
+		return split.program.programValid;
+	}
+	idStr defines = "#define OPENQ4_POINT_SHADOW_SPLIT 1\n";
+	if ( pbr ) {
+		defines += RB_GLPBR_ReceiverDefines( false );
+		g_receiverProgramVertexLibrary = RB_GLPBR_VertexLibrary();
+		g_receiverProgramFragmentLibrary = RB_GLPBR_FragmentLibrary();
+	}
+	g_receiverProgramDefines = defines.c_str();
+	g_receiverProgramPointSplit = true;
+	const pointShadowMapProgram_t classic = g_pointShadowMapProgram;
+	g_pointShadowMapProgram = split.program;
+	RB_PointShadowMapFreeProgram();
+	const bool loaded = RB_PointShadowMapLoadProgram();
+	split.program = g_pointShadowMapProgram;
+	g_pointShadowMapProgram = classic;
+	g_receiverProgramPointSplit = false;
+	g_receiverProgramDefines = NULL;
+	g_receiverProgramVertexLibrary = NULL;
+	g_receiverProgramFragmentLibrary = NULL;
+	split.program.programValid = loaded && split.program.pointShadowMoversMap >= 0
+		&& split.program.pointShadowMoversCone >= 0 && split.program.pointShadowMoversParams >= 0;
+	split.attempted = true;
+	split.attemptGeneration = tr.videoRestartCount;
+	split.attemptParallax = parallax;
+	if ( !split.program.programValid ) {
+		common->Warning( "The split point shadow receiver%s is unavailable; moving casters are composed over a copy of the static cube", pbr ? " for native PBR" : "" );
+		return false;
+	}
+	if ( pbr ) {
+		RB_GLPBR_LookupReceiverUniforms( split.program.programObject, split.pbrUniforms );
+	}
+	return true;
+}
+
+// Puts the split receiver in place of the ordinary one, classic or PBR, for
+// the length of a receiver chain while the selected cube has a movers cube.
+class idPointShadowSplitReceiverScope {
+public:
+	idPointShadowSplitReceiverScope() : split( NULL ), saved(), savedPBRUniforms( g_activeReceiverPBRUniforms ) {
+		if ( g_pointShadowMovers.depthImage == NULL ) {
+			return;
+		}
+		split = &g_pointShadowSplitPrograms[ savedPBRUniforms != NULL ? 1 : 0 ];
+		saved = g_pointShadowMapProgram;
+		g_pointShadowMapProgram = split->program;
+		if ( savedPBRUniforms != NULL ) {
+			g_activeReceiverPBRUniforms = &split->pbrUniforms;
+		}
+	}
+	~idPointShadowSplitReceiverScope() {
+		if ( split != NULL ) {
+			split->program = g_pointShadowMapProgram;
+			g_pointShadowMapProgram = saved;
+			g_activeReceiverPBRUniforms = savedPBRUniforms;
+		}
+	}
+	idPointShadowSplitReceiverScope( const idPointShadowSplitReceiverScope & ) = delete;
+	idPointShadowSplitReceiverScope &operator=( const idPointShadowSplitReceiverScope & ) = delete;
+private:
+	pointShadowSplitProgram_t *		split;
+	pointShadowMapProgram_t			saved;
+	const glPBRReceiverUniforms_t *	savedPBRUniforms;
+};
 
 static void RB_GLSLShadowMap_DrawPBRReceivers( const drawSurf_t *surf, bool point ) {
 	if ( r_pbrDebug.GetInteger() != 0 || !RB_GLPBR_ChainHasOwned( surf ) || !RB_ShadowMapLoadPBRVariant( point ) ) {
@@ -13657,6 +13884,7 @@ static bool RB_GLSLShadowMap_CreateDrawInteractions( const drawSurf_t *surf ) {
 }
 
 static bool RB_GLSLPointShadowMap_CreateDrawInteractions( const drawSurf_t *surf ) {
+	const idPointShadowSplitReceiverScope splitReceiver;
 	if ( surf == NULL || !RB_PointShadowMapLoadProgram() ) {
 		return false;
 	}
@@ -13803,6 +14031,20 @@ static bool RB_GLSLPointShadowMap_CreateDrawInteractions( const drawSurf_t *surf
 		RB_ShadowMapBindMomentTexture( 6 + i, GL_TEXTURE_CUBE_MAP,
 			RB_PointTranslucentShadowEnabled() ? g_pointTranslucentShadowMomentImages[i] : NULL );
 	}
+	if ( g_pointShadowMovers.depthImage != NULL ) {
+		// no light with a movers cube has moments, so unit 6 is free
+		const int moversSize = g_pointShadowMovers.faceSize;
+		const pointShadowSplitReceiver_t movers = PointShadowSplit_Receiver(
+			R_ShadowMapPointReceiverSettings( pointFarDistance, moversSize ).texelBiasScale,
+			pointFaceSize, moversSize );
+		const float moversParams[4] = { movers.texelScale, movers.texelBias, movers.ownKernel ? 1.0f : 0.0f, 0.0f };
+		glUniform1iARB( g_pointShadowMapProgram.pointShadowMoversMap, 6 );
+		glUniform4fvARB( g_pointShadowMapProgram.pointShadowMoversCone, 1, g_pointShadowMovers.cone );
+		glUniform4fvARB( g_pointShadowMapProgram.pointShadowMoversParams, 1, moversParams );
+		GL_SelectTextureNoClient( 6 );
+		g_pointShadowMovers.depthImage->Bind();
+		RB_ShadowMapSetDepthSamplingState( g_pointShadowMovers.depthImage, GL_TEXTURE_CUBE_MAP, true, GL_LINEAR, true );
+	}
 	RB_ShadowMapBindBlueNoise( g_pointShadowMapProgram.shadowBlueNoiseMap,
 		g_pointShadowMapProgram.shadowBlueNoiseParams, backEnd.viewDef );
 	const bool contactShadowsActive = RB_BindInteractionEffectsPass( g_pointShadowMapProgram.fx );
@@ -13928,6 +14170,12 @@ static bool RB_GLSLPointShadowMap_CreateDrawInteractions( const drawSurf_t *surf
 
 	for ( int i = 0; i < 3; i++ ) {
 		RB_ShadowMapBindMomentTexture( 6 + i, GL_TEXTURE_CUBE_MAP, NULL );
+	}
+	if ( g_pointShadowMovers.depthImage != NULL ) {
+		// comparison-enabled as the static cube on unit 5 below
+		GL_SelectTextureNoClient( 6 );
+		glBindTexture( GL_TEXTURE_CUBE_MAP, 0 );
+		backEnd.glState.tmu[6].currentCubeMap = -1;
 	}
 	RB_ShadowMapUnbindBlueNoise();
 	RB_UnbindInteractionEffectsPass();
@@ -14554,6 +14802,72 @@ static bool RB_ShadowMapPrepareMappedReceiverStencil(
 	return true;
 }
 
+// Why this light's live casters have to go over a copy of its static cube.
+// Whatever reads the light's shadow besides its own receivers reads one cube,
+// and that cube must hold every caster.
+static pointShadowSplitReason_t RB_PointShadowMapSplitReason( const viewLight_t *vLight, const drawSurf_t *interactions ) {
+	if ( !r_shadowMapPointSplit.GetBool() ) {
+		return POINT_SHADOW_SPLIT_DISABLED;
+	}
+	if ( RB_ShadowMapDebugMode() != SHADOWMAP_DEBUGMODE_OFF || r_shadowMapDebugOverlay.GetBool() ) {
+		return POINT_SHADOW_SPLIT_DEBUG_VIEW;
+	}
+	if ( !RB_PointShadowMapDepthCompareEnabled() ) {
+		return POINT_SHADOW_SPLIT_COMPARE;
+	}
+	if ( R_Volumetric_Requested() && !vLight->isEmissiveFillLight ) {
+		return POINT_SHADOW_SPLIT_VOLUMETRIC;
+	}
+	if ( vLight->globalTranslucentShadowMapCasters != NULL || vLight->localTranslucentShadowMapCasters != NULL ) {
+		return POINT_SHADOW_SPLIT_TRANSLUCENT;
+	}
+	if ( !RB_PointShadowMapLoadSplitVariant( false )
+			|| ( RB_GLPBR_ChainHasOwned( interactions ) && !RB_PointShadowMapLoadSplitVariant( true ) ) ) {
+		return POINT_SHADOW_SPLIT_PROGRAM;
+	}
+	return POINT_SHADOW_SPLIT_OK;
+}
+
+/*
+=============
+RB_ShadowMapDrawPointMovers
+
+Adds this view's live casters to a light whose static cube is resident: into a
+movers cube that receivers sample beside it (r_shadowMapPointSplit), or over a
+scratch copy of it. Leaves the cube or cubes to sample selected.
+=============
+*/
+static bool RB_ShadowMapDrawPointMovers( const viewLight_t *vLight, pointShadowMapCacheEntry_t *entry,
+		const drawSurf_t *primaryCasters, const drawSurf_t *secondaryCasters,
+		const drawSurf_t *tertiaryCasters, const drawSurf_t *quaternaryCasters, const drawSurf_t *interactions ) {
+	pointShadowSplitReason_t reason = RB_PointShadowMapSplitReason( vLight, interactions );
+	if ( reason == POINT_SHADOW_SPLIT_OK ) {
+		const int moversSize = PointShadowSplit_MoversSize( entry->size, r_shadowMapPointSplitTier.GetInteger() );
+		RB_ShadowMapSelectPointScratchResources( moversSize );
+		if ( RB_RenderPointShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters,
+				SHADOWMAP_RENDER_MOVERS_ONLY, NULL, moversSize ) ) {
+			pointShadowMovers_t movers;
+			movers.depthImage = g_pointShadowMapDepthImage;
+			movers.faceSize = moversSize;
+			pointShadowCone_t cone;
+			PointShadowCone_Clear( cone );
+			R_ShadowMapAddCastersToCone( vLight, tertiaryCasters, cone );
+			R_ShadowMapAddCastersToCone( vLight, quaternaryCasters, cone );
+			PointShadowCone_Pack( cone, PointShadowSplit_FilterReach(
+				r_shadowMapPointFilterRadius.GetFloat(), 2.0f / moversSize ), movers.cone );
+			RB_ShadowMapSelectPointCacheEntry( entry );
+			g_pointShadowMovers = movers;
+			g_shadowMapStats.pointSplitPasses++;
+			return true;
+		}
+		reason = POINT_SHADOW_SPLIT_RESOURCES;
+	}
+	g_shadowMapStats.pointSplitDeclines[reason]++;
+	RB_ShadowMapSelectPointScratchResources( entry->size );
+	return RB_RenderPointShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters,
+		SHADOWMAP_RENDER_COMPOSE_DYNAMIC, entry );
+}
+
 static void RB_ShadowMapRunPass( const viewLight_t *vLight, shadowMapPassKind_t passKind, bool pointLight, const drawSurf_t *primaryCasters, const drawSurf_t *secondaryCasters, const drawSurf_t *tertiaryCasters, const drawSurf_t *quaternaryCasters, const drawSurf_t *primaryShadowSurfs, const drawSurf_t *secondaryShadowSurfs, const drawSurf_t *interactions, const bool deferReceiverDraw = false ) {
 	if ( interactions == NULL ) {
 		return;
@@ -14681,9 +14995,8 @@ static void RB_ShadowMapRunPass( const viewLight_t *vLight, shadowMapPassKind_t 
 			RB_ShadowMapBeginTimedPhase( composeTimer, vLight, passKind, SHADOWMAP_TIMING_MAP_RENDER );
 			bool composeOk;
 			if ( pointLight ) {
-				RB_ShadowMapSelectPointScratchResources( schedule.pointEntry != NULL ? schedule.pointEntry->size : RB_ShadowMapPointSizeForLight( vLight ) );
-				composeOk = RB_RenderPointShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters,
-					SHADOWMAP_RENDER_COMPOSE_DYNAMIC, schedule.pointEntry );
+				composeOk = RB_ShadowMapDrawPointMovers( vLight, schedule.pointEntry,
+					primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters, interactions );
 			} else {
 				RB_ShadowMapSelectProjectedScratchResources();
 				composeOk = RB_RenderShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters,
@@ -14827,7 +15140,8 @@ static void RB_ShadowMapRunPass( const viewLight_t *vLight, shadowMapPassKind_t 
 		}
 	} else {
 		renderOk = pointLight
-			? RB_RenderPointShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters, freshRenderMode )
+			? RB_RenderPointShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters, freshRenderMode, NULL, 0,
+				schedule.cacheable ? schedule.pointFaceMask : POINT_SHADOW_ALL_FACES )
 			: RB_RenderShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters, freshRenderMode );
 	}
 	g_shadowMapWholeLightPassKind = -1;
@@ -14838,9 +15152,8 @@ static void RB_ShadowMapRunPass( const viewLight_t *vLight, shadowMapPassKind_t 
 		shadowMapTimedPhase_t composeTimer;
 		RB_ShadowMapBeginTimedPhase( composeTimer, vLight, passKind, SHADOWMAP_TIMING_MAP_RENDER );
 		if ( pointLight ) {
-			RB_ShadowMapSelectPointScratchResources( schedule.pointEntry != NULL ? schedule.pointEntry->size : RB_ShadowMapPointSizeForLight( vLight ) );
-			renderOk = RB_RenderPointShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters,
-				SHADOWMAP_RENDER_COMPOSE_DYNAMIC, schedule.pointEntry );
+			renderOk = RB_ShadowMapDrawPointMovers( vLight, schedule.pointEntry,
+				primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters, interactions );
 		} else {
 			RB_ShadowMapSelectProjectedScratchResources();
 			renderOk = RB_RenderShadowMap( primaryCasters, secondaryCasters, tertiaryCasters, quaternaryCasters,
@@ -16001,6 +16314,7 @@ static void RB_SharedWorldInteractionGLAbortMapTransaction(
 static void RB_SharedWorldInteractionGLActivateMapResource(
 		const rbSharedWorldInteractionGLPreparedMapPass_t &preparedPass ) {
 	if ( preparedPass.pointLight ) {
+		RB_PointShadowMoversClear();
 		g_activePointShadowMapCache = preparedPass.pointEntry;
 		g_pointShadowMapColorImage = preparedPass.pointColorImage;
 		g_pointShadowMapDepthImage = preparedPass.pointDepthImage;
@@ -16386,6 +16700,8 @@ static void RB_SharedWorldInteractionGLCompleteSealedCacheUpdate(
 			? entry->colorImage->GetStorageGeneration() : 0;
 		entry->depthStorageGeneration = entry->depthImage != NULL
 			? entry->depthImage->GetStorageGeneration() : 0;
+		// the sealed casters are not keyed by face
+		entry->faceKeysValid = false;
 		return;
 	}
 	projectedShadowMapCacheEntry_t *entry = schedule.projectedEntry;
