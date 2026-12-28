@@ -269,7 +269,8 @@ them off again restores the classic picture exactly.
 | `r_pbrSidecarMaps 1` | Looks for extra texture maps beside each diffuse map and uses the ones it finds. |
 
 Either works alone. With only `r_pbrSidecarMaps`, a material changes only if it
-has such a map.
+has such a map. Expect some rooms to look brighter, since light that skims a
+wall counts for more than it does in the classic picture.
 
 **What never changes.** A material with its own `pbr` block always keeps it.
 Screens and other GUIs, custom shader programs, skies, glass and other

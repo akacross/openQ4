@@ -71,8 +71,9 @@ only ever see the ORM layout.
 
 **Pure servers.** The lookup goes through the file system, which on a pure
 server answers only from packs on the server's list, for sidecars and the rules
-file alike. Entering or leaving that state (`locked` in the status line) drops
-the cache, so an answer from one state never serves the other. The two switches
+file alike. Entering or leaving that state (`locked` in the status line: the
+pure list has a pak on it, or `fs_restrict` is set) drops the cache, so an
+answer from one state never serves the other. The two switches
 are the player's own display setting and are not restricted by the server: they
 change shading, not visibility.
 
@@ -116,6 +117,12 @@ metal is painted, scuffed or grimy and its diffuse maps already carry that, so
 metalness stays partial except for bare parts: the painted share keeps its
 diffuse light.
 
+Rooms become somewhat brighter. The kernel works in linear light, where a wall
+that light skims keeps more of it than Quake 4's own product of display values
+does. The mean of the qualified views moves by between -3% and +59%, most where
+a baked light grid covers large walls; no lit surface turns black and the share
+of clipped pixels stays within 0.12 points.
+
 ## Where it does not apply
 
 | Path | What happens |
@@ -140,3 +147,7 @@ show` explains one material.
   files, the built-in table, the shading terms' limits.
 - `tools/tests/renderer_auto_pbr.py`: the live qualification on both backends.
   Its cases are `off`, `scenes`, `sidecars`, `reload`, `rules` and `pure`.
+  `off` compares bytes with an unmodified build (`--baseline-binary`) with
+  effects switched off, since they are rate-limited by the wall clock and one
+  build does not draw them alike twice. A few views still have a thin edge that
+  falls either way; there both builds run again until they share a picture.
