@@ -123,6 +123,15 @@ only ray tracing needs are resolved in `RayTracingScene.cpp`.
 | OpenGL surfaces with an authored light program or packed GPU-posed MD5R geometry | Yes | Keep the authored image |
 | OpenGL ES, and Apple's OpenGL 2.1 | Declined by name; the light keeps its own image | Same |
 
+The OpenGL modern executor looks a point light's profile up in programs of its own.
+They are built behind the loading screen of a level with such a light, or for the first
+frame that shows one that a script adds later. A driver may take most of a minute over
+them once; the program cache keeps them after that. Every frame without such a light
+draws with the ordinary programs. The lookup is not a branch of those, so stock lights compile from the text they always
+had and pay nothing for it. A classic
+surface under several lights is drawn in a single pass over the lights with planes;
+a point light with a profile goes to the accumulator beside it.
+
 ## Cache, memory and rules
 
 - Files are read through the game's file system only. Under a pure server's lock or
@@ -146,7 +155,8 @@ only ray tracing needs are resolved in `RayTracingScene.cpp`.
 | `light_profile_reference.py --native <test>` | Baked images against an independent Python implementation, for each symmetry |
 | `light_profile_contract.py` | Lookup copies, light flags, the one reader and the cache limits |
 | `rendererLightProfileSelfTest` | The material keyword, in the running engine |
-| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, clustered, ray traced, PBR, mirror, haze, side by side stereo, restarts, reloads, map changes, restricted files and the editor's wireframe |
+| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, clustered, ray traced, PBR, mirror, haze, side by side stereo, restarts, reloads, map changes, restricted files, a client of a real pure server and the editor's wireframe |
+| `renderer_light_profiles.py --stock` | Stock maps against a runtime built without the feature: every picture, in each lighting path and after switching the feature off live, must be one the older runtime draws, bit for bit |
 
 The rooms leave two things out. A physically based wall is held to the correlation
 with its prediction rather than to every pixel, because the prediction has no

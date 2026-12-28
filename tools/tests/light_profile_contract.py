@@ -87,6 +87,19 @@ def main() -> None:
         return int(a) << int(b)
     assert cpp_flag and glsl_flag and value(cpp_flag.group(1)) == value(glsl_flag.group(1)), "the clustered light flag differs"
 
+    # The modern OpenGL path keeps the lookup out of the programs that draw every
+    # other light, so that those do not depend on it on any driver.
+    library = read(RENDERER / "ModernGLShaderLibrary.cpp").replace("\r\n", "\n")
+    ordinary, variants = re.subn(r"\n\tif \( lightProfiles \) \{\n.*?\n\t\}\n", "\n", library, flags=re.S)
+    if variants != 3 or "LIGHT_FLAG_BY_DIRECTION" in ordinary or "0.15915494309" in ordinary:
+        raise AssertionError("ModernGLShaderLibrary.cpp: ordinary programs carry the light profile lookup")
+    classic = read(RENDERER / "ModernClassicLightingGLSL.h").replace("\r\n", "\n")
+    ordinary, variants = re.subn(r'modernClassicLightingByDirection = R"GLSL\(.*?\)GLSL"', "", classic, flags=re.S)
+    if variants != 1 or "0.15915494309" in ordinary:
+        raise AssertionError("ModernClassicLightingGLSL.h: the ordinary program carries the light profile lookup")
+    require(RENDERER / "ModernGLExecutor.cpp", "if ( R_LightDrawsByDirection( light ) ) { return false; }",
+            "the single-pass programs know the planar lookup only")
+
     # Opt-in, bounded and pure.
     require(RENDERER / "Material.cpp", 'token.Icmp( "openQ4LightProfile" )', "the keyword carries the openQ4 name")
     loader = read(RENDERER / "LightProfiles.cpp")

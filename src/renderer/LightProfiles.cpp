@@ -417,6 +417,15 @@ void R_LightProfiles_Precache( const idRenderLightLocal *light ) {
 	}
 }
 
+bool R_LightProfiles_AnyByDirection( void ) {
+	for ( const lightProfileSlot_t &slot : slots ) {
+		if ( slot.used && slot.key.byDirection != 0 ) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void R_LightProfiles_ForgetFiles( void ) {
 	files.clear();
 	warnedFull = false;

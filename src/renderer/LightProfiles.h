@@ -36,6 +36,9 @@ bool	R_LightProfiles_Resolve( const idRenderLightLocal *light, idImage *&image, 
 // the file is not read and baked in the first frame that shows the light.
 void	R_LightProfiles_Precache( const idRenderLightLocal *light );
 
+// Whether an image looked up by direction is in use, on this level so far.
+bool	R_LightProfiles_AnyByDirection( void );
+
 // Every file is read again for the new level, under whatever pure server rules
 // hold by then, and every slot is free again.
 void	R_LightProfiles_BeginLevelLoad( void );

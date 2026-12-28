@@ -46,6 +46,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "MaterialLightingHelpers.h"
 #include "ModernShadowPlanner.h"
 #include "ModernGLShaderLibrary.h"
+#include "ModernGLExecutor.h"
 #include "ModernShadowMaps.h"
 #include "GpuSkinning.h"
 #include "GLPixelTransferScope.h"
@@ -20758,6 +20759,7 @@ void R_PrecacheLevelMaterialPrograms( void ) {
 	R_GLProgramAsyncCompile_Begin();
 	RB_MaterialInteractionLoadProgram();
 	common->LoadingCheckpoint();
+	R_ModernGLExecutor_PrecacheLightProfiles();
 	if ( r_useShadowMap.GetBool() ) {
 		RB_ShadowMapLoadProgram();
 		common->LoadingCheckpoint();

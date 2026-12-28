@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -43,6 +43,7 @@ import renderer_pbr_laboratory as runner  # noqa: E402
 
 MAP = "maps/tools/openq4_light_profile_lab"
 PREFIX = "textures/openq4/light_profile_lab"
+MATERIALS = "materials/openq4_light_profile_lab.mtr"
 LIGHTS = "lights/openq4/light_profile_lab"
 IES = "lights/openq4/ies"
 PACK = "light-profile-lab.pk4"
@@ -111,7 +112,9 @@ GL = {**runner.GL_NATIVE_OVERRIDES, "r_renderApi": "gl"}
 VK = {**runner.GL_NATIVE_OVERRIDES, "r_renderApi": "vulkan", "r_vkValidation": "1"}
 STENCIL = {"r_shadows": "1", "r_useShadowMap": "0"}
 MAPPED = {"r_shadows": "1", "r_useShadowMap": "1", "r_shadowMapPointLights": "1", "r_shadowMapStaticCache": "0"}
-MODERN = {name: runner.BASE[name] for name in runner.GL_NATIVE_OVERRIDES if name in runner.BASE}
+# The laboratory's own runs leave part of the modern path out; this is all of it.
+MODERN = {**{name: runner.BASE[name] for name in runner.GL_NATIVE_OVERRIDES if name in runner.BASE},
+          "r_rendererModernClassicShapes": "1023"}
 HAZE = {"r_rendererFroxelVolumetrics": "1", "r_froxelVolumetricDensity": "0.0004", "r_volumetricMaxLights": "32",
         "r_volumetricLightLimit": "4", "r_volumetricFillLimit": "4", "r_volumetricTotalLimit": "4"}
 TRACED = {"r_rtDeterministic": "1", "r_rtAO": "0", "r_rtReflections": "0", "r_rtGI": "0", "r_rtLightRadius": "0"}
@@ -130,9 +133,18 @@ class Mode:
     rooms: tuple = tuple(ROOM)
     settle: int = 20
     tokens: tuple = ()
+    room_tokens: dict = field(default_factory=dict)
+    # The walls' specular image. With another one than _black they leave the
+    # plain diffuse class, which the modern OpenGL path draws by itself.
+    specular: str = "_black"
 
 
 NAMES = tuple(ROOM)
+CLASSIC_ROOMS = tuple(name for name in ROOM if name != "mirror" and ROOM[name][1].surface == "white")
+# The accumulator draws one light at a time; the rest share a single pass.
+ACCUMULATED = r"Modern classic lighting: ready=1 executed=1 primitives=[1-9]\d* \S+ lights=1 .* singlePass=0/0\(none\)"
+STENCILLED = r"Modern classic lighting: ready=1 executed=1 primitives=[1-9]\d* \S+ lights=\d stencilLights=[1-9]"
+SHADOW_MAPPED = r"Modern classic lighting: ready=1 executed=1 .* shadowMapped=[1-9]"
 MODES = {
     "gl-stencil": Mode({**GL, **STENCIL}),
     "gl-mapped": Mode({**GL, **MAPPED}),
@@ -140,6 +152,15 @@ MODES = {
     # that room says nothing about profiles here.
     "gl-modern": Mode({**GL, **MODERN, "r_shadows": "0"}, tokens=(r"Modern visible frame:.*exec=1",),
                       rooms=tuple(name for name in ROOM if name != "mirror")),
+    # The other two ways it draws a classic surface: a single pass over the
+    # lights that are looked up by their planes, and the accumulator.
+    "gl-modern-pass": Mode({**GL, **MODERN, "r_shadows": "0"}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black", room_tokens={
+        name: r" singlePass=1/2\(none\)" if name == "mixed" else
+        ACCUMULATED if name.startswith(("point", "absolute")) else r" singlePass=1/1\(none\)" for name in CLASSIC_ROOMS}),
+    "gl-modern-stencil": Mode({**GL, **MODERN, **STENCIL}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black",
+                              room_tokens={name: STENCILLED for name in CLASSIC_ROOMS}),
+    "gl-modern-mapped": Mode({**GL, **MODERN, **MAPPED}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black",
+                             room_tokens={name: SHADOW_MAPPED for name in CLASSIC_ROOMS if name.startswith(("point", "absolute"))}),
     "gl-haze": Mode({**GL, **MAPPED, **HAZE}, limits=None),
     "gl-off": Mode({**GL, **STENCIL, "r_lightProfiles": "0"}, limits=None),
     "vk-stencil": Mode({**VK, **STENCIL}),
@@ -234,9 +255,10 @@ def content() -> dict[str, bytes]:
     data[f"{LIGHTS}/plain.tga"] = fixture.tga_bytes(64, 64, [
         black if 0 in (x, y) or 63 in (x, y) else white for y in range(64) for x in range(64)])
     data[f"{PREFIX}/plain.tga"] = fixture.tga_bytes(8, 8, [white] * 64)
+    data[f"{PREFIX}/black.tga"] = fixture.tga_bytes(8, 8, [black] * 64)
     data[f"{PREFIX}/normal.tga"] = fixture.tga_bytes(8, 8, [(128, 128, 255)] * 64)
     materials = {lamp.material: light_material(lamp) for room in ROOMS for lamp in room.lamps}
-    data["materials/openq4_light_profile_lab.mtr"] = "\n".join([
+    data[MATERIALS] = "\n".join([
         f"{PREFIX}/white\n{{\nbumpmap _flat\ndiffusemap _white\nspecularmap _black\n}}\n",
         f"{PREFIX}/pbr\n{{\nbumpmap _flat\ndiffusemap _white\nspecularmap _black\n"
         f"pbr {{\nworkflow metallicRoughness\nalbedoMap {PREFIX}/plain\nnormalMap {PREFIX}/normal\n"
@@ -454,11 +476,17 @@ def check_prediction(room: Room, rgb: bytes, shadows: bool) -> dict:
 
 # ---------------------------------------------------------------- captures
 
-def new_save(work: Path, name: str) -> Path:
+def new_save(work: Path, name: str, specular: str = "_black") -> Path:
     save = work / "runs" / name
     shutil.rmtree(save, ignore_errors=True)
     (save / "baseoq4").mkdir(parents=True)
-    shutil.copy2(work / PACK, save / "baseoq4" / PACK)
+    with zipfile.ZipFile(work / PACK) as source, zipfile.ZipFile(save / "baseoq4" / PACK, "w", zipfile.ZIP_DEFLATED) as copy:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == MATERIALS:
+                assert data.count(b"specularmap _black") == 2
+                data = data.replace(b"specularmap _black", f"specularmap {specular}".encode())
+            copy.writestr(name, data)
     return save
 
 
@@ -511,7 +539,7 @@ def backend_problems(text: str, vulkan: bool) -> list[str]:
 
 def run_mode(args, name: str) -> dict:
     mode = MODES[name]
-    save = new_save(args.work, name)
+    save = new_save(args.work, name, mode.specular)
     rooms = [r for r in mode.rooms if not args.room or r in args.room]
     commands = []
     for room in rooms:
@@ -522,6 +550,10 @@ def run_mode(args, name: str) -> dict:
     problems = [f"exit {code}"] if code else []
     problems += diagnostics(text) + backend_problems(text, mode.cvars["r_renderApi"] == "vulkan")
     problems += [f"not in the log: {token}" for token in mode.tokens if not re.search(token, text)]
+    # The console prints "point-quadrant" as three words.
+    logs = {part.split("\n", 1)[0].replace(" ", ""): part for part in text.replace("\r", "").split("LIGHT_PROFILE_ROOM ")[1:]}
+    problems += [f"{room}: not in the log: {mode.room_tokens[room]}" for room in rooms
+                 if room in mode.room_tokens and not re.search(mode.room_tokens[room], logs.get(room, ""))]
     result = {"mode": name, "seconds": round(seconds, 1), "rooms": {}, "problems": problems}
     for room in rooms:
         shot = save / f"baseoq4/screenshots/{room}.tga"
@@ -778,7 +810,9 @@ DRILLS = {f"{api}-{name}": (run, api) for api in ("gl", "vk")
 
 
 STOCK_TICS = 180
-STOCK_MAPS = ("game/airdefense1", "game/medlabs", "game/storage2")
+STOCK_LAUNCHES = 6
+# Maps that let the player walk from the start: elsewhere a scene holds the camera.
+STOCK_MAPS = ("game/airdefense1", "game/hub2", "game/storage2")
 # The last set follows others that ran with profiles on, so it is also the
 # picture after switching them off live.
 STOCK_OFF = {**MAPPED, "r_lightProfiles": "0"}
@@ -811,53 +845,62 @@ def stock_views(basepath: Path, name: str, count: int = 5) -> list[str]:
 
 
 def run_stock(args, api: str) -> dict:
+    """Every picture has to be one the baseline draws.
+
+    A stock map also shows a few things that differ from one launch to the
+    next, such as the angle of a fan. So the baseline starts again, a limited
+    number of times, while a picture has not turned up; one that the candidate
+    draws in its own way never does.
+    """
     result = {"mode": "-".join([f"stock-{api}", *(name.split("/")[-1] for name in args.map)]), "maps": {}, "problems": []}
     sets = {name: {"r_lightProfiles": "1", **changes} for name, changes in STOCK_SETS[api].items()}
     keys = sorted({key for changes in sets.values() for key in changes})
     for name in args.map or STOCK_MAPS:
         views = stock_views(args.basepath, name)
-        hashes, errors, levels = {}, {}, {}
-        # The baseline runs twice: a picture it does not repeat proves nothing.
-        for label, runtime in (("candidate", args.runtime), ("baseline", args.baseline.resolve()), ("control", args.baseline.resolve())):
+        commands = []
+        for set_name, changes in sets.items():
+            usual = {**PROFILE, **(VK if api == "vk" else GL)}
+            commands += [f'set {key} "{changes.get(key, usual.get(key, "0"))}"' for key in keys]
+            for i, position in enumerate(views):
+                commands += [position, "wait 30", f'screenshot "screenshots/{set_name}-{i}.tga"', "wait 3"]
+        # One game tic a frame from the load on, and nothing that runs by the
+        # clock or by chance: effects, particles and the screens in the world.
+        base = {**(VK if api == "vk" else GL), "com_fixedTic": "1", "bse_enabled": "0", "r_skipGuiShaders": "1",
+                "r_skipParticles": "1"}
+
+        def launch(label: str, runtime: Path) -> tuple[dict, dict, list[str]]:
             save = args.work / "runs" / f"stock-{api}-{name.split('/')[-1]}-{label}"
             shutil.rmtree(save, ignore_errors=True)
             (save / "baseoq4").mkdir(parents=True)
-            commands = []
-            for set_name, changes in sets.items():
-                usual = {**PROFILE, **(VK if api == "vk" else GL)}
-                commands += [f'set {key} "{changes.get(key, usual.get(key, "0"))}"' for key in keys]
-                for i, position in enumerate(views):
-                    commands += [position, "wait 30", f'screenshot "screenshots/{set_name}-{i}.tga"', "wait 3"]
-            # One game tic a frame from the load on, and nothing that runs by the
-            # clock or by chance: effects, particles and the screens in the world.
-            base = {**(VK if api == "vk" else GL), "com_fixedTic": "1", "bse_enabled": "0", "r_skipGuiShaders": "1",
-                    "r_skipParticles": "1"}
-            code, text, seconds = client(args, save, base, commands, runtime=runtime, map_name=name,
-                                         tics=STOCK_TICS)
+            code, text, _ = client(args, save, base, commands, runtime=runtime, map_name=name, tics=STOCK_TICS)
             result["problems"] += [f"{name} {label}: exit {code}"] if code else []
-            errors[label] = renderer_errors(text)
-            for shot in sorted((save / "baseoq4/screenshots").glob("*.tga")):
-                rgb = picture(shot)
-                hashes.setdefault(shot.stem, {})[label] = hashlib.sha256(rgb).hexdigest()
-                levels[shot.stem] = sum(rgb) / len(rgb)
-        steady = {view_name: h for view_name, h in hashes.items() if h.get("baseline") == h.get("control")}
-        same = sum(h.get("candidate") == h.get("baseline") for h in steady.values())
-        result["maps"][name] = {"views": len(hashes), "repeatable": len(steady), "identical": same,
-                                "lit": sum(levels[view_name] >= 0.5 for view_name in steady),
-                                "different pictures": len({h["baseline"] for h in steady.values()}),
-                                "not judged": sorted(set(hashes) - set(steady)),
-                                "renderer errors": {label: len(lines) for label, lines in errors.items()}}
-        if len(errors["candidate"]) > max(len(errors["baseline"]), len(errors["control"])):
-            result["problems"] += [f"{name}: {line}" for line in sorted(set(errors["candidate"]))]
+            shots = {shot.stem: picture(shot) for shot in sorted((save / "baseoq4/screenshots").glob("*.tga"))}
+            return ({shot: hashlib.sha256(rgb).hexdigest() for shot, rgb in shots.items()},
+                    {shot: sum(rgb) / len(rgb) for shot, rgb in shots.items()}, renderer_errors(text))
+
+        drawn, levels, errors = launch("candidate", args.runtime)
+        known = {shot: set() for shot in drawn}
+        base_errors, launches = 0, 0
+        while launches < STOCK_LAUNCHES and (launches < 2 or any(drawn[shot] not in known[shot] for shot in drawn)):
+            launches += 1
+            pictures, _, lines = launch(f"baseline{launches}", args.baseline.resolve())
+            base_errors = max(base_errors, len(lines))
+            for shot, digest in pictures.items():
+                known.setdefault(shot, set()).add(digest)
+        different = sorted(shot for shot in known if drawn.get(shot) not in known[shot])
+        result["maps"][name] = {"views": len(drawn), "identical": len(known) - len(different),
+                                "lit": sum(level >= 0.5 for level in levels.values()),
+                                "different pictures": len(set(drawn.values())), "baseline launches": launches,
+                                "views the baseline draws in several ways": sorted(s for s in known if len(known[s]) > 1),
+                                "renderer errors": {"candidate": len(errors), "baseline": base_errors}}
+        if len(errors) > base_errors:
+            result["problems"] += [f"{name}: {line}" for line in sorted(set(errors))]
         # Black frames are identical too, and so is a picture that never changes.
-        if result["maps"][name]["lit"] < 0.5 * len(hashes) or result["maps"][name]["different pictures"] < len(views) + 2:
+        if result["maps"][name]["lit"] < 0.5 * len(drawn) or len(set(drawn.values())) < len(views) + 2:
             result["problems"].append(f"{name}: the pictures show too little to compare")
-        if len(steady) < 0.6 * len(hashes):
-            result["problems"].append(f"{name}: the baseline repeats only {len(steady)} of its own {len(hashes)} pictures")
-        if len(hashes) != len(views) * len(sets):
-            result["problems"].append(f"{name}: {len(hashes)} pictures")
-        result["problems"] += [f"{name} {view_name}: differs" for view_name, h in sorted(steady.items())
-                               if h.get("candidate") != h.get("baseline")]
+        if len(drawn) != len(views) * len(sets):
+            result["problems"].append(f"{name}: {len(drawn)} pictures")
+        result["problems"] += [f"{name} {shot}: the baseline never draws it" for shot in different]
         print(f"     {name}: {result['maps'][name]}", flush=True)
     return result
 
