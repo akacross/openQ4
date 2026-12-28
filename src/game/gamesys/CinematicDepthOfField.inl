@@ -102,6 +102,45 @@ bool CinematicDof_GetJointWorldPos( idAnimatedEntity *ent, jointHandle_t joint, 
 	return ent->GetJointWorldTransform( joint, gameLocal.time, outPos, axis );
 }
 
+// The joint nearest the middle of the picture and the camera, so a model too
+// big for the shot is focused on the part of it that shows.
+bool CinematicDof_BestFramedJoint( idAnimatedEntity *ent, const renderView_t &view, idVec3 &outPoint ) {
+	idAnimator *animator = ent->GetAnimator();
+	if ( animator == NULL ) {
+		return false;
+	}
+	const float tanHalfX = idMath::Tan( DEG2RAD( idMath::ClampFloat( 5.0f, 165.0f, view.fov_x ) * 0.5f ) );
+	const float tanHalfY = idMath::Tan( DEG2RAD( idMath::ClampFloat( 5.0f, 165.0f, view.fov_y ) * 0.5f ) );
+	float bestScore = 0.0f;
+	const int numJoints = animator->NumJoints();
+	for ( int j = 0; j < numJoints; ++j ) {
+		const char *jname = animator->GetJointName( static_cast<jointHandle_t>( j ) );
+		if ( jname != NULL && idStr::Icmp( jname, "origin" ) == 0 ) {
+			continue;
+		}
+		idVec3 jpos;
+		if ( !CinematicDof_GetJointWorldPos( ent, static_cast<jointHandle_t>( j ), jpos ) ) {
+			continue;
+		}
+		const idVec3 delta = jpos - view.vieworg;
+		const float d = delta * view.viewaxis[ 0 ];
+		if ( d < 8.0f || d > 4096.0f ) {
+			continue;
+		}
+		const float ndcX = -( delta * view.viewaxis[ 1 ] ) / ( d * tanHalfX );
+		const float ndcY = ( delta * view.viewaxis[ 2 ] ) / ( d * tanHalfY );
+		if ( idMath::Fabs( ndcX ) > 1.15f || idMath::Fabs( ndcY ) > 1.15f ) {
+			continue;
+		}
+		const float score = std::exp( -2.0f * ( ndcX * ndcX + ndcY * ndcY ) ) / ( 1.0f + d / 350.0f );
+		if ( score > bestScore ) {
+			bestScore = score;
+			outPoint = jpos;
+		}
+	}
+	return bestScore > 0.0f;
+}
+
 // Compute the live animated focus point (eyes/head, or best in-frustum joint
 // for animated cinematic vehicles/ships) without relying on a stale physics
 // origin during root-motion cinematic animations.
@@ -238,42 +277,8 @@ bool CinematicDof_EntityFocusPoint( idEntity *ent, const renderView_t &view, idV
 			// pick the best centered in-frustum animated joint rather than a whole-model
 			// bounding-box center that spans multiple distant sub-objects.
 			if ( numJoints > 1 ) {
-				bool foundBest = false;
-				float bestScore = -1.0f;
-				idVec3 bestPt = vec3_origin;
-				for ( int j = 0; j < numJoints; ++j ) {
-					const char *jname = animator->GetJointName( static_cast<jointHandle_t>( j ) );
-					if ( jname != NULL && idStr::Icmp( jname, "origin" ) == 0 ) {
-						continue;
-					}
-					idVec3 jpos;
-					if ( !CinematicDof_GetJointWorldPos( animEnt, static_cast<jointHandle_t>( j ), jpos ) ) {
-						continue;
-					}
-					const idVec3 delta = jpos - viewOrg;
-					const float d = delta * viewAxis[ 0 ];
-					if ( d < 8.0f || d > 4096.0f ) {
-						continue;
-					}
-					const float ndcX = -( delta * viewAxis[ 1 ] ) / ( d * tanHalfX );
-					const float ndcY = ( delta * viewAxis[ 2 ] ) / ( d * tanHalfY );
-					if ( idMath::Fabs( ndcX ) > 1.15f || idMath::Fabs( ndcY ) > 1.15f ) {
-						continue;
-					}
-					const float r2 = ndcX * ndcX + ndcY * ndcY;
-					const float score = std::exp( -2.0f * r2 ) / ( 1.0f + d / 350.0f );
-					if ( !foundBest || score > bestScore ) {
-						foundBest = true;
-						bestScore = score;
-						bestPt = jpos;
-					}
-				}
-				if ( foundBest ) {
-					outPoint = bestPt;
-					outRadius = 24.0f;
-					return true;
-				}
-				return false;
+				outRadius = 24.0f;
+				return CinematicDof_BestFramedJoint( animEnt, view, outPoint );
 			}
 		}
 		const renderEntity_t *re = ent->GetRenderEntity();
@@ -671,13 +676,21 @@ renderViewDepthOfField_t CinematicDepthOfField::Evaluate( const renderView_t &vi
 		if ( rule->focusEntity != NULL ) {
 			if ( CinematicDof_ResolveNamedEntity( rule->focusEntity, view, ruleEntId, rulePrimaryDist, rulePos ) &&
 				!CinematicDofCore_IsFramed( camData, CinematicDof_ToVec3( rulePos ) ) ) {
-				ruleEntId = CIN_DOF_NO_ENTITY;
+				// its head is out of the picture: stay on the part of it that is in, if any
+				idEntity *ruleEnt = gameLocal.entities[ ruleEntId ];
+				if ( ruleEnt->IsType( idAnimatedEntity::GetClassType() ) &&
+					CinematicDof_BestFramedJoint( static_cast<idAnimatedEntity *>( ruleEnt ), view, rulePos ) ) {
+					rulePrimaryDist = ( rulePos - view.vieworg ) * view.viewaxis[ 0 ];
+				} else {
+					ruleEntId = CIN_DOF_NO_ENTITY;
+				}
 			}
 			if ( ruleEntId != CIN_DOF_NO_ENTITY ) {
 				// Ensure the directed subject is present in finalCands so Core_Step can lock onto it.
 				bool alreadyListed = false;
 				for ( int i = 0; i < finalCount; ++i ) {
 					if ( finalCands[ i ].entityId == ruleEntId ) {
+						finalCands[ i ].focusPoint = CinematicDof_ToVec3( rulePos );
 						alreadyListed = true;
 						break;
 					}
@@ -705,10 +718,14 @@ renderViewDepthOfField_t CinematicDepthOfField::Evaluate( const renderView_t &vi
 		ovPtr = &ov;
 	}
 
-	// Only run the establishing center-depth trace when no visible actor is framed.
-	const float fallbackDepth = ( finalCount == 0 && ( ovPtr == NULL || !ovPtr->disableDof ) )
-		? CinematicDof_FallbackCenterDepth( view, camera )
-		: 0.0f;
+	// With no visible actor framed, a directed shot stays where its subject was
+	// last seen; any other takes the depth at the centre of the picture.
+	float fallbackDepth = 0.0f;
+	if ( finalCount == 0 && ( ovPtr == NULL || !ovPtr->disableDof ) ) {
+		fallbackDepth = ( rule != NULL && rule->focusEntity != NULL && !prevCut && cinDofDiag.state.subjectSeen )
+			? cinDofDiag.state.currentFocusDistance
+			: CinematicDof_FallbackCenterDepth( view, camera );
+	}
 
 	const cinematicDofResult_t res = CinematicDofCore_Step(
 		cinDofDiag.state, true, camData, finalCands, finalCount, fallbackDepth, ovPtr, cfg );

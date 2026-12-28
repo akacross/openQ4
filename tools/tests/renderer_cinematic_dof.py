@@ -96,7 +96,8 @@ SCENES: dict[str, Scene] = {
         map="game/mcc_2", camera="cin_camera_mcc2_briefing", frames=3064,
         cuts=(320, 404, 473, 537, 579, 664, 824, 891, 956, 1160, 1283, 1387, 1511, 1751, 1817, 1986, 2206, 2305,
               2460, 2540, 2679, 2745, 2838, 2963),
-        start=("trigger trigger_once_76",), lead=0, shots=()),
+        # the player wakes from surgery first, behind three fades of the whole screen
+        start=("trigger trigger_once_76",), lead=0, settle=1500, shots=()),
     "hangar1": Scene(
         map="game/hangar1", camera="cin_gunner_intro_cam", frames=210, cuts=(80, 154),
         start=("trigger trigger_once_corey_2_corey_new",), lead=16, shots=()),
@@ -168,7 +169,10 @@ def wait(tics: int) -> list[str]:
 
 def opening(scene: Scene) -> tuple[list[str], int]:
     """Start the cinematic; returns the commands and the tics already played after them."""
-    lines = wait(scene.settle) + list(scene.start)
+    lines = wait(scene.settle)
+    if scene.settle > 200:
+        lines = ["r_skipRender 1", *lines, "r_skipRender 0"]
+    lines += scene.start
     if scene.fast:
         lines += ["r_skipRender 1", *wait(scene.fast), "r_skipRender 0"]
     return lines, scene.fast

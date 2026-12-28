@@ -116,6 +116,7 @@ struct cinematicDofState_t {
 	int					speakerHoldUntilMsec = 0;
 	int					cutPullUntilMsec = 0;
 	bool				wasCut = false;
+	bool				subjectSeen = false;		// an entity has been in focus since the last cut
 	cinematicDofMode_t	lastMode = CIN_DOF_MODE_OFF;
 };
 
@@ -191,6 +192,20 @@ inline const char *CinematicDofCore_ModeName( cinematicDofMode_t mode ) {
 	}
 }
 
+// Whether the view moved, turned or zoomed further than one frame can take it.
+inline bool CinematicDofCore_ViewJumped( const cinematicDofState_t &state, const cinematicDofCamera_t &cam,
+		const cinematicDofConfig_t &cfg ) {
+	const float originDelta = CinematicDofCore_Length( CinematicDofCore_Sub( cam.origin, state.lastOrigin ) );
+	if ( originDelta > cfg.cutOriginThreshold ) {
+		return true;
+	}
+	const float cosLimit = std::cos( CinematicDofCore_Clamp( cfg.cutAngleDegrees, 1.0f, 179.0f ) * 3.14159265358979f / 180.0f );
+	if ( CinematicDofCore_Dot( cam.forward, state.lastForward ) < cosLimit ) {
+		return true;
+	}
+	return std::fabs( cam.fovX - state.lastFovX ) > cfg.cutFovDegrees;
+}
+
 inline bool CinematicDofCore_DetectCut( const cinematicDofState_t &state, const cinematicDofCamera_t &cam,
 		const cinematicDofConfig_t &cfg ) {
 	if ( !state.initialized ) {
@@ -208,18 +223,7 @@ inline bool CinematicDofCore_DetectCut( const cinematicDofState_t &state, const 
 	if ( state.lastTimeMsec >= 0 && ( cam.timeMsec < state.lastTimeMsec || cam.timeMsec - state.lastTimeMsec > 500 ) ) {
 		return true;
 	}
-	const float originDelta = CinematicDofCore_Length( CinematicDofCore_Sub( cam.origin, state.lastOrigin ) );
-	if ( originDelta > cfg.cutOriginThreshold ) {
-		return true;
-	}
-	const float cosLimit = std::cos( CinematicDofCore_Clamp( cfg.cutAngleDegrees, 1.0f, 179.0f ) * 3.14159265358979f / 180.0f );
-	if ( CinematicDofCore_Dot( cam.forward, state.lastForward ) < cosLimit ) {
-		return true;
-	}
-	if ( std::fabs( cam.fovX - state.lastFovX ) > cfg.cutFovDegrees ) {
-		return true;
-	}
-	return false;
+	return CinematicDofCore_ViewJumped( state, cam, cfg );
 }
 
 // Projects a world point into the view: ndcX and ndcY run from -1 to 1 across
@@ -336,6 +340,12 @@ inline cinematicDofResult_t CinematicDofCore_Step( cinematicDofState_t &state, b
 		: CinematicDofCore_Clamp( static_cast<float>( cam.timeMsec - state.lastTimeMsec ) * 0.001f, 0.0f, 0.25f );
 
 	if ( !cameraActive ) {
+		// Cutting back to the player's own view is a cut like any other; only a
+		// camera that ends at the player's eyes eases the lens out.
+		if ( state.active && CinematicDofCore_ViewJumped( state, cam, cfg ) ) {
+			CinematicDofCore_Reset( state );
+			return out;
+		}
 		if ( state.currentBlend > 0.001f && cfg.fadeOutSeconds > 0.0f && dt > 0.0f ) {
 			state.currentBlend = CinematicDofCore_Clamp( state.currentBlend - dt / cfg.fadeOutSeconds, 0.0f, 1.0f );
 		} else if ( !state.active || dt == 0.0f ) {
@@ -552,6 +562,7 @@ inline cinematicDofResult_t CinematicDofCore_Step( cinematicDofState_t &state, b
 	state.lastFovX = cam.fovX;
 	state.trackedEntityId = targetEntity;
 	state.wasCut = isCut;
+	state.subjectSeen = targetEntity != CIN_DOF_NO_ENTITY || ( state.subjectSeen && !isCut );
 	state.lastMode = mode;
 
 	out.amount = CinematicDofCore_Ease( state.currentBlend );

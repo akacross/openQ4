@@ -198,6 +198,10 @@ int main() {
 		Check( mid.mode == CIN_DOF_MODE_FADE_OUT && mid.amount > 0.2f && mid.amount < 0.8f, "exiting cinematic fades out smoothly" );
 		const cinematicDofResult_t done = CinematicDofCore_Step( fadeSt, false, MakeCamera( 0, 0, 0, 70.0f, 1400 ), NULL, 0, 0.0f, NULL, cfg );
 		Check( done.mode == CIN_DOF_MODE_OFF && Near( done.amount, 0.0f, 0.001f ), "fade-out reaches exact zero and resets" );
+
+		CinematicDofCore_Step( fadeSt, true, MakeCamera( 0, 0, 0, 70.0f, 2000 ), &a, 1, 0.0f, NULL, cfg );
+		const cinematicDofResult_t away = CinematicDofCore_Step( fadeSt, false, MakeCamera( 900.0f, 0, 0, 70.0f, 2016 ), NULL, 0, 0.0f, NULL, cfg );
+		Check( away.mode == CIN_DOF_MODE_OFF && away.amount == 0.0f, "cutting back to a player elsewhere drops the lens at once" );
 	}
 
 	// 8. Directed override hook overrides subject, aperture, focal length, or disables DoF.
@@ -347,6 +351,17 @@ int main() {
 		}
 		const float expected = 60.0f * std::pow( settled / 60.0f, std::exp( -slowPull * 0.001f * static_cast<float>( time - pullStart ) ) );
 		Check( Near( r.focusDistance, expected, 2.0f ), "within the shot the rule's own pull rate moves the focus" );
+	}
+
+	// A shot remembers that it had a subject until the next cut.
+	{
+		cinematicDofState_t seenSt;
+		cinematicDofCandidate_t a = MakeActor( 1, 60.0f, 0.0f, 0.0f );
+		CinematicDofCore_Step( seenSt, true, MakeCamera( 0, 0, 0, 70.0f, 1000 ), &a, 1, 0.0f, NULL, cfg );
+		CinematicDofCore_Step( seenSt, true, MakeCamera( 0, 0, 0, 70.0f, 1016 ), NULL, 0, seenSt.currentFocusDistance, NULL, cfg );
+		Check( seenSt.subjectSeen && Near( seenSt.currentFocusDistance, 60.0f, 0.01f ), "a subject that leaves the shot leaves the focus where it was" );
+		CinematicDofCore_Step( seenSt, true, MakeCamera( 0, 0, 0, 70.0f, 1032, 10, 1 ), NULL, 0, 300.0f, NULL, cfg );
+		Check( !seenSt.subjectSeen && Near( seenSt.currentFocusDistance, 300.0f, 0.01f ), "a cut forgets the last shot's subject" );
 	}
 
 	// 12. A directed subject counts as framed only while it is in the picture.
