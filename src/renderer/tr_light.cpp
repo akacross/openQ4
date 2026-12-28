@@ -78,6 +78,25 @@ static int R_QsortViewEntitiesByModel( const void *lhs, const void *rhs ) {
 	return 0;
 }
 
+// The same grouping for r_stableViewOrder, with nothing in it that depends on
+// where this run of the game put its models.
+static int R_QsortViewEntitiesByModelName( const void *lhs, const void *rhs ) {
+	const idRenderEntityLocal *const left = ( *reinterpret_cast<const viewEntity_t *const *>( lhs ) )->entityDef;
+	const idRenderEntityLocal *const right = ( *reinterpret_cast<const viewEntity_t *const *>( rhs ) )->entityDef;
+	if ( left == NULL || right == NULL ) {
+		return ( left != NULL ) - ( right != NULL );
+	}
+	const idRenderModel *const leftModel = left->parms.hModel;
+	const idRenderModel *const rightModel = right->parms.hModel;
+	if ( leftModel != rightModel ) {
+		const int order = idStr::Cmp( leftModel != NULL ? leftModel->Name() : "", rightModel != NULL ? rightModel->Name() : "" );
+		if ( order != 0 ) {
+			return order;
+		}
+	}
+	return left->index - right->index;
+}
+
 static unsigned int R_SortViewEntities( viewEntity_t ***array ) {
 	unsigned int count = 0;
 	for ( viewEntity_t *vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next ) {
@@ -94,7 +113,8 @@ static unsigned int R_SortViewEntities( viewEntity_t ***array ) {
 
 	// Retail Quake 4 clusters view entities by source model before ambient/light
 	// submission so repeated dynamic-model work stays hot in cache.
-	qsort( sortedEntities, count, sizeof( sortedEntities[0] ), R_QsortViewEntitiesByModel );
+	qsort( sortedEntities, count, sizeof( sortedEntities[0] ),
+		r_stableViewOrder.GetBool() ? R_QsortViewEntitiesByModelName : R_QsortViewEntitiesByModel );
 	return count;
 }
 

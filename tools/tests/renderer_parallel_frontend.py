@@ -12,15 +12,20 @@ writable files under .tmp/, and checks in each mode:
           forced on, play the same fixed-step game and stop its time at the
           same moments, where every interaction is made anew. The draw lists of
           those views, with their geometry and order, the front end's counters
-          and the captures must be the same. A second jobs_enable 0 process is
-          the control: a moment it does not repeat is not held against the
-          jobs. Effects draw their random seeds from the wall clock, so no two
-          processes agree on them, and they are off here.
+          and the captures must be the same, bit for bit. The game itself has
+          a few inputs from the wall clock: effects draw their random seeds
+          from it and are off here, and a weapon's screen starts its pulse a
+          tic sooner or later, so two processes of one kind can already
+          differ. The pair is therefore repeated, up to --tries times, until
+          each moment has been seen the same with and without jobs.
   horde   A dedicated Horde server (mp_horde_smoke.py) and one client. Network
           play cannot be stopped, so the client works out every shared result
           again on the main thread and compares it.
   soak    Several maps and vid_restarts in one process, with the stages forced
           on and checked, for the lifetime of the workers' frame memory.
+  perf    Times the front end (UpdateScreen with r_skipBackEnd 1) over a
+          turning view of the scene, taking turns between --baseline, this
+          build, and this build with the stages off. Run it on a quiet machine.
 
 r_parallelFrontEndVerify repeats each shared light-interaction result on the
 main thread in all of them; any difference fails the run, as do Vulkan
@@ -257,61 +262,61 @@ def jobs_script(options: argparse.Namespace, settings: tuple[str, ...]) -> tuple
     for view in views:
         script += [view] if view else []
         for _ in range(options.shots):
-            script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", "regenerateWorld", "r_showFrontEndDigest 1", "wait 2",
+            script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", "regenerateWorld", f"r_showFrontEndDigest {options.digest}", "wait 2",
                        "r_showFrontEndDigest 0", f"screenshot screenshots/fe_{shots}.tga", "g_stopTime 0"]
             shots += 1
     return map_name, script + ["wait 1", "rendererFrontEndPrepStatus"], shots
 
 
 def mode_jobs(options: argparse.Namespace) -> tuple[dict, list[str]]:
-    runs = {}
-    failures: list[str] = []
-    for label, enable, settings in (("serial", 0, SERIAL), ("jobs", 1, FORCED), ("control", 0, SERIAL)):
-        map_name, script, shots = jobs_script(options, settings)
-        game, text, more = run_client(options, options.binary, f"jobs-{tag(options)}-{label}", map_name, script,
-                                      {"jobs_enable": enable, "bse_enabled": 0})
-        failures += more
-        runs[label] = (game, digests(text), text)
-    status, more = check_status("jobs", runs["jobs"][2], ("interactions", "surfaces") if options.need_surfaces else ("interactions",))
-    failures += more
-
     # Heap calls are not compared: the job service has its own.
-    def drawn(row: dict[str, str]) -> dict[str, str]:
-        return {k: v for k, v in row.items() if k not in ("alloc", "free")}
+    def drawn(row: dict[str, str]) -> str:
+        return " ".join(f"{key}={value}" for key, value in row.items() if key not in ("alloc", "free"))
 
-    serial, jobs, control = (runs[label][1] for label in ("serial", "jobs", "control"))
-    compared = unrepeatable = different = 0
-    example = None
-    for a, b, c in zip(serial, jobs, control):
-        if drawn(a) != drawn(c):
-            unrepeatable += 1
-        elif drawn(a) == drawn(b):
-            compared += 1
-        else:
-            different += 1
-            example = example or (a, b)
-    report: dict = {"status": status, "frames": {"serial": len(serial), "jobs": len(jobs), "control": len(control)},
-                    "same": compared, "unrepeatable": unrepeatable, "different": different, "captures": []}
-    if different:
-        failures.append(f"{different} views differ between jobs_enable 0 and 1, first {example}")
-    if compared < max(1, len(serial) // 2):
-        failures.append(f"only {compared} of {len(serial)} views could be compared ({unrepeatable} are not repeatable)")
-    for index in range(shots):
-        paths = {label: runs[label][0] / f"screenshots/fe_{index}.tga" for label in runs}
-        if not all(path.is_file() for path in paths.values()):
-            failures.append(f"capture {index} is missing")
+    failures: list[str] = []
+    status: dict = {}
+    seen: dict[int, list[tuple[Path, list[str], list[str]]]] = {0: [], 1: []}
+    views = shots = 0
+    open_views: list[int] = []
+    open_shots: list[int] = []
+    for enable in (0, 1) * options.tries:
+        map_name, script, shots = jobs_script(options, FORCED if enable else SERIAL)
+        name = f"jobs-{tag(options)}-{'jobs' if enable else 'serial'}{len(seen[enable]) + 1}"
+        game, text, more = run_client(options, options.binary, name, map_name, script,
+                                      {"jobs_enable": enable, "bse_enabled": 0, "r_stableViewOrder": 1,
+                                       "g_presentationInterpolation": 0})
+        failures += more
+        if enable:
+            status, more = check_status(name, text, ("interactions", "surfaces") if options.need_surfaces else ("interactions",))
+            failures += more
+        captures = [game / f"screenshots/fe_{index}.tga" for index in range(shots)]
+        missing = [path.name for path in captures if not path.is_file()]
+        rows = [drawn(row) for row in digests(text)]
+        if missing or not rows:
+            failures.append(f"{name}: {len(rows)} views and no {missing}")
+            break
+        seen[enable].append((game, rows, [sha256(path) for path in captures]))
+        if not enable:
             continue
-        hashes = {label: sha256(path) for label, path in paths.items()}
-        entry: dict = {"sha256": hashes}
-        report["captures"].append(entry)
-        if hashes["serial"] != hashes["control"]:
-            entry["control"] = compare_images(paths["serial"], paths["control"])
-        if hashes["serial"] != hashes["jobs"]:
-            entry["difference"] = compare_images(paths["serial"], paths["jobs"])
-            if hashes["serial"] == hashes["control"]:
-                failures.append(f"capture {index} differs between jobs_enable 0 and 1 ({entry['difference']})")
-    if not any(entry["sha256"]["serial"] == entry["sha256"]["jobs"] for entry in report["captures"]):
-        failures.append("no capture is the same with jobs_enable 0 and 1")
+        views = max(len(rows) for runs in seen.values() for _, rows, _ in runs)
+
+        def unmatched(count: int, column: int) -> list[int]:
+            values = [[{run[column][index] for run in seen[kind] if index < len(run[column])} for kind in (0, 1)] for index in range(count)]
+            return [index for index in range(count) if not values[index][0] & values[index][1]]
+
+        open_views, open_shots = unmatched(views, 1), unmatched(shots, 2)
+        if failures or not (open_views or open_shots):
+            break
+    report: dict = {"status": status, "processes": {"serial": len(seen[0]), "jobs": len(seen[1])}, "views": views,
+                    "views_the_same": views - len(open_views), "captures": shots, "captures_the_same": shots - len(open_shots),
+                    "sha256": {("jobs" if kind else "serial"): [run[2] for run in seen[kind]] for kind in seen}}
+    if open_views:
+        first = open_views[0]
+        failures.append(f"{len(open_views)} of {views} views are never the same with jobs_enable 0 and 1, first {first}: "
+                        f"{[run[1][first:first + 1] for kind in seen for run in seen[kind]]}")
+    for index in open_shots:
+        paths = [seen[kind][0][0] / f"screenshots/fe_{index}.tga" for kind in (0, 1)]
+        failures.append(f"capture {index} is never the same with jobs_enable 0 and 1 ({compare_images(*paths)})")
     return report, failures
 
 
@@ -368,7 +373,49 @@ def mode_horde(options: argparse.Namespace) -> tuple[dict, list[str]]:
             "monsters": int(monsters.group(1)) if monsters else 0}, failures
 
 
-MODES = {"toggle": mode_toggle, "jobs": mode_jobs, "soak": mode_soak, "horde": mode_horde}
+def percentile(values: list[float], fraction: float) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
+
+
+def mode_perf(options: argparse.Namespace) -> tuple[dict, list[str]]:
+    map_name, script, views = scene_script(options)
+    script += [views[0]] if views[0] else []
+    script += ["wait 60", f"benchmarkViewSweep 720 {options.sweep_msec}",
+               f"profileFrameWork {options.frames} diagnostics/frontend.csv", f"wait {options.frames + 20}"]
+    variants: list[tuple[str, Path, dict[str, object]]] = [("candidate", options.binary, {})]
+    if options.baseline:
+        variants.insert(0, ("baseline", options.baseline.resolve(), {}))
+    variants.append(("stages-off", options.binary, {"r_parallelFrontEndStages": 0}))
+    samples: dict[str, list[float]] = {name: [] for name, _, _ in variants}
+    rounds: dict[str, list[dict[str, float]]] = {name: [] for name, _, _ in variants}
+    failures: list[str] = []
+    for index in range(options.rounds):
+        for name, binary, extra in (variants if index % 2 == 0 else variants[::-1]):
+            lines = script + (["rendererFrontEndPrepStatus"] if name != "baseline" else [])
+            settings: dict[str, object] = {"r_skipBackEnd": 0 if options.whole_frame else 1, "r_vkValidation": 0, "logFile": 1,
+                                           "r_ignoreGLErrors": 1, "g_showHud": 1}
+            settings.update(extra)
+            game, text, more = run_client(options, binary, f"perf-{tag(options)}-{name}", map_name, lines, settings)
+            failures += more
+            path = game / "diagnostics/frontend.csv"
+            rows = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+            if len(rows) < 3:
+                failures.append(f"{name}: no frame times")
+                continue
+            column = rows[0].split(",").index("drawMs")
+            times = [float(row.split(",")[column]) * 1000.0 for row in rows[2:]]
+            path.unlink()
+            samples[name] += times
+            rounds[name].append({"p50": round(percentile(times, 0.5)), "p99": round(percentile(times, 0.99)),
+                                 "status": last_status(text)})
+    summary = {name: {"frames": len(values), "p50_us": round(percentile(values, 0.5)), "p95_us": round(percentile(values, 0.95)),
+                      "p99_us": round(percentile(values, 0.99)), "mean_us": round(sum(values) / len(values)), "rounds": rounds[name]}
+               for name, values in samples.items() if values}
+    return {"front_end" if not options.whole_frame else "draw": summary}, failures
+
+
+MODES = {"perf": mode_perf, "toggle": mode_toggle, "jobs": mode_jobs, "soak": mode_soak, "horde": mode_horde}
 
 
 def tag(options: argparse.Namespace) -> str:
@@ -389,8 +436,15 @@ def main() -> int:
     parser.add_argument("--need-surfaces", action="store_true", help="the scene must also share deforms or decals")
     parser.add_argument("--no-validation", action="store_true", help="run Vulkan without its validation layer")
     parser.add_argument("--devmap", action="store_true")
-    parser.add_argument("--frames", type=int, default=40, help="jobs: frames before each capture")
-    parser.add_argument("--shots", type=int, default=3, help="jobs: captures of each view")
+    parser.add_argument("--frames", type=int, default=40, help="jobs: frames before each capture; perf: frames timed")
+    parser.add_argument("--shots", type=int, default=2,
+                        help="jobs: captures of each view; hub2 opens a mission notice, on the wall clock, during a third")
+    parser.add_argument("--baseline", type=Path, help="perf: the client to compare with")
+    parser.add_argument("--rounds", type=int, default=3, help="perf: runs of each build")
+    parser.add_argument("--sweep-msec", type=int, default=8000, help="perf: how long two turns of the view take")
+    parser.add_argument("--whole-frame", action="store_true", help="perf: time the back end too")
+    parser.add_argument("--tries", type=int, default=4, help="jobs: pairs of processes to find the same moments in")
+    parser.add_argument("--digest", type=int, default=1, help="jobs: 2 also lists every surface")
     parser.add_argument("--laps", type=int, default=2, help="soak: times through the maps")
     parser.add_argument("--start-wave", type=int, default=12, help="horde: first wave")
     parser.add_argument("--wave-seconds", type=int, default=30)

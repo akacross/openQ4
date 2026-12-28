@@ -21,6 +21,7 @@ version.
 extern idCVar r_parallelFrontEndStages;
 extern idCVar r_parallelFrontEndMinCost;
 extern idCVar r_parallelFrontEndVerify;
+extern idCVar r_stableViewOrder;
 extern idCVar r_showFrontEndDigest;
 
 /*

@@ -31,8 +31,10 @@ idCVar r_parallelFrontEndMinCost( "r_parallelFrontEndMinCost", "120", CVAR_RENDE
 idCVar r_parallelFrontEndVerify( "r_parallelFrontEndVerify", "0", CVAR_RENDERER | CVAR_BOOL,
 	"work out every shared light-interaction result again on the main thread and count differences (rendererFrontEndPrepStatus)" );
 
-idCVar r_showFrontEndDigest( "r_showFrontEndDigest", "0", CVAR_RENDERER | CVAR_BOOL,
-	"print a hash of every view's draw lists and of the front end's counters, for comparing two runs" );
+idCVar r_stableViewOrder( "r_stableViewOrder", "0", CVAR_RENDERER | CVAR_BOOL,
+	"group a view's entities by model name instead of model address, so that two runs of a game draw in the same order" );
+idCVar r_showFrontEndDigest( "r_showFrontEndDigest", "0", CVAR_RENDERER | CVAR_INTEGER,
+	"print hashes of every view's draw lists and of the front end's counters, for comparing two runs: 1 = one line per view, 2 = also one per ambient surface", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
 
 // A batch worth less than this costs more to hand over than to run.
 static const int FRONTEND_PREP_BATCH_NANOSECONDS = 20000;
@@ -417,7 +419,7 @@ R_FrontEndPrep_PrintViewDigest
 ===============
 */
 void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
-	if ( !r_showFrontEndDigest.GetBool() || viewDef == NULL ) {
+	if ( r_showFrontEndDigest.GetInteger() <= 0 || viewDef == NULL ) {
 		return;
 	}
 
@@ -429,9 +431,17 @@ void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef ) {
 
 	frontEndDigest_t ambient = { seed, seed, seed, 0, 0 };
 	for ( int i = 0; i < viewDef->numDrawSurfs; ++i ) {
-		R_Digest_Surf( ambient, viewDef->drawSurfs[i] );
+		const drawSurf_t *surf = viewDef->drawSurfs[i];
+		if ( r_showFrontEndDigest.GetInteger() > 1 ) {
+			frontEndDigest_t one = { seed, seed, seed, 0, 0 };
+			R_Digest_Surf( one, surf );
+			common->Printf( "FRONTEND_SURF %d entity=%d material=%s %s\n", i,
+				surf->space != NULL && surf->space->entityDef != NULL ? surf->space->entityDef->index : -1,
+				surf->material != NULL ? surf->material->GetName() : "none", R_Digest_Text( one ) );
+		}
+		R_Digest_Surf( ambient, surf );
 		// light surfaces have none
-		R_Digest_Bytes( ambient.shading, &viewDef->drawSurfs[i]->sort, sizeof( viewDef->drawSurfs[i]->sort ) );
+		R_Digest_Bytes( ambient.shading, &surf->sort, sizeof( surf->sort ) );
 	}
 
 	frontEndDigest_t lit = { seed, seed, seed, 0, 0 };
