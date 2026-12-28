@@ -1939,7 +1939,7 @@ extern idCVar r_transparencyMaxLayers;		// per-tile ring buffer capacity (layers
 extern idCVar r_transparencyTileSize;		// screen-space tile size in pixels (16..256)
 extern idCVar r_transparencyMinTileCoverage;	// minimum tile coverage for ring-slot eviction (exempts tiny sparks/tracers)
 extern idCVar r_transparencyOpacityCutoff;	// conservative cumulative absorbing opacity threshold per tile (0.5..1.0)
-extern idCVar r_transparencyCapSkip;			// 1 = skip capping while its estimated saving does not repay its cost
+extern idCVar r_transparencyCapSkip;			// 0 = always cap, 1 = skip capping while its estimated saving does not repay its cost, 2 = never cap
 extern idCVar r_showTransparencyOverdraw;	// 0 = off, 1 = screen-tile heatmap overlay, 2 = periodic console telemetry
 extern idCVar r_enhancedMaterials;		// 1 = use enhanced GLSL interaction shading for stock materials when supported
 extern idCVar r_enhancedMaterialNormalScale;	// tangent-space normal XY scale when enhanced material shading is enabled

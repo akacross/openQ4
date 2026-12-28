@@ -13,7 +13,7 @@ Both features are off by default and act on BSE particle surfaces only.
 | `r_transparencyTileSize` | `64` | tile edge in pixels; the default doubles at 1440p and triples at 4K |
 | `r_transparencyMinTileCoverage` | `0.20` | smaller particles are never dropped |
 | `r_transparencyOpacityCutoff` | `0.96` | smoke this opaque ends a tile early |
-| `r_transparencyCapSkip` | `1` | leaves a view uncapped while capping it would not repay its CPU time |
+| `r_transparencyCapSkip` | `1` | `1` leaves a view uncapped while capping it would not repay its CPU time; `0` always caps; `2` never caps and only sorts, which is the picture a fade starts from |
 | `r_showTransparencyOverdraw` | `0` | `1` draws the tile heat map, `2` prints statistics |
 
 `rendererTransparencyStatus [verbose|capture]` prints the last view's numbers.
@@ -60,7 +60,9 @@ needed for display and turns the early reject off, so it follows
 ## When capping is skipped
 
 `r_transparencyCapSkip` compares the expected fill saving, priced per pixel by
-GPU class, with the expected CPU cost.
+GPU class (`GpuNanosecondsPerPixel`), with the expected CPU cost
+(`EstimateCapCostNs`). Both prices were measured in running games. They only
+decide whether capping runs, never what it draws.
 
 - A view that is not capped is still sorted. Going back to the classic draw
   order would show as a jump.

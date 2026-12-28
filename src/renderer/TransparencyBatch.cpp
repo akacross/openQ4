@@ -18,8 +18,8 @@ namespace {
 static constexpr int TRANSPARENCY_MAX_DIAG_MATERIALS = 16;
 static constexpr float TRANSPARENCY_SMOKE_CELL_SIZE = 256.0f;
 
-// Primitives below this count are gathered and projected on the calling thread.
-static constexpr int TRANSPARENCY_PARALLEL_PRIMS = 512;
+// Below this count waking the workers takes longer than they save.
+static constexpr int TRANSPARENCY_PARALLEL_PRIMS = 1536;
 
 // Views that keep a cap governor: splitscreen seats plus a few spare ids.
 static constexpr int TRANSPARENCY_MAX_GOVERNED_VIEWS = 8;
@@ -128,6 +128,7 @@ struct viewGovernor_t {
 };
 
 struct transparencyDiagEntry_t {
+	const idMaterial *	material;		// only compared, it may be gone when the entry is printed
 	char	materialName[96];
 	int		stream;
 	int		sourceSurfs;
@@ -702,21 +703,21 @@ static void GatherPrims( int begin, int end ) {
 ====================
 GpuNanosecondsPerPixel
 
-What a blended full-screen pixel of particle fill roughly costs. Only the
-decision whether capping is worth its CPU time depends on it.
+What a blended pixel of particle fill roughly costs. Only the decision whether
+capping is worth its CPU time depends on it. The discrete and integrated values
+were measured on a GeForce RTX 4060 Laptop and an Iris Xe.
 ====================
 */
 static double GpuNanosecondsPerPixel( void ) {
 	switch ( glConfig.gpuClass ) {
 		case RendererGpuClass::Discrete:
-			return 0.02;
-		case RendererGpuClass::Integrated:
-			return 0.12;
+			return 0.011;
 		case RendererGpuClass::Virtual:
 		case RendererGpuClass::Software:
 			return 1.0;
+		case RendererGpuClass::Integrated:
 		default:
-			return 0.05;
+			return 0.028;
 	}
 }
 
@@ -812,9 +813,8 @@ static void RecordDiagMaterial( transparencyFrameStats_t &st,
 	if ( mat == NULL ) {
 		return;
 	}
-	const char *name = mat->GetName();
 	for ( int i = 0; i < st.diagCount; ++i ) {
-		if ( st.diag[i].stream == stream && idStr::Cmp( st.diag[i].materialName, name ) == 0 ) {
+		if ( st.diag[i].stream == stream && st.diag[i].material == mat ) {
 			st.diag[i].emittedRuns++;
 			st.diag[i].emittedTris += emittedTris;
 			return;
@@ -822,7 +822,8 @@ static void RecordDiagMaterial( transparencyFrameStats_t &st,
 	}
 	if ( st.diagCount < TRANSPARENCY_MAX_DIAG_MATERIALS ) {
 		transparencyDiagEntry_t &d = st.diag[st.diagCount++];
-		idStr::Copynz( d.materialName, name, sizeof( d.materialName ) );
+		d.material = mat;
+		idStr::Copynz( d.materialName, mat->GetName(), sizeof( d.materialName ) );
 		d.stream = stream;
 		d.sourceSurfs = sourceSurfs;
 		d.emittedRuns = 1;
@@ -1267,7 +1268,8 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 	// Decide whether to cap. A view that is not capped is still sorted, because
 	// going back to the classic draw order would show.
 	int capFade = overdrawCapEnabled ? 0 : -1;
-	if ( overdrawCapEnabled && r_transparencyCapSkip.GetBool() && overlay == NULL ) {
+	const int capSkip = r_transparencyCapSkip.GetInteger();
+	if ( overdrawCapEnabled && capSkip != 0 && overlay == NULL ) {
 		viewGovernor_t *slot = mainView ? &FindViewGovernor( viewDef ) : g_mainGovernor;
 		if ( mainView && slot->lastFrame != tr.frameCount ) {
 			CapEstimate_t estimate;
@@ -1280,7 +1282,13 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 			viewStats.estimatedPeakLayers = estimate.peakLayers;
 			viewStats.estimatedSavedNs = estimate.savedAreaPx * GpuNanosecondsPerPixel();
 			viewStats.estimatedCostNs = EstimateCapCostNs( estimate );
-			capFade = StepTransparencyCapGovernor( slot->governor, estimate, viewStats.estimatedSavedNs, viewStats.estimatedCostNs );
+			if ( capSkip == 1 ) {
+				capFade = StepTransparencyCapGovernor( slot->governor, estimate, viewStats.estimatedSavedNs, viewStats.estimatedCostNs );
+			} else {
+				slot->governor.Clear();
+				slot->governor.onScreen = true;		// so that going to 1 fades the cap in
+				capFade = -1;
+			}
 			slot->lastFrame = tr.frameCount;
 			g_mainGovernor = slot;
 		} else {
@@ -1431,7 +1439,7 @@ void R_TransparencyBatch_Status_f( const idCmdArgs &args ) {
 		st.emittedScreenPixels,
 		fillSavedPct,
 		st.cpuUsec,
-		r_transparencyCapSkip.GetBool() ? 1 : 0,
+		r_transparencyCapSkip.GetInteger(),
 		st.capRan ? 1 : 0,
 		st.capFade,
 		st.estimatedSavedNs * 0.001,

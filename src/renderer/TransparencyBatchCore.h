@@ -1392,17 +1392,16 @@ struct SchedNode_t {
 };
 
 struct OpenBucket_t {
-	uint64_t				stateKey;
-	uint32_t				stateIndex;
-	TransparencyStream_t	stream;
-	uint8_t					minX;
-	uint8_t					maxX;
-	uint8_t					minY;
-	uint8_t					maxY;
-	float					maxDepth;
-	uint32_t				headNode;
-	uint32_t				tailNode;
-	uint32_t				firstOrder;
+	uint64_t	stateKey;
+	uint32_t	stateIndex;
+	uint32_t	count;
+	float		maxDepth;
+	uint32_t	headNode;		// also tells which of two buckets was opened first
+	uint32_t	tailNode;
+	uint8_t		minX;
+	uint8_t		maxX;
+	uint8_t		minY;
+	uint8_t		maxY;
 };
 
 struct FlushedRun_t {
@@ -1469,7 +1468,7 @@ struct TransparencyBatchWorkspace_t {
 	std::vector<detail::ClipColumn_t>		clipColumns;
 
 	std::vector<detail::SchedNode_t>		schedNodes;
-	std::vector<detail::OpenBucket_t>		openBuckets;
+	std::vector<detail::OpenBucket_t>		openBuckets[2];	// by TransparencyStream_t, oldest first
 	std::vector<detail::FlushedRun_t>		flushedRuns;
 	std::vector<detail::StreamEmitItem_t>	streamItems[2];
 	std::vector<openq4::bse::ParticleEmitSpan> emitSpans;
@@ -1696,9 +1695,10 @@ inline void EstimateTransparencyCap( int begin, int end, TransparencyBatchWorksp
 	}
 }
 
-// Processing time that capping adds to sorting and writing the primitives.
+// Processing time that capping adds to sorting and writing the primitives, as
+// measured in running games on a laptop CPU.
 static inline double EstimateCapCostNs( const CapEstimate_t &estimate ) {
-	return 2000.0 + 60.0 * estimate.prims;
+	return 20000.0 + 60.0 * estimate.prims;
 }
 
 /*
@@ -2393,98 +2393,116 @@ static inline void KeepAllPrims( int visibleCount, TransparencyBatchWorkspace_t 
 */
 static constexpr uint32_t INVALID_NODE = 0xFFFFFFFFu;
 
-static inline void FlushOpenBucket( TransparencyBatchWorkspace_t &ws, size_t bucketIndex ) {
-	const OpenBucket_t b = ws.openBuckets[bucketIndex];
-	// Preserve deterministic relative order of remaining buckets by erasing cleanly.
-	ws.openBuckets.erase( ws.openBuckets.begin() + static_cast<std::ptrdiff_t>( bucketIndex ) );
-	std::vector<StreamEmitItem_t> &items = ws.streamItems[b.stream];
+static inline void FlushOpenBucket( TransparencyBatchWorkspace_t &ws, int stream, size_t bucketIndex ) {
+	std::vector<OpenBucket_t> &open = ws.openBuckets[stream];
+	const OpenBucket_t b = open[bucketIndex];
+	open.erase( open.begin() + static_cast<std::ptrdiff_t>( bucketIndex ) );
+	std::vector<StreamEmitItem_t> &items = ws.streamItems[stream];
 	const uint32_t itemBegin = static_cast<uint32_t>( items.size() );
-	for ( uint32_t n = b.headNode; n != INVALID_NODE; n = ws.schedNodes[n].nextNode ) {
+	items.resize( static_cast<size_t>( itemBegin ) + b.count );
+	StreamEmitItem_t *item = items.data() + itemBegin;
+	for ( uint32_t n = b.headNode; n != INVALID_NODE; n = ws.schedNodes[n].nextNode, ++item ) {
 		const Survivor_t &s = ws.survivors[ws.schedNodes[n].survivor];
-		uint32_t vertCount;
-		uint32_t indexCount;
+		item->primIndex = s.primIndex;
+		item->clipSlice = s.clipSlice;
+		item->strength = s.strength;
 		if ( s.clipSlice == NOT_CLIPPED ) {
-			vertCount = ws.prepared[s.primIndex].vertCount;
-			indexCount = ( vertCount == 4u ) ? 6u : 3u;
+			item->vertCount = ws.prepared[s.primIndex].vertCount;
+			item->indexCount = ( item->vertCount == 4u ) ? 6u : 3u;
 		} else {
-			vertCount = ws.clipSlices[s.clipSlice].vertCount;
-			indexCount = ws.clipSlices[s.clipSlice].indexCount;
+			item->vertCount = ws.clipSlices[s.clipSlice].vertCount;
+			item->indexCount = ws.clipSlices[s.clipSlice].indexCount;
 		}
-		items.push_back( { s.primIndex, s.clipSlice, 0u, vertCount, 0u, indexCount, s.strength } );
 	}
-	ws.flushedRuns.push_back( { b.stateKey, b.stateIndex, b.stream, itemBegin,
-		static_cast<uint32_t>( items.size() ) - itemBegin } );
+	ws.flushedRuns.push_back( { b.stateKey, b.stateIndex, static_cast<TransparencyStream_t>( stream ), itemBegin, b.count } );
 }
 
 static inline void ScheduleSurvivors( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
-	ws.streamItems[STREAM_ABSORBING].clear();
-	ws.streamItems[STREAM_EMISSIVE].clear();
-	ws.schedNodes.clear();
-	ws.openBuckets.clear();
+	const size_t count = ws.survivors.size();
+	for ( int s = 0; s < 2; ++s ) {
+		ws.streamItems[s].clear();
+		ws.streamItems[s].reserve( count );
+		ws.openBuckets[s].clear();
+	}
+	EnsureSize( ws.schedNodes, count );
 	ws.flushedRuns.clear();
 	const bool batching = ws.config.enableBatching;
 
-	for ( size_t order = ws.survivors.size(); order-- > 0u; ) {
+	uint32_t node = 0u;
+	for ( size_t order = count; order-- > 0u; ++node ) {
 		const uint32_t primIndex = ws.survivors[order].primIndex;
 		const PreparedPrim_t &p = ws.prepared[primIndex];
 		const PrimAttributes_t &a = set.attributes[primIndex];
-		// Coalesce tightly co-located particles swirling inside the same emitter volume
-		// (within max(24 units, 10% of view depth)) while strictly flushing whenever a
-		// deeper overlapping layer sits meaningfully behind foreground smoke/fire!
-		const float flushDepthTol = MaxF( 24.0f, 0.10f * p.viewDepth );
+		const int stream = p.stream;
 
-		size_t match = 0u;
-		bool matched = false;
-		for ( size_t b = 0; b < ws.openBuckets.size(); ) {
-			const OpenBucket_t &ob = ws.openBuckets[b];
-			const bool sameState = ob.stream == p.stream && ob.stateIndex == a.stateIndex;
-			bool flush = false;
-			if ( !batching ) {
-				flush = !sameState;		// keep the exact order, merging only neighbours
-			} else if ( !sameState && ( ob.stream == STREAM_ABSORBING || p.stream == STREAM_ABSORBING ) ) {
-				flush = ( ob.maxDepth - p.viewDepth ) > flushDepthTol
-					&& !( ob.maxX < p.tileMinX || p.tileMaxX < ob.minX || ob.maxY < p.tileMinY || p.tileMaxY < ob.minY );
+		if ( !batching ) {
+			// Keep the exact order, merging only neighbours. One bucket is open.
+			for ( int s = 0; s < 2; ++s ) {
+				if ( !ws.openBuckets[s].empty() && ( s != stream || ws.openBuckets[s][0].stateIndex != a.stateIndex ) ) {
+					FlushOpenBucket( ws, s, 0u );
+				}
 			}
-			if ( flush ) {
-				FlushOpenBucket( ws, b );	// the next bucket moves into this place
-				continue;
+		} else {
+			// Coalesce tightly co-located particles swirling inside the same emitter volume
+			// (within max(24 units, 10% of view depth)) while strictly flushing whenever a
+			// deeper overlapping layer sits meaningfully behind foreground smoke/fire!
+			// Emissive buckets never have to make way for an emissive primitive.
+			const float flushDepthTol = MaxF( 24.0f, 0.10f * p.viewDepth );
+			size_t at[2] = { 0u, ( stream == STREAM_ABSORBING ) ? 0u : ws.openBuckets[STREAM_EMISSIVE].size() };
+			for ( ;; ) {
+				const bool more[2] = { at[0] < ws.openBuckets[0].size(), at[1] < ws.openBuckets[1].size() };
+				if ( !more[0] && !more[1] ) {
+					break;
+				}
+				// In the order in which the buckets were opened.
+				const int s = ( more[0] && ( !more[1] || ws.openBuckets[0][at[0]].headNode < ws.openBuckets[1][at[1]].headNode ) ) ? 0 : 1;
+				const OpenBucket_t &ob = ws.openBuckets[s][at[s]];
+				if ( ( ob.maxDepth - p.viewDepth ) > flushDepthTol
+						&& !( ob.maxX < p.tileMinX || p.tileMaxX < ob.minX || ob.maxY < p.tileMinY || p.tileMaxY < ob.minY )
+						&& !( s == stream && ob.stateIndex == a.stateIndex ) ) {
+					FlushOpenBucket( ws, s, at[s] );	// the next bucket moves into this place
+				} else {
+					++at[s];
+				}
 			}
-			if ( sameState ) {
-				match = b;
-				matched = true;
-			}
-			++b;
 		}
 
-		const uint32_t node = static_cast<uint32_t>( ws.schedNodes.size() );
-		ws.schedNodes.push_back( { static_cast<uint32_t>( order ), INVALID_NODE } );
-		if ( matched ) {
-			OpenBucket_t &ob = ws.openBuckets[match];
-			ws.schedNodes[ob.tailNode].nextNode = node;
-			ob.tailNode = node;
-			ob.minX = ( p.tileMinX < ob.minX ) ? p.tileMinX : ob.minX;
-			ob.maxX = ( p.tileMaxX > ob.maxX ) ? p.tileMaxX : ob.maxX;
-			ob.minY = ( p.tileMinY < ob.minY ) ? p.tileMinY : ob.minY;
-			ob.maxY = ( p.tileMaxY > ob.maxY ) ? p.tileMaxY : ob.maxY;
-			ob.maxDepth = MaxF( ob.maxDepth, p.viewDepth );
+		ws.schedNodes[node] = { static_cast<uint32_t>( order ), INVALID_NODE };
+		std::vector<OpenBucket_t> &open = ws.openBuckets[stream];
+		OpenBucket_t *match = nullptr;
+		for ( OpenBucket_t &ob : open ) {
+			if ( ob.stateIndex == a.stateIndex ) {
+				match = &ob;
+				break;
+			}
+		}
+		if ( match != nullptr ) {
+			ws.schedNodes[match->tailNode].nextNode = node;
+			match->tailNode = node;
+			match->count++;
+			match->minX = ( p.tileMinX < match->minX ) ? p.tileMinX : match->minX;
+			match->maxX = ( p.tileMaxX > match->maxX ) ? p.tileMaxX : match->maxX;
+			match->minY = ( p.tileMinY < match->minY ) ? p.tileMinY : match->minY;
+			match->maxY = ( p.tileMaxY > match->maxY ) ? p.tileMaxY : match->maxY;
+			match->maxDepth = MaxF( match->maxDepth, p.viewDepth );
 		} else {
-			ws.openBuckets.push_back( { a.stateKey, a.stateIndex, p.stream,
-				p.tileMinX, p.tileMaxX, p.tileMinY, p.tileMaxY, p.viewDepth, node, node, node } );
+			open.push_back( { a.stateKey, a.stateIndex, 1u, p.viewDepth, node, node,
+				p.tileMinX, p.tileMaxX, p.tileMinY, p.tileMaxY } );
 		}
 	}
 
 	// Flush remaining open buckets in strict back-to-front order (by first member)
 	// so deeper emissives never flush on top of nearer foreground absorbing smoke!
-	std::sort( ws.openBuckets.begin(), ws.openBuckets.end(), []( const OpenBucket_t &a, const OpenBucket_t &b ) {
-		return a.firstOrder < b.firstOrder;
-	} );
-	while ( !ws.openBuckets.empty() ) {
-		FlushOpenBucket( ws, 0u );
+	while ( !ws.openBuckets[0].empty() || !ws.openBuckets[1].empty() ) {
+		const bool absorbingFirst = !ws.openBuckets[0].empty()
+			&& ( ws.openBuckets[1].empty() || ws.openBuckets[0][0].headNode < ws.openBuckets[1][0].headNode );
+		FlushOpenBucket( ws, absorbingFirst ? 0 : 1, 0u );
 	}
 }
 
 // Assigns every item its place in the shared vertex buffer and its stream's
 // index buffer (BSE_ParallelEmit.h contract), then builds the draw runs.
+template <class V>
 static inline void CompactRuns( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
 	for ( int s = 0; s < 2; ++s ) {
 		std::vector<StreamEmitItem_t> &items = ws.streamItems[s];
@@ -2526,24 +2544,24 @@ static inline void CompactRuns( const PrimitiveSet_t &set, TransparencyBatchWork
 		run.firstIndex = items[fr.itemBegin].baseIndex;
 		run.indexCount = 0u;
 		run.sourcePrimCount = end - fr.itemBegin;
-		for ( int c = 0; c < 3; ++c ) {
-			run.boundsMin[c] = 1e30f;
-			run.boundsMax[c] = -1e30f;
-		}
-		auto grow = [&run]( const float *xyz ) {
-			for ( int c = 0; c < 3; ++c ) {
-				run.boundsMin[c] = MinF( run.boundsMin[c], xyz[c] );
-				run.boundsMax[c] = MaxF( run.boundsMax[c], xyz[c] );
-			}
-		};
+		typename V::F boundsMin = V::Set( 1e30f );
+		typename V::F boundsMax = V::Set( -1e30f );
 		for ( uint32_t i = fr.itemBegin; i < end; ++i ) {
 			const StreamEmitItem_t &item = items[i];
 			run.indexCount += item.indexCount;
 			for ( uint32_t v = 0; v < item.vertCount; ++v ) {
-				grow( ( item.clipSlice == NOT_CLIPPED ) ? set.positions[item.primIndex].xyz[v]
+				// The fourth float is padding or the first texture coordinate.
+				const typename V::F xyz = V::Load( ( item.clipSlice == NOT_CLIPPED ) ? set.positions[item.primIndex].xyz[v]
 					: ws.clipScratchVerts[ws.clipSlices[item.clipSlice].vertOffset + v].xyz );
+				boundsMin = V::Min( boundsMin, xyz );
+				boundsMax = V::Max( boundsMax, xyz );
 			}
 		}
+		float lanes[4];
+		V::Store( lanes, boundsMin );
+		std::memcpy( run.boundsMin, lanes, sizeof( run.boundsMin ) );
+		V::Store( lanes, boundsMax );
+		std::memcpy( run.boundsMax, lanes, sizeof( run.boundsMax ) );
 		run.emittedTriCount = run.indexCount / 3u;
 
 		// Neighbouring runs of one state can meet once the last buckets are flushed.
@@ -2647,7 +2665,11 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 		detail::CapTilesForGrid<detail::NativeVec4>( set, visibleCount, touchRows, ws, fetchVerts );
 	}
 	detail::ScheduleSurvivors( set, ws );
-	detail::CompactRuns( set, ws );
+	if ( cfg.simdLevel == SIMD_LEVEL_SCALAR ) {
+		detail::CompactRuns<detail::ScalarVec4>( set, ws );
+	} else {
+		detail::CompactRuns<detail::NativeVec4>( set, ws );
+	}
 
 	ws.stats.emittedVerts = static_cast<int>( ws.emittedVerts );
 	ws.stats.emittedAbsorbingTris = static_cast<int>( ws.emittedIndexes[STREAM_ABSORBING] / 3u );

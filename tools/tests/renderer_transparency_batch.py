@@ -315,26 +315,21 @@ def case_parity(args, api: str, errors: list[str]) -> dict:
     return report
 
 
-FADES = {"both": ("r_transparencyBatching 1", "r_transparencyMaxLayers 8"),
-         "cap": ("r_transparencyBatching 0", "r_transparencyMaxLayers 4")}
+FADES = {"both": ("r_transparencyBatching 1",), "cap": ("r_transparencyBatching 0",)}
 
 
 def case_fade(args, api: str, errors: list[str]) -> dict:
     """Captures every frame while the cap comes in, next to the frames of the moving scene."""
-    frames, moving = 80, 17
-    # Effects that were out of view once do not come back exactly as they were.
-    lines = scene_lines("effects") + [DISTANT_VIEW, "wait 40", ARENA_VIEW, "wait 6"]
+    frames, moving = 80, 65
+    lines = scene_lines("effects")
     for name, cvars in FADES.items():
-        # The view has to be on screen without a cap before one can fade in.
-        lines += [*RESET, *cvars, "r_transparencyCapSkip 0", "wait 4", shot(f"{name}_uncapped"),
-                  "r_transparencyOverdrawCap 1", "wait 4", shot(f"{name}_capped"),
-                  DISTANT_VIEW, "wait 4", "r_transparencyCapSkip 1", "wait 80", f"echo TB_{name}_away",
-                  "rendererTransparencyStatus", shot(f"{name}_away"), ARENA_VIEW, "wait 1"]
+        lines += [*RESET, *cvars, "r_transparencyOverdrawCap 1", "r_transparencyCapSkip 0", "wait 4", shot(f"{name}_capped"),
+                  "r_transparencyCapSkip 2", "wait 4", shot(f"{name}_uncapped"), "r_transparencyCapSkip 1"]
         lines += [shot(f"{name}_{i:02d}") for i in range(frames)]
         lines += [f"echo TB_{name}", "rendererTransparencyStatus"]
     for name, cvars in FADES.items():
         for cap in (0, 1):
-            lines += [*RESET, *cvars, "r_transparencyCapSkip 0", f"r_transparencyOverdrawCap {cap}", "g_stopTime 0"]
+            lines += [*RESET, *cvars, "r_transparencyOverdrawCap 1", f"r_transparencyCapSkip {0 if cap else 2}", "g_stopTime 0"]
             for i in range(moving):
                 lines += ["wait 1", shot(f"moving_{name}_{cap}_{i}")]
     out = args.out / f"fade_{api}"
@@ -342,21 +337,20 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
     errors += log_errors(text, out.name)
     report: dict[str, object] = {}
     for name in FADES:
-        shots = [picture(out, f"{name}_{i:02d}") for i in range(frames)]
-        uncapped, capped, away = (picture(out, f"{name}_{kind}") for kind in ("uncapped", "capped", "away"))
-        while len(shots) > 2 and difference(shots[0], away)["mean"] < difference(shots[0], capped)["mean"]:
-            shots.pop(0)
+        uncapped, capped = (picture(out, f"{name}_{kind}") for kind in ("uncapped", "capped"))
+        shots = [uncapped] + [picture(out, f"{name}_{i:02d}") for i in range(frames)]
         steps = [difference(a, b) for a, b in zip(shots, shots[1:])]
         motion = {}
         for cap in (0, 1):
             names = [f"moving_{name}_{cap}_{i}" for i in range(moving)]
             motion[cap] = [difference(picture(out, a), picture(out, b))["mean"] for a, b in zip(names, names[1:])]
         fading = [step["mean"] for step in steps if step["mean"] > 0.0] or [0.0]
-        row = {"frames": len(shots), "one_step": difference(uncapped, capped), "starts_uncapped": difference(uncapped, shots[0]),
+        row = {"frames": len(shots), "one_step": difference(uncapped, capped),
                "ends_capped": sha(shots[-1]) == sha(capped), "end_difference": difference(shots[-1], capped),
                "average_step": statistics.mean(fading), "largest_step": max(fading),
-               "motion_uncapped": {"average": statistics.mean(motion[0]), "largest": max(motion[0])},
-               "motion_capped": {"average": statistics.mean(motion[1]), "largest": max(motion[1])},
+               "fade_top": sorted(fading)[-6:],
+               **{f"motion_{kind}": {"average": statistics.mean(motion[cap]), "largest": max(motion[cap]),
+                                     "top": sorted(motion[cap])[-6:]} for cap, kind in enumerate(("uncapped", "capped"))},
                "steps": [[step["changed"], step["max"], step["mean"]] for step in steps],
                "status": statuses(text).get(name, {})}
         report[name] = row
@@ -404,21 +398,17 @@ def case_stress(args, api: str, errors: list[str]) -> dict:
         errors += log_errors(text, out.name)
         report[f"render_thread_{thread}"] = {"status": statuses(text)}
 
-    # Runs that agree on the picture without the features have to agree on the one with them.
-    lines = scene_lines("effects") + [shot("off"), *on, "wait 6", shot("on")]
-    pictures: dict[int, set[tuple[str, str]]] = {thread: set() for thread in threads}
-    for _ in range(args.attempts if len(threads) > 1 else 0):
+    if api == "vulkan":
+        # The same frozen frame in every mode of one process.
+        lines = scene_lines("effects")
         for thread in threads:
-            out = args.out / f"threads_{api}_{thread}"
-            text = run_client(args.binary, api, out, lines, cvars={**args.device, **repeatable("effects"), "r_vkRenderThread": thread})
-            errors += log_errors(text, out.name)
-            pictures[thread].add((sha(picture(out, "off")), sha(picture(out, "on"))))
-        if set.intersection(*pictures.values()):
-            break
-    else:
-        if len(threads) > 1:
-            errors.append(f"stress {api}: no picture that every r_vkRenderThread mode draws")
-    report["pictures"] = {thread: sorted(found) for thread, found in pictures.items()}
+            lines += [f"r_vkRenderThread {thread}", *RESET, "wait 20", shot(f"off_{thread}"), *on, "wait 20", shot(f"on_{thread}")]
+        out = args.out / f"threads_{api}"
+        text = run_client(args.binary, api, out, lines, cvars=args.device)
+        errors += log_errors(text, out.name)
+        report["pictures"] = {state: [sha(picture(out, f"{state}_{thread}")) for thread in threads] for state in ("off", "on")}
+        if any(len(set(found)) != 1 for found in report["pictures"].values()):
+            errors.append(f"stress {api}: the picture depends on r_vkRenderThread")
     return report
 
 
