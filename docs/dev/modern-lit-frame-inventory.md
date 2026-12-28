@@ -647,7 +647,8 @@ The corridor now names its first reason for refusing a view in the
 | `unlit-ambient-linear-scene:<material>`, `unlit-ambient-baked-order:<material>` | an unlit/translucent ambient surface in the laboratory linear scene, or a modulating pre-fog decal over baked light-grid irradiance |
 | `rollback-unlit-ambient:<material>`, `rollback-translucent:<material>` | bit 16 (unlit ambient) or bit 32 (lit translucent) of `r_rendererModernClassicShapes` is cleared |
 | `material-shape:<material>` | a classic forward material is outside the corridor's class |
-| `depth-hack`, `negative-scale`, `second-view`, `viewport` | the draw or the frame's views are outside its single full-size root view |
+| `rollback-depth-hack:<material>` | bit 1024 is cleared and the view shows a view weapon or another depth-hacked entity |
+| `negative-scale`, `second-view`, `viewport` | the draw or the frame's views are outside its single full-size root view |
 | `cutout-stage`, `baked-light-stage`, `rollback-stages` | step 1's single-stage sampling cannot stand for the material, or bit 1 is cleared |
 | `no-classic-fixed-surface` | nothing needs the corridor (not a refusal: the forward pass owns the diffuse class) |
 | `overbright` | the light scale needs an overbright pass |

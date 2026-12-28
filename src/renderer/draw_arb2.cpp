@@ -50,6 +50,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "GpuSkinning.h"
 #include "GLPixelTransferScope.h"
 #include "ModernClusteredLighting.h"
+#include "ModernGLExecutor.h"
 #include "ClassicInteractionDomain.h"
 #include "RendererMetrics.h"
 
@@ -2253,6 +2254,15 @@ static shadowDebugOverlayProgram_t	g_shadowDebugOverlayProgram = { 0, 0, 0, -1, 
 static const char *	g_receiverProgramDefines = NULL;
 static const char *	g_receiverProgramVertexLibrary = NULL;
 static const char *	g_receiverProgramFragmentLibrary = NULL;
+// The modern corridor's variants of the two receiver programs. They light
+// geometry whose depth a modern program laid down, so they have to reach the
+// same depth bit for bit: "invariant" holds the compiler to the order the
+// matrices are multiplied in, and the classic sources' GLSL 1.10 has no such
+// word. Far from the origin another order moves a near surface by several depth
+// units. ARB2's own programs stay as they are and match ftransform().
+static bool				g_receiverProgramCorridor = false;
+static shadowMapProgram_t		g_shadowMapCorridorProgram = { 0, 0, 0, -1, false };
+static pointShadowMapProgram_t	g_pointShadowMapCorridorProgram = { 0, 0, 0, -1, false };
 static shadowMapProgram_t		g_shadowMapPBRProgram = { 0, 0, 0, -1, false };
 static pointShadowMapProgram_t	g_pointShadowMapPBRProgram = { 0, 0, 0, -1, false };
 static glPBRReceiverUniforms_t	g_shadowMapPBRUniforms;
@@ -2266,6 +2276,12 @@ static bool		g_shadowMapPBRAttemptParallax = false;
 static bool		g_pointShadowMapPBRAttemptParallax = false;
 // Set while a PBR variant runs its receiver pass over the owned surfaces.
 static const glPBRReceiverUniforms_t *g_activeReceiverPBRUniforms = NULL;
+
+// The PBR variants are still the classic sources' GLSL 1.10, so their depth
+// only comes close to a modern program's.
+static bool RB_ShadowMapReceiverDepthExact( void ) {
+	return g_receiverProgramCorridor && g_activeReceiverPBRUniforms == NULL;
+}
 static void RB_ShadowMapFreePBRPrograms( void );
 static idImage *			g_shadowMapDepthImage = NULL;
 static idRenderTexture *	g_shadowMapRenderTexture = NULL;
@@ -5776,6 +5792,13 @@ static void RB_PointShadowMapFreeProgram( void ) {
 	memset( &g_pointShadowMapProgram, 0, sizeof( g_pointShadowMapProgram ) );
 }
 
+static void RB_ShadowMapFreeCorridorPrograms( void ) {
+	RB_FreeARBProgramObjects( g_shadowMapCorridorProgram.programObject, g_shadowMapCorridorProgram.vertexShaderObject, g_shadowMapCorridorProgram.fragmentShaderObject );
+	memset( &g_shadowMapCorridorProgram, 0, sizeof( g_shadowMapCorridorProgram ) );
+	RB_FreeARBProgramObjects( g_pointShadowMapCorridorProgram.programObject, g_pointShadowMapCorridorProgram.vertexShaderObject, g_pointShadowMapCorridorProgram.fragmentShaderObject );
+	memset( &g_pointShadowMapCorridorProgram, 0, sizeof( g_pointShadowMapCorridorProgram ) );
+}
+
 static void RB_PointShadowMapFreeCasterProgram( void ) {
 	RB_FreeARBProgramObjects( g_pointShadowCasterProgram.programObject, g_pointShadowCasterProgram.vertexShaderObject, g_pointShadowCasterProgram.fragmentShaderObject );
 	memset( &g_pointShadowCasterProgram, 0, sizeof( g_pointShadowCasterProgram ) );
@@ -5801,6 +5824,8 @@ static void RB_ShadowMapDestroyRenderTexture( idRenderTexture *&renderTexture ) 
 
 static void RB_ShadowMapResetProgramStateNoGL( void ) {
 	memset( &g_shadowMapProgram, 0, sizeof( g_shadowMapProgram ) );
+	memset( &g_shadowMapCorridorProgram, 0, sizeof( g_shadowMapCorridorProgram ) );
+	memset( &g_pointShadowMapCorridorProgram, 0, sizeof( g_pointShadowMapCorridorProgram ) );
 	memset( &g_shadowMapCasterProgram, 0, sizeof( g_shadowMapCasterProgram ) );
 	memset( &g_translucentShadowCasterProgram, 0, sizeof( g_translucentShadowCasterProgram ) );
 	RB_MaterialInteractionResetProgramState();
@@ -5819,6 +5844,7 @@ void RB_ShutdownShadowMapResources( void ) {
 	RB_GLPBR_Shutdown();
 	if ( glConfig.isInitialized ) {
 		RB_ShadowMapFreeProgram();
+		RB_ShadowMapFreeCorridorPrograms();
 		RB_ShadowMapFreeCasterProgram();
 		RB_TranslucentShadowMapFreeCasterProgram();
 		RB_MaterialInteractionFreeProgram();
@@ -6131,9 +6157,11 @@ enum shadowProgramSlot_t {
 	SHADOW_PROGRAM_SLOT_POINT_CASTER,
 	SHADOW_PROGRAM_SLOT_POINT_TRANSLUCENT_CASTER,
 	SHADOW_PROGRAM_SLOT_DEBUG_OVERLAY,
+	SHADOW_PROGRAM_SLOT_CORRIDOR_RECEIVER,
+	SHADOW_PROGRAM_SLOT_CORRIDOR_POINT_RECEIVER,
 	SHADOW_PROGRAM_SLOT_COUNT
 };
-static int g_shadowProgramFailedAttempt[SHADOW_PROGRAM_SLOT_COUNT] = { -1, -1, -1, -1, -1, -1, -1 };
+static int g_shadowProgramFailedAttempt[SHADOW_PROGRAM_SLOT_COUNT] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 
 static void RB_ShadowProgramResetFailedAttempts( void ) {
 	for ( int i = 0; i < SHADOW_PROGRAM_SLOT_COUNT; i++ ) {
@@ -6173,7 +6201,8 @@ static const char *programBaseName = "glprogs/shadow_interaction";
 	if ( g_shadowMapProgram.programObject != 0 && g_shadowMapProgram.programGeneration == tr.videoRestartCount && g_shadowMapProgram.depthCompareMode == depthCompareMode ) {
 		return g_shadowMapProgram.programValid;
 	}
-	const int attemptSlot = g_receiverProgramDefines == NULL ? SHADOW_PROGRAM_SLOT_RECEIVER : -1;
+	const int attemptSlot = g_receiverProgramDefines != NULL ? -1
+		: ( g_receiverProgramCorridor ? SHADOW_PROGRAM_SLOT_CORRIDOR_RECEIVER : SHADOW_PROGRAM_SLOT_RECEIVER );
 	const int attemptKey = RB_ShadowProgramAttemptKey( depthCompareMode ? 1 : 0 );
 	if ( RB_ShadowProgramAttemptFailed( attemptSlot, attemptKey ) ) {
 		return false;
@@ -6212,6 +6241,8 @@ static const char *programBaseName = "glprogs/shadow_interaction";
 		idStr extraSig = depthCompareMode ? "cmp=1;" : "cmp=0;";
 		if ( g_receiverProgramDefines != NULL ) {
 			extraSig += g_receiverProgramDefines;
+		} else if ( g_receiverProgramCorridor ) {
+			extraSig += "corridor;";
 		}
 		if ( g_receiverProgramVertexLibrary != NULL ) {
 			extraSig += ";vlib=";
@@ -6233,7 +6264,10 @@ static const char *programBaseName = "glprogs/shadow_interaction";
 	} else {
 		vertexShader = glCreateShaderObjectARB( GL_VERTEX_SHADER_ARB );
 		fragmentShader = glCreateShaderObjectARB( GL_FRAGMENT_SHADER_ARB );
-		RB_ReceiverShaderSource( vertexShader, vertexBuffer, NULL, NULL, g_receiverProgramVertexLibrary );
+		const bool corridorVertex = g_receiverProgramCorridor && g_receiverProgramDefines == NULL;
+		RB_ReceiverShaderSource( vertexShader, vertexBuffer,
+			corridorVertex ? "#version 120\n" : NULL,
+			corridorVertex ? "invariant gl_Position;\n" : NULL, g_receiverProgramVertexLibrary );
 		RB_ReceiverShaderSource( fragmentShader, fragmentBuffer, NULL,
 			depthCompareMode ? "#define OPENQ4_SHADOW_COMPARE 1\n" : NULL, g_receiverProgramFragmentLibrary );
 		glCompileShaderARB( vertexShader );
@@ -6670,7 +6704,8 @@ static const char *programBaseName = "glprogs/shadow_point_interaction";
 	if ( g_pointShadowMapProgram.programObject != 0 && g_pointShadowMapProgram.programGeneration == tr.videoRestartCount && g_pointShadowMapProgram.depthCompareMode == depthCompareMode ) {
 		return g_pointShadowMapProgram.programValid;
 	}
-	const int attemptSlot = g_receiverProgramDefines == NULL ? SHADOW_PROGRAM_SLOT_POINT_RECEIVER : -1;
+	const int attemptSlot = g_receiverProgramDefines != NULL ? -1
+		: ( g_receiverProgramCorridor ? SHADOW_PROGRAM_SLOT_CORRIDOR_POINT_RECEIVER : SHADOW_PROGRAM_SLOT_POINT_RECEIVER );
 	const int attemptKey = RB_ShadowProgramAttemptKey( depthCompareMode ? 1 : 0 );
 	if ( RB_ShadowProgramAttemptFailed( attemptSlot, attemptKey ) ) {
 		return false;
@@ -6709,6 +6744,8 @@ static const char *programBaseName = "glprogs/shadow_point_interaction";
 		idStr extraSig = depthCompareMode ? "pt_cmp=1;" : "pt_cmp=0;";
 		if ( g_receiverProgramDefines != NULL ) {
 			extraSig += g_receiverProgramDefines;
+		} else if ( g_receiverProgramCorridor ) {
+			extraSig += "corridor;";
 		}
 		if ( g_receiverProgramVertexLibrary != NULL ) {
 			extraSig += ";vlib=";
@@ -6728,7 +6765,10 @@ static const char *programBaseName = "glprogs/shadow_point_interaction";
 	} else {
 		vertexShader = glCreateShaderObjectARB( GL_VERTEX_SHADER_ARB );
 		fragmentShader = glCreateShaderObjectARB( GL_FRAGMENT_SHADER_ARB );
-		RB_ReceiverShaderSource( vertexShader, vertexBuffer, NULL, NULL, g_receiverProgramVertexLibrary );
+		const bool corridorVertex = g_receiverProgramCorridor && g_receiverProgramDefines == NULL;
+		RB_ReceiverShaderSource( vertexShader, vertexBuffer,
+			corridorVertex ? "#version 120\n" : NULL,
+			corridorVertex ? "invariant gl_Position;\n" : NULL, g_receiverProgramVertexLibrary );
 		RB_ReceiverShaderSource( fragmentShader, fragmentBuffer,
 			depthCompareMode ? "#version 130\n" : NULL,
 			depthCompareMode ? "#define OPENQ4_POINT_SHADOW_COMPARE 1\n" : NULL, g_receiverProgramFragmentLibrary );
@@ -11580,7 +11620,7 @@ static void RB_GLSLShadowMap_DrawInteraction( const drawInteraction_t *din ) {
 
 	const idMaterial *surfaceMaterial = din->surf->material;
 	const bool materialPolygonOffset = surfaceMaterial != NULL && surfaceMaterial->TestMaterialFlag( MF_POLYGONOFFSET );
-	const bool modernDepthTolerance = !materialPolygonOffset && g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL;
+	const bool modernDepthTolerance = !materialPolygonOffset && g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL && !RB_ShadowMapReceiverDepthExact();
 	if ( materialPolygonOffset ) {
 		glEnable( GL_POLYGON_OFFSET_FILL );
 		glPolygonOffset( r_offsetFactor.GetFloat(), r_offsetUnits.GetFloat() * surfaceMaterial->GetPolygonOffset() );
@@ -11665,7 +11705,7 @@ static void RB_GLSLPointShadowMap_DrawInteraction( const drawInteraction_t *din 
 
 	const idMaterial *surfaceMaterial = din->surf->material;
 	const bool materialPolygonOffset = surfaceMaterial != NULL && surfaceMaterial->TestMaterialFlag( MF_POLYGONOFFSET );
-	const bool modernDepthTolerance = !materialPolygonOffset && g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL;
+	const bool modernDepthTolerance = !materialPolygonOffset && g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL && !RB_ShadowMapReceiverDepthExact();
 	if ( materialPolygonOffset ) {
 		glEnable( GL_POLYGON_OFFSET_FILL );
 		glPolygonOffset( r_offsetFactor.GetFloat(), r_offsetUnits.GetFloat() * surfaceMaterial->GetPolygonOffset() );
@@ -13251,6 +13291,28 @@ static void RB_DrawMaterialInteractions( const drawSurf_t *surf ) {
 static bool RB_GLSLShadowMap_CreateDrawInteractions( const drawSurf_t *surf );
 static bool RB_GLSLPointShadowMap_CreateDrawInteractions( const drawSurf_t *surf );
 
+static void RB_ShadowMapSwapCorridorPrograms( void ) {
+	const shadowMapProgram_t receiver = g_shadowMapProgram;
+	g_shadowMapProgram = g_shadowMapCorridorProgram;
+	g_shadowMapCorridorProgram = receiver;
+	const pointShadowMapProgram_t pointReceiver = g_pointShadowMapProgram;
+	g_pointShadowMapProgram = g_pointShadowMapCorridorProgram;
+	g_pointShadowMapCorridorProgram = pointReceiver;
+	g_receiverProgramCorridor = !g_receiverProgramCorridor;
+}
+
+// Puts the corridor's variants in the classic programs' place for one batch.
+// Without both of them the batch draws with the classic programs and the depth
+// tolerance they need.
+static bool RB_ShadowMapBeginCorridorPrograms( void ) {
+	RB_ShadowMapSwapCorridorPrograms();
+	if ( RB_ShadowMapLoadProgram() && RB_PointShadowMapLoadProgram() ) {
+		return true;
+	}
+	RB_ShadowMapSwapCorridorPrograms();
+	return false;
+}
+
 static void RB_ShadowMapFreePBRPrograms( void ) {
 	const shadowMapProgram_t classic = g_shadowMapProgram;
 	g_shadowMapProgram = g_shadowMapPBRProgram;
@@ -13349,7 +13411,7 @@ static bool RB_GLSLShadowMap_CreateDrawInteractions( const drawSurf_t *surf ) {
 		return false;
 	}
 
-	const int interactionDepthFunc = ( g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL )
+	const int interactionDepthFunc = ( g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL && !RB_ShadowMapReceiverDepthExact() )
 		? GLS_DEPTHFUNC_LESS : backEnd.depthFunc;
 	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHMASK | interactionDepthFunc );
 
@@ -13661,7 +13723,7 @@ static bool RB_GLSLPointShadowMap_CreateDrawInteractions( const drawSurf_t *surf
 		return false;
 	}
 
-	const int interactionDepthFunc = ( g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL )
+	const int interactionDepthFunc = ( g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL && !RB_ShadowMapReceiverDepthExact() )
 		? GLS_DEPTHFUNC_LESS : backEnd.depthFunc;
 	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHMASK | interactionDepthFunc );
 
@@ -19295,6 +19357,7 @@ and GLSL shadow receiver shaders. Preserves and restores all caller GL/backend s
 */
 struct modernClassicShadowBatchState_t {
 	bool			active;
+	bool			corridorPrograms;
 	backEndState_t	savedBackend;
 	GLuint			savedOverrideFbo;
 	int				savedOverrideW;
@@ -19363,6 +19426,7 @@ void RB_ARB2_BeginModernClassicShadowMappedBatch( const viewDef_t *viewDef,
 	g_shadowMapReceiverOverrideWidth = targetWidth;
 	g_shadowMapReceiverOverrideHeight = targetHeight;
 	g_shadowMapSkipPBRReceivers = skipPBRReceivers;
+	b.corridorPrograms = RB_ShadowMapBeginCorridorPrograms();
 	b.active = true;
 }
 
@@ -19371,6 +19435,10 @@ void RB_ARB2_EndModernClassicShadowMappedBatch( void ) {
 		return;
 	}
 	modernClassicShadowBatchState_t &b = g_modernClassicShadowBatchState;
+	if ( b.corridorPrograms ) {
+		RB_ShadowMapSwapCorridorPrograms();
+		b.corridorPrograms = false;
+	}
 	glStencilFunc( GL_ALWAYS, 128, 255 );
 	glMatrixMode( GL_MODELVIEW );
 	glPopMatrix();
@@ -20766,6 +20834,10 @@ void R_PrecacheLevelMaterialPrograms( void ) {
 			common->LoadingCheckpoint();
 			RB_PointShadowMapLoadCasterProgram();
 			common->LoadingCheckpoint();
+			if ( R_ModernGLExecutor_ModernVisibleRequestedForPost() && RB_ShadowMapBeginCorridorPrograms() ) {
+				RB_ShadowMapSwapCorridorPrograms();
+				common->LoadingCheckpoint();
+			}
 		}
 		if ( RB_TranslucentShadowMomentsSupported() ) {
 			RB_TranslucentShadowMapLoadCasterProgram();

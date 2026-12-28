@@ -10,10 +10,12 @@ each capture: a modern capture that declined is a failure, not a match.
   --baseline <client>  compares the client's frames without the modern path, before
                        and after it was used, byte for byte with an unmodified
                        client's. Effects are off, because their timing differs
-                       from run to run, and so can a flickering light's: each
-                       client runs --runs times, and every capture has to have a
-                       frame both clients drew. --set r_renderApi=vulkan compares
-                       the Vulkan renderer the same way.
+                       from run to run. The weapon's idle sway and a flickering
+                       light still do, so each client runs --runs times: a
+                       capture passes when both clients drew the same frame, or
+                       differ by no more than two unmodified runs do.
+                       --set r_renderApi=vulkan compares the Vulkan renderer the
+                       same way.
   --timings            measures paired ARB2 / modern CPU and GPU frame times
                        instead of comparing images; --variant adds a modern run
                        with other CVar values to every round.
@@ -101,13 +103,14 @@ WEAPONS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
     "nailgun": ("weapon_nailgun", (), ()),
     "railgun": ("weapon_railgun", (), ()),
     "rocketlauncher_fire": ("weapon_rocketlauncher", (), ("openq4_testInput 200 attack", "wait 4")),
-    "lightninggun_fire": ("weapon_lightninggun", (), ("openq4_testInput 900 attack", "wait 20")),
+    # Its beam is drawn anew every frame, game time or not, so it is only compared idle.
+    "lightninggun": ("weapon_lightninggun", (), ()),
     "dmg": ("weapon_dmg", (), ()),
     "gunfov": ("weapon_machinegun", ("cl_gunfov 60",), ()),
 }
 DEFAULT_WEAPONS = {
     "airdefense1": ("machinegun", "machinegun_scope", "machinegun_fire", "railgun", "gunfov"),
-    "hub2": ("shotgun", "hyperblaster_fire", "nailgun", "lightninggun_fire"),
+    "hub2": ("shotgun", "hyperblaster_fire", "nailgun", "lightninggun"),
     "q4dm1": ("machinegun", "rocketlauncher_fire", "dmg"),
 }
 
@@ -332,11 +335,18 @@ def run_identity(args, map_key: str, shadow: str) -> dict[str, object]:
                     continue
                 drawn = {role: sorted({digest(path) for path in paths}) for role, paths in files.items()}
                 same = bool(set(drawn["unmodified"]) & set(drawn["tested"]))
-                identity.append({"name": name, "same": same, "sha256": drawn})
-                if not same:
-                    closest = min((compare(a, b) for a in files["unmodified"] for b in files["tested"]),
-                                  key=lambda difference: difference["mean"])
-                    failures.append(f"{name}: no frame in common with the unmodified client, closest {closest}")
+                entry: dict[str, object] = {"name": name, "same": same, "sha256": drawn}
+                identity.append(entry)
+                if same:
+                    continue
+                unmodified = files["unmodified"]
+                entry["closest"] = min((compare(a, b) for a in unmodified for b in files["tested"]),
+                                       key=lambda difference: (difference["max"], difference["mean"]))
+                noise = [compare(a, b) for a in unmodified for b in unmodified if a != b]
+                entry["noise"] = {key: max(difference[key] for difference in noise) for key in ("mean", "max")} if noise else None
+                if not noise or any(entry["closest"][key] > entry["noise"][key] for key in ("mean", "max")):
+                    failures.append(f"{name}: differs from the unmodified client by {entry['closest']}, "
+                                    f"its own runs by {entry['noise']}")
     return {"case": f"identity-{map_key}-{shadow}", "exit": 0, "failures": failures, "identity": identity}
 
 
@@ -500,6 +510,9 @@ def print_case(result: dict[str, object]) -> None:
         single = sum(len(entry["sha256"]["unmodified"]) == 1 for entry in entries)
         print(f"  {sum(entry['same'] for entry in entries)} of {len(entries)} captures are byte-identical to the unmodified "
               f"client's; {single} came out the same in every unmodified run")
+        for entry in entries:
+            if not entry["same"]:
+                print(f"    {entry['name']}: closest {entry['closest']}, unmodified runs differ by up to {entry['noise']}")
     for row in result.get("rows", ()):
         print(f"  {row['view']} gun={row['gun']}")
         for path, sample in row.items():
