@@ -2680,6 +2680,52 @@ static bool R_ShadowMapAtlasHoldsView( void ) {
 
 /*
 =================
+R_ShadowMapLightIsIndependent
+
+Whether the view can lose this light without any other light getting a
+different shadow map for it: a larger atlas tile, a cube from the pool or an
+update out of the view's budget. Lights that share nothing scarce are
+independent, and so is every light of a view whose atlas lights all fit at the
+size each would have alone.
+=================
+*/
+bool R_ShadowMapLightIsIndependent( const viewDef_t *viewDef, const viewLight_t *vLight ) {
+	const idRenderLightLocal *lightDef = vLight->lightDef;
+	if ( !r_shadows.GetBool() || !r_useShadowMap.GetBool() || lightDef == NULL || lightDef->lightShader == NULL
+			|| !lightDef->lightShader->LightCastsShadows() || lightDef->parms.noShadows ) {
+		return true;
+	}
+	if ( r_shadowMapMaxUpdatesPerView.GetInteger() > 0 || r_shadowMapAdaptiveResolution.GetBool() ) {
+		return false;
+	}
+	if ( R_ClassifyShadowMapLight( vLight ).pointLight ) {
+		return RB_ShadowMapPointPoolHasRoom();
+	}
+
+	const int atlasSize = R_ShadowMapAtlasSizeValue();
+	shadowMapAtlasRequest_t requests[SHADOWMAP_ATLAS_MAX_REQUESTS];
+	int alone[SHADOWMAP_ATLAS_MAX_REQUESTS];
+	const int count = R_ShadowMapGatherAtlasRequests( viewDef, false, atlasSize, requests, NULL );
+	if ( count < 0 ) {
+		return false;
+	}
+	for ( int i = 0; i < count; ++i ) {
+		alone[i] = R_ShadowMapProjectedTileSize( NULL, requests[i].atlasDiv, atlasSize );
+		requests[i].tileSize = alone[i];
+	}
+	if ( !R_ShadowMapFitAtlasTiles( atlasSize, requests, count ) ) {
+		return false;
+	}
+	for ( int i = 0; i < count; ++i ) {
+		if ( requests[i].tileSize != alone[i] ) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+=================
 R_ShadowMapAssignAtlasTiles
 
 Sets the tile size of every atlas light of the finished view, so that the

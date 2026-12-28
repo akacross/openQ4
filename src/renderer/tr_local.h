@@ -1890,6 +1890,7 @@ void R_ShadowMapReceiverScanChanged( const idRenderLightLocal *lightDef, const c
 void R_ShadowMapReceiverScanPrintInfo( const bool reset );
 // sizes the projected atlas tiles of a finished view so its lights all fit (tr_light.cpp)
 void R_ShadowMapAssignAtlasTiles( viewDef_t *viewDef );
+bool R_ShadowMapLightIsIndependent( const viewDef_t *viewDef, const viewLight_t *vLight );
 // backend-published: shadow-map resources were successfully prepared this video generation (draw_arb2.cpp)
 bool RB_ShadowMapResourcesKnownGood( bool pointLight );
 // Whether every point pass of the next view is sure of a cube to render into.

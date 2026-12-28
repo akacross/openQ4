@@ -2122,6 +2122,7 @@ jobs:
             openq4-vulkan-parallel-record-test \
             openq4-vulkan-clustered-lighting-test \
             openq4-gpu-driven-visibility-test \
+            openq4-occlusion-culling-core-test \
             openq4-transparency-batch-test \
             openq4-simd-blend-joints-test \
             openq4-warning-summary-test
@@ -2137,6 +2138,7 @@ jobs:
             openq4-vulkan-parallel-record \
             openq4-vulkan-clustered-lighting \
             openq4-gpu-driven-visibility \
+            openq4-occlusion-culling-core \
             openq4-transparency-batch \
             openq4-simd-blend-joints \
             openq4-warning-summary

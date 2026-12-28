@@ -1,19 +1,16 @@
 // Copyright (C) 2026 DarkMatter Productions
-// Native unit, adversarial conservativeness, & thread-safety test for REN-16:
-//   - Backend-neutral SIMD masked software occlusion rasterizer (OcclusionCullingCore.h)
-//   - Vulkan/OpenGL conservative Hi-Z mip pyramid math, frustum plane extraction,
-//     Arvo bounds transform, and two-phase disocclusion rescue (VulkanGpuDrivenMath.h).
+// Native test for the GPU-driven visibility maths that both back ends and their
+// compute shaders share (VulkanGpuDrivenMath.h): the depth pyramid, frustum
+// planes, bounds transform and the two-phase rescue. The software stage has its
+// own test, OcclusionCullingCoreTest.cpp.
 
-#include "../../../src/renderer/OcclusionCullingCore.h"
 #include "../../../src/renderer/Vulkan/VulkanGpuDrivenMath.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -107,22 +104,6 @@ void BuildCameraTranslateYaw( float camX, float camY, float camZ, float yawRad, 
 	MultMat4( rot, tr, outView );
 }
 
-// Emit a quad (2 triangles) with Quake 4 CW front-face winding in +X right, +Y up screen space.
-// Camera at origin looking down -Z: screen +X = world +X, screen +Y = world +Y.
-// CW in (+X, +Y) is (x0,y0) -> (x0,y1) -> (x1,y1) and (x0,y0) -> (x1,y1) -> (x1,y0).
-void AppendCWQuad( const float mvp[ 16 ], float x0, float y0, float x1, float y1, float z,
-		int cullMode, std::vector<openq4::occlusion::PreparedOccluderTri_t> &out ) {
-	const float v00[ 3 ] = { x0, y0, z };
-	const float v01[ 3 ] = { x0, y1, z };
-	const float v11[ 3 ] = { x1, y1, z };
-	const float v10[ 3 ] = { x1, y0, z };
-	openq4::occlusion::PreparedOccluderTri_t tmp[ 2 ];
-	int n = openq4::occlusion::PrepareOccluderTriangle( mvp, v00, v01, v11, cullMode, 4.0f, tmp );
-	for ( int i = 0; i < n; ++i ) out.push_back( tmp[ i ] );
-	n = openq4::occlusion::PrepareOccluderTriangle( mvp, v00, v11, v10, cullMode, 4.0f, tmp );
-	for ( int i = 0; i < n; ++i ) out.push_back( tmp[ i ] );
-}
-
 void TestGpuDrivenABIs( void ) {
 	g_case = "gpu_driven_abi";
 	Require( sizeof( vkGpuDrivenCullViewUniforms_t ) == 272u, "CullViewUniforms size != 272" );
@@ -135,7 +116,6 @@ void TestGpuDrivenABIs( void ) {
 	Require( sizeof( vkGpuDrivenStatsGpu_t ) == 32u, "StatsGpu size != 32" );
 	Require( VK_GPU_DRIVEN_HIZ_MIPS_PER_PASS == 5u, "HiZ mips per pass != 5" );
 	Require( VK_GPU_DRIVEN_MAX_PASSES_PER_SLOT >= 32u, "Max passes per slot < 32" );
-	Require( sizeof( openq4::occlusion::MaskedOcclusionTile_t ) == 16u, "MaskedOcclusionTile size != 16" );
 	++g_passed;
 }
 
@@ -471,292 +451,6 @@ void TestTwoPhaseDisocclusionRescue( void ) {
 	++g_passed;
 }
 
-void TestSoftwareMaskedOcclusionConservativeness( void ) {
-	g_case = "sw_simd_occlusion_conservativeness";
-	using namespace openq4::occlusion;
-
-	float proj[ 16 ];
-	BuildPerspectiveGL( 1.2f, 16.0f / 9.0f, 4.0f, 2000.0f, proj );
-
-	MaskedOcclusionBuffer_t buf;
-	buf.Clear();
-
-	// 1. Winding test: CW wall visible under OCC_CULL_FRONT_CW, rejected under OCC_CULL_BACK_CCW.
-	std::vector<PreparedOccluderTri_t> trisCW, trisBack;
-	AppendCWQuad( proj, -10.0f, -10.0f, 10.0f, 10.0f, -25.0f, OCC_CULL_FRONT_CW, trisCW );
-	AppendCWQuad( proj, -10.0f, -10.0f, 10.0f, 10.0f, -25.0f, OCC_CULL_BACK_CCW, trisBack );
-	Require( trisCW.size() == 2u, "CW quad should emit 2 front-sided occluder tris" );
-	Require( trisBack.empty(), "CW quad should be culled under OCC_CULL_BACK_CCW" );
-
-	buf.RasterizeTileBand( trisCW.data(), static_cast<int>( trisCW.size() ), 0, OCC_TILES_Y );
-	buf.BuildCoarseHierarchy();
-
-	// 2. Box strictly behind center of wall -> MUST be occluded.
-	const float hiddenMin[ 3 ] = { -4.0f, -4.0f, -90.0f };
-	const float hiddenMax[ 3 ] = {  4.0f,  4.0f, -80.0f };
-	Require( buf.IsBoxOccluded( proj, hiddenMin, hiddenMax ), "box fully behind wall should be occluded" );
-
-	// 3. Box in front of wall -> MUST be visible.
-	const float frontMin[ 3 ] = { -4.0f, -4.0f, -20.0f };
-	const float frontMax[ 3 ] = {  4.0f,  4.0f, -15.0f };
-	Require( !buf.IsBoxOccluded( proj, frontMin, frontMax ), "box in front of wall falsely occluded!" );
-
-	// 4. Box poking past wall silhouette edge -> MUST be visible!
-	// Wall ends at x = +10 at z = -25 -> at z = -80 that ray is at x = +32.
-	// Place box spanning x in [20, 35] so its right edge peeks past the silhouette!
-	const float peekMin[ 3 ] = { 20.0f, -4.0f, -85.0f };
-	const float peekMax[ 3 ] = { 35.0f,  4.0f, -80.0f };
-	Require( !buf.IsBoxOccluded( proj, peekMin, peekMax ), "box peeking past wall edge falsely occluded!" );
-
-	// 5. Near-plane clipping of huge wall extending behind camera (z from -100 to +10):
-	// Should clip cleanly without NaN and occlude boxes behind the visible half!
-	buf.Clear();
-	std::vector<PreparedOccluderTri_t> clippedTris;
-	{
-		// Large vertical wall at x = 0? No, angled floor/wall spanning z = -40 to +10 at y = 0..15?
-		// Make a big front-facing quad tilted across the near plane: left edge at z = -30, right edge at z = +5!
-		const float v00[ 3 ] = { -30.0f, -15.0f, -30.0f };
-		const float v01[ 3 ] = { -30.0f,  15.0f, -30.0f };
-		const float v11[ 3 ] = {  10.0f,  15.0f,   5.0f };
-		const float v10[ 3 ] = {  10.0f, -15.0f,   5.0f };
-		PreparedOccluderTri_t tmp[ 2 ];
-		int n = PrepareOccluderTriangle( proj, v00, v01, v11, OCC_CULL_TWO_SIDED, 4.0f, tmp );
-		for ( int i = 0; i < n; ++i ) clippedTris.push_back( tmp[ i ] );
-		n = PrepareOccluderTriangle( proj, v00, v11, v10, OCC_CULL_TWO_SIDED, 4.0f, tmp );
-		for ( int i = 0; i < n; ++i ) clippedTris.push_back( tmp[ i ] );
-	}
-	Require( !clippedTris.empty(), "near-plane-crossing wall must emit clipped occluder tris" );
-	buf.RasterizeTileBand( clippedTris.data(), static_cast<int>( clippedTris.size() ), 0, OCC_TILES_Y );
-	buf.BuildCoarseHierarchy();
-	for ( int i = 0; i < OCC_NUM_TILES; ++i ) {
-		Require( std::isfinite( buf.tiles[ i ].zMax0 ) && std::isfinite( buf.tiles[ i ].zMax1 ), "NaN in tile depth" );
-		Require( buf.tiles[ i ].zMax0 <= buf.tiles[ i ].zMax1 + 1e-6f, "tile layer invariant violated" );
-	}
-
-	// 6. Two-layer tile merge invariant:
-	// Partial coverage (left half of a tile at z = 0.3) must NOT promote zMax1 from 1.0,
-	// so a box touching the right half of that tile stays visible; once the right half
-	// is also covered at z = 0.5, zMax1 promotes to 0.5 (conservative max of 0.3 & 0.5)!
-	MaskedOcclusionTile_t tile;
-	tile.mask = 0ULL;
-	tile.zMax0 = 1.0f;
-	tile.zMax1 = 1.0f;
-	const uint64_t leftHalf = 0x0F0F0F0F0F0F0F0FULL;
-	const uint64_t rightHalf = 0xF0F0F0F0F0F0F0F0ULL;
-	MaskedOcclusionBuffer_t::UpdateTileConservative( tile, leftHalf, 0.3f );
-	Require( tile.mask == leftHalf && Near( tile.zMax0, 0.3f ) && Near( tile.zMax1, 1.0f ),
-			"partial tile cover must preserve zMax1 = 1.0" );
-	MaskedOcclusionBuffer_t::UpdateTileConservative( tile, rightHalf, 0.5f );
-	Require( tile.mask == 0ULL && Near( tile.zMax1, 0.5f ),
-			"full tile union must promote zMax1 to conservative max(0.3, 0.5) = 0.5" );
-
-	// 7. Adversarial brute-force conservativeness sweep: 400 random occluder quads + 400 random test points!
-	// For every point strictly in front of ALL occluders, IsBoxOccluded on a tiny box around it MUST be false!
-	buf.Clear();
-	std::vector<PreparedOccluderTri_t> randomWall;
-	// Wall strictly at z = -50 covering central viewport.
-	AppendCWQuad( proj, -40.0f, -25.0f, 40.0f, 25.0f, -50.0f, OCC_CULL_FRONT_CW, randomWall );
-	buf.RasterizeTileBand( randomWall.data(), static_cast<int>( randomWall.size() ), 0, OCC_TILES_Y );
-	buf.BuildCoarseHierarchy();
-
-	uint32_t rng = 0xDEADBEEFu;
-	for ( int i = 0; i < 400; ++i ) {
-		const float z = RandRange( rng, -48.0f, -6.0f );
-		const float x = RandRange( rng, -20.0f, 20.0f );
-		const float y = RandRange( rng, -12.0f, 12.0f );
-		const float bMin[ 3 ] = { x - 0.5f, y - 0.5f, z - 0.5f };
-		const float bMax[ 3 ] = { x + 0.5f, y + 0.5f, z + 0.5f };
-		Require( !buf.IsBoxOccluded( proj, bMin, bMax ), "front point falsely occluded in random sweep!" );
-	}
-	++g_passed;
-}
-
-void TestConcurrentTileBandTSanStress( void ) {
-	g_case = "concurrent_tile_band_tsan_stress";
-	using namespace openq4::occlusion;
-
-	float proj[ 16 ];
-	BuildPerspectiveGL( 1.3f, 16.0f / 9.0f, 4.0f, 2000.0f, proj );
-
-	std::vector<PreparedOccluderTri_t> tris;
-	AppendCWQuad( proj, -30.0f, -20.0f, 30.0f, 20.0f, -40.0f, OCC_CULL_FRONT_CW, tris );
-	AppendCWQuad( proj, -12.0f, -12.0f, 12.0f, 12.0f, -20.0f, OCC_CULL_FRONT_CW, tris );
-	Require( tris.size() == 4u, "expected 4 occluder tris" );
-
-	// Serial reference buffer.
-	MaskedOcclusionBuffer_t refBuf;
-	refBuf.Clear();
-	refBuf.RasterizeTileBand( tris.data(), static_cast<int>( tris.size() ), 0, OCC_TILES_Y );
-	refBuf.BuildCoarseHierarchy();
-
-	// Parallel 8-thread disjoint tile-row rasterization (identical to CORE-18 idJobSystem dispatch!).
-	MaskedOcclusionBuffer_t parBuf;
-	parBuf.Clear();
-	constexpr int kWorkers = 8;
-	std::vector<std::thread> workers;
-	workers.reserve( kWorkers );
-	for ( int w = 0; w < kWorkers; ++w ) {
-		const int rowBegin = ( w * OCC_TILES_Y ) / kWorkers;
-		const int rowEnd = ( ( w + 1 ) * OCC_TILES_Y ) / kWorkers;
-		workers.emplace_back( [&, rowBegin, rowEnd]() {
-			parBuf.RasterizeTileBand( tris.data(), static_cast<int>( tris.size() ), rowBegin, rowEnd );
-		} );
-	}
-	for ( auto &th : workers ) {
-		th.join();
-	}
-	parBuf.BuildCoarseHierarchy();
-
-	// Bit-exact match between serial and parallel rasterization!
-	for ( int i = 0; i < OCC_NUM_TILES; ++i ) {
-		Require( parBuf.tiles[ i ].mask == refBuf.tiles[ i ].mask, "parallel tile mask mismatch" );
-		Require( parBuf.tiles[ i ].zMax0 == refBuf.tiles[ i ].zMax0, "parallel tile zMax0 mismatch" );
-		Require( parBuf.tiles[ i ].zMax1 == refBuf.tiles[ i ].zMax1, "parallel tile zMax1 mismatch" );
-	}
-	for ( int i = 0; i < OCC_SUPER_X * OCC_SUPER_Y; ++i ) {
-		Require( parBuf.superMaxZ[ i ] == refBuf.superMaxZ[ i ], "parallel superMaxZ mismatch" );
-	}
-
-	// Parallel 8-thread concurrent read-only queries across 2000 boxes!
-	std::atomic<int> occludedCount( 0 );
-	workers.clear();
-	for ( int w = 0; w < kWorkers; ++w ) {
-		workers.emplace_back( [&, w]() {
-			uint32_t rng = 0x55AA1234u + static_cast<uint32_t>( w * 7919 );
-			int localOcc = 0;
-			for ( int q = 0; q < 250; ++q ) {
-				const float z = RandRange( rng, -400.0f, -10.0f );
-				const float x = RandRange( rng, -15.0f, 15.0f );
-				const float y = RandRange( rng, -10.0f, 10.0f );
-				const float bMin[ 3 ] = { x - 1.0f, y - 1.0f, z - 1.0f };
-				const float bMax[ 3 ] = { x + 1.0f, y + 1.0f, z + 1.0f };
-				const bool occPar = parBuf.IsBoxOccluded( proj, bMin, bMax );
-				const bool occRef = refBuf.IsBoxOccluded( proj, bMin, bMax );
-				Require( occPar == occRef, "parallel vs reference query mismatch" );
-				if ( occPar ) ++localOcc;
-			}
-			occludedCount.fetch_add( localOcc, std::memory_order_relaxed );
-		} );
-	}
-	for ( auto &th : workers ) {
-		th.join();
-	}
-	Require( occludedCount.load() > 0, "expected some behind-wall boxes to be occluded" );
-	++g_passed;
-}
-
-void TestSoftwareOcclusionBorderSlitAndQuadConservativeness( void ) {
-	g_case = "sw_border_slit_and_quad_conservativeness";
-	using namespace openq4::occlusion;
-
-	float proj[ 16 ];
-	BuildPerspectiveGL( 1.2f, 16.0f / 9.0f, 4.0f, 2000.0f, proj );
-	const float invSx = 1.0f / proj[ 0 ];
-	const float invSy = 1.0f / proj[ 5 ];
-	// Map normalized viewport coordinates u, v in [0, 1] -> NDC [-1, +1] -> world X, Y at depth z.
-	auto uToX = [&]( float u, float z ) {
-		const float ndcX = u * 2.0f - 1.0f;
-		return ndcX * ( -z ) * invSx;
-	};
-	auto vToY = [&]( float v, float z ) {
-		const float ndcY = v * 2.0f - 1.0f;
-		return ndcY * ( -z ) * invSy;
-	};
-
-	auto testWallAndTarget = [&]( float wx0, float wy0, float wx1, float wy1,
-			float bx0, float by0, float bx1, float by1, bool useQuad, bool expectOccluded, const char *err ) {
-		MaskedOcclusionBuffer_t buf;
-		buf.Clear();
-		const float wz = -20.0f;
-		const float v00[ 3 ] = { uToX( wx0, wz ), vToY( wy0, wz ), wz };
-		const float v01[ 3 ] = { uToX( wx0, wz ), vToY( wy1, wz ), wz };
-		const float v11[ 3 ] = { uToX( wx1, wz ), vToY( wy1, wz ), wz };
-		const float v10[ 3 ] = { uToX( wx1, wz ), vToY( wy0, wz ), wz };
-		std::vector<PreparedOccluderTri_t> prims;
-		if ( useQuad ) {
-			PreparedOccluderTri_t tmp[ 2 ];
-			const int n = PrepareOccluderQuad( proj, v00, v01, v11, v10, OCC_CULL_FRONT_CW, 4.0f, tmp );
-			Require( n == 1, "unclipped convex quad should emit exactly 1 4-edge primitive" );
-			prims.push_back( tmp[ 0 ] );
-		} else {
-			PreparedOccluderTri_t tmp[ 2 ];
-			int n = PrepareOccluderTriangle( proj, v00, v01, v11, OCC_CULL_FRONT_CW, 4.0f, tmp );
-			for ( int i = 0; i < n; ++i ) prims.push_back( tmp[ i ] );
-			n = PrepareOccluderTriangle( proj, v00, v11, v10, OCC_CULL_FRONT_CW, 4.0f, tmp );
-			for ( int i = 0; i < n; ++i ) prims.push_back( tmp[ i ] );
-		}
-		buf.RasterizeTileBand( prims.data(), static_cast<int>( prims.size() ), 0, OCC_TILES_Y );
-		buf.BuildCoarseHierarchy();
-
-		const float bz = -100.0f;
-		const float bMin[ 3 ] = { uToX( bx0, bz ), vToY( by0, bz ), bz - 2.0f };
-		const float bMax[ 3 ] = { uToX( bx1, bz ), vToY( by1, bz ), bz + 2.0f };
-		const bool occ = buf.IsBoxOccluded( proj, bMin, bMax );
-		Require( occ == expectOccluded, err );
-	};
-
-	// 1. All 4 viewport borders: walls leaving 0.45/256 OR ultra-tight 0.05/510 uncovered
-	//    margins MUST NOT occlude a visible box in that margin (guard-band proof!).
-	const float borderMargins[ 2 ] = { 0.45f / 256.0f, 0.05f / 510.0f };
-	for ( int m = 0; m < 2; ++m ) {
-		const float eps = borderMargins[ m ];
-		for ( int useQuad = 0; useQuad <= 1; ++useQuad ) {
-			const bool q = ( useQuad != 0 );
-			testWallAndTarget( eps, 0.0f, 0.40f, 1.0f,        eps * 0.1f, 0.3f, eps * 0.9f, 0.6f, q, false, "left border uncovered strip falsely occluded!" );
-			testWallAndTarget( 0.60f, 0.0f, 1.0f - eps, 1.0f, 1.0f - eps * 0.9f, 0.3f, 1.0f - eps * 0.1f, 0.6f, q, false, "right border uncovered strip falsely occluded!" );
-			testWallAndTarget( 0.0f, eps, 1.0f, 0.55f,        0.3f, eps * 0.1f, 0.6f, eps * 0.9f, q, false, "bottom border uncovered strip falsely occluded!" );
-			testWallAndTarget( 0.0f, 0.45f, 1.0f, 1.0f - eps, 0.3f, 1.0f - eps * 0.9f, 0.6f, 1.0f - eps * 0.1f, q, false, "top border uncovered strip falsely occluded!" );
-		}
-	}
-	// A wall extending PAST the left viewport border covers guard-band texel 0 -> hidden box IS still culled!
-	testWallAndTarget( -0.10f, -0.10f, 0.60f, 1.10f, 0.01f, 0.25f, 0.20f, 0.65f, true, true,
-			"wall extending past left border should still occlude hidden box near left edge" );
-
-	// 2. Narrow 0.8/256 (8 px at 1440p) vertical AND horizontal slits between two walls MUST NOT falsely occlude!
-	for ( int vertical = 0; vertical <= 1; ++vertical ) {
-		MaskedOcclusionBuffer_t buf;
-		buf.Clear();
-		std::vector<PreparedOccluderTri_t> prims;
-		const float wz = -20.0f;
-		auto pushQuad = [&]( float x0, float y0, float x1, float y1 ) {
-			const float v00[ 3 ] = { uToX( x0, wz ), vToY( y0, wz ), wz };
-			const float v01[ 3 ] = { uToX( x0, wz ), vToY( y1, wz ), wz };
-			const float v11[ 3 ] = { uToX( x1, wz ), vToY( y1, wz ), wz };
-			const float v10[ 3 ] = { uToX( x1, wz ), vToY( y0, wz ), wz };
-			PreparedOccluderTri_t tmp[ 2 ];
-			const int n = PrepareOccluderQuad( proj, v00, v01, v11, v10, OCC_CULL_FRONT_CW, 4.0f, tmp );
-			for ( int i = 0; i < n; ++i ) prims.push_back( tmp[ i ] );
-		};
-		const float bz = -100.0f;
-		float bMin[ 3 ], bMax[ 3 ];
-		if ( vertical ) {
-			pushQuad( 20.0f / 256.0f, 0.0f, 100.6f / 256.0f, 1.0f );
-			pushQuad( 101.4f / 256.0f, 0.0f, 200.0f / 256.0f, 1.0f );
-			bMin[ 0 ] = uToX( 100.7f / 256.0f, bz ); bMax[ 0 ] = uToX( 101.3f / 256.0f, bz );
-			bMin[ 1 ] = vToY( 0.35f, bz );           bMax[ 1 ] = vToY( 0.65f, bz );
-		} else {
-			pushQuad( 0.0f, 10.0f / 144.0f, 1.0f, 70.6f / 144.0f );
-			pushQuad( 0.0f, 71.4f / 144.0f, 1.0f, 130.0f / 144.0f );
-			bMin[ 0 ] = uToX( 0.35f, bz );           bMax[ 0 ] = uToX( 0.65f, bz );
-			bMin[ 1 ] = vToY( 70.7f / 144.0f, bz );  bMax[ 1 ] = vToY( 71.3f / 144.0f, bz );
-		}
-		bMin[ 2 ] = bz - 2.0f; bMax[ 2 ] = bz + 2.0f;
-		buf.RasterizeTileBand( prims.data(), static_cast<int>( prims.size() ), 0, OCC_TILES_Y );
-		buf.BuildCoarseHierarchy();
-		Require( !buf.IsBoxOccluded( proj, bMin, bMax ), "narrow 0.8-texel slit between two walls falsely occluded!" );
-	}
-
-	// 3. Both coplanar quad AND unmerged 2-triangle quad MUST be watertight on interior diagonal
-	//    while keeping outer silhouette edges strictly conservative!
-	testWallAndTarget( 0.15f, 0.15f, 0.80f, 0.85f, 0.42f, 0.42f, 0.55f, 0.55f, true, true,
-			"coplanar quad should watertightly occlude box crossing interior diagonal" );
-	testWallAndTarget( 0.15f, 0.15f, 0.80f, 0.85f, 0.42f, 0.42f, 0.55f, 0.55f, false, true,
-			"unmerged 2-tri quad should watertightly occlude box crossing interior diagonal" );
-	testWallAndTarget( 0.15f, 0.15f, 0.80f, 0.85f, 0.799f, 0.40f, 0.802f, 0.60f, true, false,
-			"coplanar quad outer silhouette must not falsely occlude box poking past edge" );
-	++g_passed;
-}
-
 void TestFiveMipLdsHiZDownsampleBitExact( void ) {
 	g_case = "five_mip_lds_hiz_bit_exact";
 	const uint32_t cases[][ 2 ] = {
@@ -950,9 +644,6 @@ int main( void ) {
 	TestFrustumPlanesAndClipConventions();
 	TestArvoBoundsTransform();
 	TestTwoPhaseDisocclusionRescue();
-	TestSoftwareMaskedOcclusionConservativeness();
-	TestConcurrentTileBandTSanStress();
-	TestSoftwareOcclusionBorderSlitAndQuadConservativeness();
 	TestFiveMipLdsHiZDownsampleBitExact();
 	std::printf( "GpuDrivenVisibilityTest: %d/%d passed\n", g_passed, g_passed );
 	return 0;
