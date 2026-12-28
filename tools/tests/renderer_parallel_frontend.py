@@ -226,20 +226,20 @@ def scene_script(options: argparse.Namespace) -> tuple[str, list[str], list[str]
 def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
     map_name, script, views = scene_script(options)
     script += ["g_stopTime 1", "wait 20", "rendererFrontEndPrepStatus reset"]
-    passes = (("serial", SERIAL), ("parallel", FORCED), ("serial2", SERIAL))
+    passes = (("serial", SERIAL), ("parallel", SERIAL if options.control else FORCED), ("serial2", SERIAL))
     for index, view in enumerate(views):
         script += [view] if view else []
         script += ["wait 5"]
         for label, settings in passes:
             script += [*settings, "regenerateWorld", "wait 4", "regenerateWorld",
-                       f"echo FRONTEND_PASS {index} {label}", "r_showFrontEndDigest 1", "wait 1", "r_showFrontEndDigest 0",
+                       f"echo FRONTEND_PASS {index} {label}", f"r_showFrontEndDigest {options.digest}", "wait 1", "r_showFrontEndDigest 0",
                        f"screenshot screenshots/fe_{index}_{label}.tga", "wait 2"]
     script += ["rendererFrontEndPrepStatus"]
     game, text, failures = run_client(options, options.binary, f"toggle-{tag(options)}", map_name, script)
     need = ("interactions", "surfaces") if options.need_surfaces else ("interactions",)
-    status, more = check_status("toggle", text, need)
+    status, more = (last_status(text), []) if options.control else check_status("toggle", text, need)
     failures += more
-    report: dict = {"status": status, "views": []}
+    report: dict = {"control": options.control, "status": status, "views": []}
     for index in range(len(views)):
         shots = {label: game / f"screenshots/fe_{index}_{label}.tga" for label, _ in passes}
         missing = [label for label, path in shots.items() if not path.is_file()]
@@ -260,6 +260,8 @@ def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
         if hashes["serial"] != hashes["parallel"]:
             view["difference"] = compare_images(shots["serial"], shots["parallel"])
             failures.append(f"view {index}: the parallel capture differs ({view['difference']})")
+        if first["serial"] != first["serial2"]:
+            failures.append(f"view {index}: the serial front end does not repeat its own draw lists: {first['serial']} and {first['serial2']}")
         if not first["serial"] or first["serial"] != first["parallel"]:
             failures.append(f"view {index}: the draw lists differ: {first['serial']} and {first['parallel']}")
     return report, failures
@@ -435,46 +437,51 @@ def mode_pair(options: argparse.Namespace) -> tuple[dict, list[str]]:
     script += [views[0]] if views[0] else []
     pairs = options.frames // 2
     settings: dict[str, object] = {"r_skipBackEnd": 0 if options.whole_frame else 1, "r_vkValidation": 0, "r_ignoreGLErrors": 1}
+    # The buffer runs up to each wait once a frame, before the frame draws. The
+    # profile does not say which setting a frame had, so the pairs at both ends
+    # skip the front end in the first setting's place, which cannot be missed.
+    marks = 12
+    mark = ["r_skipFrontEnd 1", "wait 1", "r_skipFrontEnd 0", "wait 1"] * marks
+    turns = [*mark, *[line for _ in range(pairs) for line in (first, "wait 1", second, "wait 1")], *mark]
+    differences: list[float] = []
+    sides: tuple[list[float], list[float]] = ([], [])
     failures: list[str] = []
+    status = []
 
-    def run(name: str, a: str, b: str) -> list[float]:
-        # The buffer runs up to each wait once a frame, before the frame draws.
-        turns = [line for _ in range(pairs + 10) for line in (a, "wait 1", b, "wait 1")]
-        lines = [*script, "wait 60", f"benchmarkViewSweep 720 {options.sweep_msec}",
-                 f"profileFrameWork {pairs * 2} diagnostics/frontend.csv", *turns, "wait 5", "rendererFrontEndPrepStatus"]
-        game, text, more = run_client(options, options.binary, f"pair-{tag(options)}-{name}", map_name, lines, settings)
+    for index in range(options.rounds):
+        lines = [*script, "wait 60", f"benchmarkViewSweep 720 {options.sweep_msec}", "rendererFrontEndPrepStatus reset",
+                 f"profileFrameWork {(pairs + 2 * marks) * 2 + 8} diagnostics/frontend.csv", *turns, "wait 20", "rendererFrontEndPrepStatus"]
+        game, text, more = run_client(options, options.binary, f"pair-{tag(options)}-{index + 1}", map_name, lines, settings)
         failures.extend(more)
+        status.append(last_status(text))
         path = game / "diagnostics/frontend.csv"
         rows = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-        if len(rows) < 20:
-            failures.append(f"{name}: no frame times")
-            return []
+        if len(rows) < 4 * marks:
+            failures.append(f"round {index + 1}: no frame times")
+            continue
         column = rows[0].split(",").index("drawMs")
         path.unlink()
         times = [float(row.split(",")[column]) * 1000.0 for row in rows[1:]]
-        return times[: len(times) // 2 * 2]
+        # The profile may start after the first mark, and a frame may be held up.
+        limit = 0.5 * percentile(times, 0.5)
+        skipped = {i for i, time in enumerate(times) if time < limit}
 
-    # Which half of the frames is which: checking every result is slow.
-    probe = run("order", "r_parallelFrontEndMinCost 0;r_parallelFrontEndVerify 0", "r_parallelFrontEndVerify 1")
-    if not probe:
-        return {}, failures
-    even, odd = percentile(probe[2::2], 0.5), percentile(probe[3::2], 0.5)
-    if max(even, odd) < 1.1 * min(even, odd):
-        return {"order": [round(even), round(odd)]}, failures + ["the frames of the two settings cannot be told apart"]
-    a_first = even < odd
-    differences: list[float] = []
-    sides: tuple[list[float], list[float]] = ([], [])
-    for index in range(options.rounds):
-        times = run(f"round{index + 1}", first, second)
-        for i in range(2, len(times), 2):
-            a, b = (times[i], times[i + 1]) if a_first else (times[i + 1], times[i])
-            sides[0].append(a)
-            sides[1].append(b)
-            differences.append(b - a)
+        def marked(start: int) -> set[int]:
+            places = (start + 2 * i for i in range(2 * marks + pairs) if i < marks or i >= marks + pairs)
+            return {i for i in places if 0 <= i < len(times)}
+
+        start = min(range(-4, 9), key=lambda s: len(marked(s) ^ skipped))
+        if len(marked(start) ^ skipped) > 4:
+            failures.append(f"round {index + 1}: the marked frames are not where they belong: {sorted(skipped)[:40]}")
+            continue
+        for i in range(start + 2 * marks, start + 2 * (marks + pairs), 2):
+            sides[0].append(times[i])
+            sides[1].append(times[i + 1])
+            differences.append(times[i + 1] - times[i])
     if not differences:
-        return {}, failures
+        return {"status": status}, failures
     middle = sorted(differences)[len(differences) // 10: -max(1, len(differences) // 10)]
-    report = {"first": first, "second": second, "pairs": len(differences), "order_us": [round(even), round(odd)],
+    report = {"first": first, "second": second, "pairs": len(differences), "status": status,
               "first_us": {f"p{int(q * 100)}": round(percentile(sides[0], q)) for q in (0.5, 0.95, 0.99)},
               "second_us": {f"p{int(q * 100)}": round(percentile(sides[1], q)) for q in (0.5, 0.95, 0.99)},
               "difference_us": {"median": round(percentile(differences, 0.5), 1), "trimmed_mean": round(sum(middle) / len(middle), 1)}}
@@ -513,7 +520,8 @@ def main() -> int:
     parser.add_argument("--sweep-msec", type=int, default=8000, help="perf: how long two turns of the view take")
     parser.add_argument("--whole-frame", action="store_true", help="perf: time the back end too")
     parser.add_argument("--tries", type=int, default=4, help="jobs: pairs of processes to find the same moments in")
-    parser.add_argument("--digest", type=int, default=1, help="jobs: 2 also lists every surface")
+    parser.add_argument("--digest", type=int, default=1, help="jobs, toggle: 2 also lists every surface")
+    parser.add_argument("--control", action="store_true", help="toggle: draw the parallel pass serially as well, to see what the scene does by itself")
     parser.add_argument("--laps", type=int, default=2, help="soak: times through the maps")
     parser.add_argument("--start-wave", type=int, default=12, help="horde: first wave")
     parser.add_argument("--wave-seconds", type=int, default=30)

@@ -1528,6 +1528,18 @@ typedef struct surfacePrep_s {
 
 static int r_interactionPrepUsed;
 
+// Nanoseconds, by estimate, of the work the walk has had for the interactions
+// of the entity it is at, whoever did it. From r_parallelFrontEndMinCost 0 runs
+// on the stock maps.
+static int r_interactionWork;
+static const int INTERACTION_WORK_VIEW_TEST = 600;
+static const int INTERACTION_WORK_LIGHT_INDEX = 2;
+static const int INTERACTION_WORK_VOLUME_INDEX = 4;
+// An interaction nobody has built yet: a model of 1000 indexes, lit once.
+static const int INTERACTION_WORK_NEW = 2000;
+// An entity expected to need less is left to the walk.
+static const int INTERACTION_WORK_MIN = 1000;
+
 // Deriving a surface's tangents gives it other face planes than deriving the
 // planes alone, equal but for rounding. The walk derives tangents when it first
 // draws the surface, so until then planes are settled only for a surface that
@@ -1568,20 +1580,23 @@ static void R_VerifySurfacePrep( const idRenderEntityLocal *ent, const idRenderL
 	cullInfo.memory = &scratch.cull;
 	if ( wantLight ) {
 		lightTrisGeo_t geo;
+		uint64 start = R_FrontEndPrep_Nanoseconds();
 		R_BuildLightTrisGeo( ent, prep.tri, light, prep.shader, cullInfo, false, prep.hasPBR, scratch.selected, geo );
-		R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, R_SameLightTrisGeo( prep.light, geo ) );
+		R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, R_SameLightTrisGeo( prep.light, geo ), start );
 		if ( prep.hasPBR && geo.exists && geo.numIndexes != prep.tri->numIndexes ) {
+			start = R_FrontEndPrep_Nanoseconds();
 			R_BuildLightTrisGeo( ent, prep.tri, light, prep.shader, cullInfo, true, false, scratch.selected, geo );
-			R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, R_SameLightTrisGeo( prep.pbr, geo ) );
+			R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, R_SameLightTrisGeo( prep.pbr, geo ), start );
 		}
 	}
 	if ( wantVolume ) {
 		turboShadowGeo_t geo;
+		const uint64 start = R_FrontEndPrep_Nanoseconds();
 		R_BuildTurboShadowGeo( ent, prep.tri, light, cullInfo, scratch.sides, geo );
 		R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS,
 			prep.volume.numShadowingFaces == geo.numShadowingFaces
 			&& prep.volume.numSideIndexes == geo.numSideIndexes && prep.volume.numIndexes == geo.numIndexes
-			&& ( geo.numIndexes == 0 || memcmp( prep.volume.indexes, geo.indexes, geo.numIndexes * sizeof( geo.indexes[0] ) ) == 0 ) );
+			&& ( geo.numIndexes == 0 || memcmp( prep.volume.indexes, geo.indexes, geo.numIndexes * sizeof( geo.indexes[0] ) ) == 0 ), start );
 	}
 }
 
@@ -1613,6 +1628,7 @@ static void R_UseMainInteractionScratch( surfaceInteraction_t *sint ) {
 static void R_CreateInteractionLightTris( const idRenderEntityLocal *ent,
 		const idRenderLightLocal *light, surfaceInteraction_t *sint, const surfacePrep_t *prep ) {
 	const bool needsPBR = R_SurfaceNeedsPBRLightTris( ent, light, sint->shader );
+	r_interactionWork += sint->ambientTris->numIndexes * INTERACTION_WORK_LIGHT_INDEX;
 	if ( prep != NULL && ( !prep->hasLight || prep->hasPBR != needsPBR ) ) {
 		prep = NULL;
 	}
@@ -1777,7 +1793,7 @@ idInteraction::idInteraction( void ) {
 	shadowVolumesSuppressed	= false;
 	numDeferredLightTris	= 0;
 	preparedWave			= 0;
-	preparedIndex			= 0;
+	prepared				= NULL;
 }
 
 // R_ShadowMapLightWillUseShadowMaps memoizes the Vulkan receiver scan of a
@@ -1851,6 +1867,10 @@ idInteraction *idInteraction::AllocAndLink( idRenderEntityLocal *edef, idRenderL
 
 	// an unbuilt interaction leaves the light's receivers unknown
 	R_ShadowMapReceiverScanChanged( ldef, interaction, false );
+
+	if ( edef->interactionWork < INTERACTION_WORK_NEW ) {
+		edef->interactionWork = INTERACTION_WORK_NEW;
+	}
 
 	return interaction;
 }
@@ -2141,7 +2161,6 @@ typedef struct interactionPrepEntity_s {
 	const idRenderModel *	model;			// NULL = not known before the walk
 	bool					surfacesVisible;
 	bool					shadowLODPasses;
-	int						geometryCost;	// one pass over the model's triangles
 } interactionPrepEntity_t;
 
 // One interaction's work and its results. A result is taken by the walk only
@@ -2149,7 +2168,6 @@ typedef struct interactionPrepEntity_s {
 typedef struct interactionPrep_s {
 	const idInteraction *	inter;
 	const viewEntity_t *	vEntity;
-	int						cost;
 
 	// what to do
 	bool					viewTest;
@@ -2177,12 +2195,9 @@ typedef struct interactionPrep_s {
 	const surfacePrep_t *	surfaces;
 } interactionPrep_t;
 
-static idList<interactionPrep_t>	r_interactionPrepList;
-static idList<int>			r_interactionPrepCosts;
-static interactionPrep_t *	r_interactionPreps = NULL;
-static int					r_numInteractionPreps = 0;
-static int					r_interactionPrepWave = 0;
-static bool					r_interactionPrepsReady = false;
+// Preparations carry the number of the wave that made them; a new number
+// leaves all of them behind.
+static int r_interactionPrepWave = 1;
 
 /*
 ===============
@@ -2190,10 +2205,10 @@ idInteraction::Preparation
 ===============
 */
 const interactionPrep_t *idInteraction::Preparation( void ) const {
-	if ( !r_interactionPrepsReady || preparedWave != r_interactionPrepWave || preparedIndex >= r_numInteractionPreps ) {
+	if ( preparedWave != r_interactionPrepWave ) {
 		return NULL;
 	}
-	const interactionPrep_t &prep = r_interactionPreps[preparedIndex];
+	const interactionPrep_t &prep = *prepared;
 	if ( prep.inter != this || prep.noSelfShadow != entityDef->parms.noSelfShadow || prep.noShadow != entityDef->parms.noShadow
 			|| memcmp( &prep.referenceBounds, &entityDef->referenceBounds, sizeof( prep.referenceBounds ) ) != 0
 			|| memcmp( &prep.origin, &entityDef->parms.origin, sizeof( prep.origin ) ) != 0
@@ -2220,10 +2235,12 @@ static bool R_SurfaceCastsTurboVolume( const srfTriangles_t *tri, const idMateri
 
 /*
 ===============
-idInteraction::GatherPreparation
+idInteraction::WantsPreparation
+
+Fills in what a worker is to do for this interaction; false for nothing.
 ===============
 */
-bool idInteraction::GatherPreparation( const interactionPrepEntity_t &entity, interactionPrep_t &prep ) const {
+bool idInteraction::WantsPreparation( const interactionPrepEntity_t &entity, interactionPrep_t &prep ) const {
 	const renderEntity_t &parms = entityDef->parms;
 	const bool hasShadows = HasShadows();
 
@@ -2258,15 +2275,6 @@ bool idInteraction::GatherPreparation( const interactionPrepEntity_t &entity, in
 	prep.built = !create;
 	prep.surfacesVisible = entity.surfacesVisible;
 	prep.volumes = volumes;
-
-	// nanoseconds, from r_parallelFrontEndMinCost 0 runs on the stock maps
-	prep.cost = viewTest ? 600 : 100;
-	if ( geometry && create ) {
-		prep.cost += entity.geometryCost * 2 * ( ( entity.surfacesVisible ? 1 : 0 ) + ( volumes ? 2 : 0 ) );
-	} else if ( geometry ) {
-		// what is still deferred was mostly outside the view last time as well
-		prep.cost += numDeferredLightTris * 60;
-	}
 	return true;
 }
 
@@ -2435,9 +2443,21 @@ void idInteraction::RunPreparation( interactionPrep_t &prep, interactionScratch_
 	prep.numSurfaces = numModelSurfaces;
 }
 
-static void R_RunInteractionPreparation( void *data, int item, int workerSlot ) {
-	interactionPrep_t &prep = static_cast<interactionPrep_t *>( data )[item];
-	prep.inter->RunPreparation( prep, r_workerInteractionScratch[workerSlot] );
+/*
+===============
+idInteraction::Prepare
+===============
+*/
+void idInteraction::Prepare( const interactionPrepEntity_t &entity, interactionScratch_t &scratch ) {
+	interactionPrep_t prep;
+	if ( !WantsPreparation( entity, prep ) ) {
+		return;
+	}
+	RunPreparation( prep, scratch );
+	interactionPrep_t *kept = (interactionPrep_t *)R_FrameAlloc( static_cast<int>( sizeof( *kept ) ) );
+	*kept = prep;
+	prepared = kept;
+	preparedWave = r_interactionPrepWave;
 }
 
 /*
@@ -2491,91 +2511,65 @@ static const idRenderModel *R_KnownInteractionModel( const idRenderEntityLocal *
 
 /*
 ===============
-R_PrepareViewInteractions
+R_ExpectedInteractionWork
 ===============
 */
-void R_PrepareViewInteractions( viewEntity_t **sortedEntities, int numViewEntities ) {
-	idList<interactionPrep_t> &preps = r_interactionPrepList;
-	idList<int> &costs = r_interactionPrepCosts;
-
-	r_interactionPrepsReady = false;
-	r_numInteractionPreps = 0;
-	r_interactionPrepUsed = 0;
-	r_interactionPrepWave++;
-	if ( r_interactionPrepWave <= 0 ) {
-		r_interactionPrepWave = 1;
+int R_ExpectedInteractionWork( const idRenderEntityLocal *def ) {
+	if ( def->firstInteraction == NULL || def->parms.hModel == NULL ) {
+		return 0;
 	}
-	if ( !R_FrontEndPrep_StageEnabled( FRONTEND_PREP_INTERACTIONS ) ) {
-		return;
+	if ( r_parallelFrontEndMinCost.GetInteger() <= 0 ) {
+		return Max( def->interactionWork, 1 );
 	}
+	return def->interactionWork >= INTERACTION_WORK_MIN ? def->interactionWork : 0;
+}
 
-	const uint64 gatherStart = R_FrontEndPrep_Nanoseconds();
-	preps.SetGranularity( 256 );
-	preps.SetNum( 0, false );
-	costs.SetGranularity( 256 );
-	costs.SetNum( 0, false );
-
-	for ( int i = numViewEntities - 1; i >= 0; --i ) {
-		viewEntity_t *vEntity = sortedEntities[i];
-		idRenderEntityLocal *def = vEntity->entityDef;
-		if ( def->parms.hModel == NULL ) {
+/*
+===============
+R_PrepareEntityInteractions
+===============
+*/
+void R_PrepareEntityInteractions( const viewEntity_t *vEntity, int workerSlot ) {
+	const idRenderEntityLocal *def = vEntity->entityDef;
+	interactionPrepEntity_t entity;
+	entity.vEntity = NULL;
+	for ( idInteraction *inter = def->firstInteraction; inter != NULL && inter->numSurfaces != 0; inter = inter->entityNext ) {
+		// skip what the walk skips
+		if ( inter->lightDef->viewCount != tr.viewCount
+				|| ( inter->lightDef->lightShader != NULL && inter->lightDef->lightShader->HasSpecularProbe() ) ) {
 			continue;
 		}
-
-		interactionPrepEntity_t entity;
-		entity.vEntity = NULL;
-		for ( idInteraction *inter = def->firstInteraction; inter != NULL && inter->numSurfaces != 0; inter = inter->entityNext ) {
-			// skip what the walk skips
-			if ( inter->lightDef->viewCount != tr.viewCount
-					|| ( inter->lightDef->lightShader != NULL && inter->lightDef->lightShader->HasSpecularProbe() ) ) {
-				continue;
-			}
-			if ( entity.vEntity == NULL ) {
-				entity.vEntity = vEntity;
-				entity.model = R_KnownInteractionModel( def );
-				entity.surfacesVisible = !vEntity->scissorRect.IsEmpty();
-				entity.shadowLODPasses = R_InteractionShadowLODPasses( def );
-				entity.geometryCost = -1;
-			}
-			if ( entity.geometryCost < 0 && entity.model != NULL && ( inter->IsDeferred() || inter->ModelReplaced() ) ) {
-				// The first interaction to be built from the triangles of this
-				// entity. One that is built and has light triangles left to
-				// make does not count: most views still leave them, and a
-				// world area has too many surfaces to go over in each.
-				int numIndexes = 0;
-				for ( int s = 0; s < entity.model->NumSurfaces(); s++ ) {
-					const modelSurface_t *surf = entity.model->Surface( s );
-					srfTriangles_t *tri = surf->geometry;
-					if ( tri == NULL || tri->numIndexes <= 0 || tri->verts == NULL || tri->indexes == NULL ) {
-						continue;
-					}
-					numIndexes += tri->numIndexes;
-					if ( ( tri->facePlanes == NULL || !tri->facePlanesCalculated ) && R_FacePlanesSettled( tri )
-#if defined( _MD5R_SUPPORT ) || defined( Q4SDK_MD5R )
-							&& tri->primBatchMesh == NULL
-#endif
-							&& R_SurfaceWantsInteractionFacePlanes( def,
-								R_RemapShaderBySkin( surf->shader, def->parms.customSkin, def->parms.customShader ) ) ) {
-						R_DeriveFacePlanes( tri );
-					}
-				}
-				entity.geometryCost = numIndexes;
-			}
-			interactionPrep_t &prep = preps.Alloc();
-			if ( !inter->GatherPreparation( entity, prep ) ) {
-				preps.SetNum( preps.Num() - 1, false );
-				continue;
-			}
-			inter->SetPreparation( r_interactionPrepWave, preps.Num() - 1 );
-			costs.Append( prep.cost );
+		if ( entity.vEntity == NULL ) {
+			entity.vEntity = vEntity;
+			entity.model = R_KnownInteractionModel( def );
+			entity.surfacesVisible = !vEntity->scissorRect.IsEmpty();
+			entity.shadowLODPasses = R_InteractionShadowLODPasses( def );
 		}
+		inter->Prepare( entity, r_workerInteractionScratch[workerSlot] );
 	}
-	R_FrontEndPrep_AddMainThreadTime( FRONTEND_PREP_INTERACTIONS, R_FrontEndPrep_Nanoseconds() - gatherStart );
+}
 
-	r_interactionPreps = preps.Ptr();
-	r_numInteractionPreps = preps.Num();
-	r_interactionPrepsReady = R_FrontEndPrep_Run( FRONTEND_PREP_INTERACTIONS, costs.Ptr(), costs.Num(),
-		R_RunInteractionPreparation, preps.Ptr() );
+/*
+===============
+R_BeginViewInteractions
+===============
+*/
+void R_BeginViewInteractions( void ) {
+	r_interactionPrepUsed = 0;
+	r_interactionWork = 0;
+}
+
+/*
+===============
+R_EndEntityInteractions
+
+Half of the last estimate stays, so that a view which finds everything built
+does not make the next one, which will not, look cheap.
+===============
+*/
+void R_EndEntityInteractions( idRenderEntityLocal *def ) {
+	def->interactionWork = Max( r_interactionWork, def->interactionWork / 2 );
+	r_interactionWork = 0;
 }
 
 /*
@@ -2584,26 +2578,18 @@ R_FinishViewInteractions
 ===============
 */
 void R_FinishViewInteractions( void ) {
-	if ( r_interactionPrepsReady ) {
-		R_FrontEndPrep_CountUsed( FRONTEND_PREP_INTERACTIONS, r_interactionPrepUsed );
-	}
-	r_interactionPrepsReady = false;
-	r_interactionPreps = NULL;
-	r_numInteractionPreps = 0;
+	R_FrontEndPrep_CountUsed( FRONTEND_PREP_INTERACTIONS, r_interactionPrepUsed );
+	r_interactionPrepUsed = 0;
+	r_interactionPrepWave = r_interactionPrepWave < 0x7fffffff ? r_interactionPrepWave + 1 : 1;
 }
 
 /*
 ===============
 R_FreeInteractionPrepMemory
-
-Every array is empty afterwards, so nothing is left for the static destructors
-to free once the heap is gone.
 ===============
 */
 void R_FreeInteractionPrepMemory( void ) {
 	R_FinishViewInteractions();
-	r_interactionPrepList.Clear();
-	r_interactionPrepCosts.Clear();
 	R_FreeInteractionScratch( r_mainInteractionScratch );
 	R_FreeInteractionScratch( r_verifyInteractionScratch );
 	for ( interactionScratch_t &scratch : r_workerInteractionScratch ) {
@@ -2695,9 +2681,10 @@ idScreenRect idInteraction::CalcInteractionScissorRectangle( const idFrustum &vi
 		projectionBounds = prep->projectionBounds;
 		if ( r_parallelFrontEndVerify.GetBool() ) {
 			idBounds serialBounds;
+			const uint64 start = R_FrontEndPrep_Nanoseconds();
 			R_ProjectInteractionFrustum( viewFrustum, frustum, lightDef, serialBounds );
 			R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS,
-				memcmp( &projectionBounds, &serialBounds, sizeof( serialBounds ) ) == 0 );
+				memcmp( &projectionBounds, &serialBounds, sizeof( serialBounds ) ) == 0, start );
 		}
 	} else {
 		R_ProjectInteractionFrustum( viewFrustum, frustum, lightDef, projectionBounds );
@@ -2747,8 +2734,9 @@ bool idInteraction::CullInteractionByViewFrustum( const idFrustum &viewFrustum )
 			frustum = prep->frustum;
 			if ( r_parallelFrontEndVerify.GetBool() ) {
 				idFrustum serialFrustum;
+				const uint64 start = R_FrontEndPrep_Nanoseconds();
 				const bool serialValid = R_BuildInteractionFrustum( entityDef, lightDef, serialFrustum );
-				R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, valid == serialValid && ( !valid || R_SameFrustum( frustum, serialFrustum ) ) );
+				R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, valid == serialValid && ( !valid || R_SameFrustum( frustum, serialFrustum ) ), start );
 			}
 		} else {
 			valid = R_BuildInteractionFrustum( entityDef, lightDef, frustum );
@@ -2761,12 +2749,15 @@ bool idInteraction::CullInteractionByViewFrustum( const idFrustum &viewFrustum )
 		frustumState = idInteraction::FRUSTUM_VALID;
 	}
 
+	r_interactionWork += INTERACTION_WORK_VIEW_TEST;
 	bool intersectsView;
 	if ( prep != NULL ) {
 		intersectsView = prep->intersectsView;
 		r_interactionPrepUsed++;
 		if ( r_parallelFrontEndVerify.GetBool() ) {
-			R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, intersectsView == viewFrustum.IntersectsFrustum( frustum ) );
+			const uint64 start = R_FrontEndPrep_Nanoseconds();
+			const bool serialIntersects = viewFrustum.IntersectsFrustum( frustum );
+			R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, intersectsView == serialIntersects, start );
 		}
 	} else {
 		intersectsView = viewFrustum.IntersectsFrustum( frustum );
@@ -3026,6 +3017,8 @@ void idInteraction::CreateInteraction( const idRenderModel *model ) {
 
 			// if the light has an optimized shadow volume, don't create shadows for any models that are part of the base areas
 			if ( !sint->shadowStencilUsesPrelight ) {
+
+				r_interactionWork += tri->numIndexes * INTERACTION_WORK_VOLUME_INDEX;
 
 				// this is the only place during gameplay (outside the utilities) that R_CreateShadowVolume() is called
 				if ( shadowGen == SG_DYNAMIC && surfacePrep != NULL && surfacePrep->hasVolume ) {

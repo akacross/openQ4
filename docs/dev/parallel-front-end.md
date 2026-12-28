@@ -25,11 +25,18 @@ small effects) and how the result is checked.
 
 ## Light interactions
 
-`R_PrepareViewInteractions` runs before the walk. It goes over the interactions
-the walk will visit and records, for each one that has something to compute,
-what that is: the view test and scissor of its shadow frustum, the light
-triangles of its surfaces, and the stencil volumes of its shadow casters.
-Workers fill in the results (`idInteraction::RunPreparation`).
+A wave over the view's entities runs before the walk. The worker that has an
+entity goes over the interactions the walk will visit and computes what each of
+them will need (`R_PrepareEntityInteractions`): the view test and scissor of its
+shadow frustum, the light triangles of its surfaces, and the stencil volumes of
+its shadow casters. The same wave evaluates the registers of the entity's
+ambient materials, which otherwise have a wave of their own.
+
+The main thread does not look at an interaction to decide whether the wave is
+worth it. The walk adds up, for each entity, an estimate of the work its
+interactions were (`idRenderEntityLocal::interactionWork`), whoever did it, and
+the next view goes by that. Linking a new interaction raises the estimate, and
+an entity that needed almost nothing is left to the walk.
 
 The walk then asks for a result where it would have computed one. A result
 carries the inputs it was computed from (triangles, material, tangent state,
@@ -46,9 +53,11 @@ Not prepared, and computed by the walk as before:
   volumes of a light that may draw shadow maps in this view;
 - packed MD5R geometry.
 
-Shared inputs that are created on first use, such as face planes, are derived by
-the main thread while it gathers. A surface removed by occlusion culling
-(`occludedSurfaceMask`) is not prepared for light.
+Shared inputs that are created on first use, such as the face planes of a static
+model, are never created by a worker: a surface without them is left to the
+walk, which derives them once. An animated model gets its planes with its
+skinning. A surface removed by occlusion culling (`occludedSurfaceMask`) is not
+prepared for light.
 
 The loops themselves are in `src/renderer/InteractionPrepCore.h`. They take
 plain arrays, allocate nothing, and select triangles without a branch each,
@@ -95,7 +104,9 @@ on the costs, never on timing.
 
 `rendererFrontEndPrepStatus [reset]` prints, for each stage, the waves, batches
 and items run, the results used, the waves kept serial, the results checked and
-found different, and the estimated, worker, wall and gathering time.
+found different, and the estimated, worker and wall time. With
+`r_parallelFrontEndVerify` it also prints what the main thread needed for the
+same results (`serialUs`), which is what the estimates should be near.
 
 ## Checking it
 
@@ -114,6 +125,12 @@ machine at hand.
 - `--mode horde` runs a client in a Horde game with every result checked.
 - `--mode soak` goes through several maps and `vid_restart`s.
 - `--mode perf` times the front end against another build.
+- `--mode pair` switches between two settings on alternate frames of one run and
+  reports the difference between neighbouring frames, which survives the noise
+  of a busy machine much better than two separate runs do.
+
+An AddressSanitizer build also reports any use of slab memory that does not
+belong to an allocation of the current frame.
 
 A view's entities are grouped by the address of their model, as Quake 4 did, so
 two processes draw surfaces of equal sort in different orders unless

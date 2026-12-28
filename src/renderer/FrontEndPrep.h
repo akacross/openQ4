@@ -59,17 +59,20 @@ typedef void ( *frontEndPrepFunc_t )( void *data, int item, int workerSlot );
 // Whether the stage may run at all in this view, before anything is gathered.
 bool R_FrontEndPrep_StageEnabled( frontEndPrepStage_t stage );
 
+// Whether this much work, in nanoseconds, is worth waking workers for.
+// Work that is not counts as kept serial.
+bool R_FrontEndPrep_WorthSharing( frontEndPrepStage_t stage, int64 work );
+
 // Runs the items on foreground workers and returns true, or returns false
 // having run none of them when the work is too small to share.
 bool R_FrontEndPrep_Run( frontEndPrepStage_t stage, const int *costs, int numItems, frontEndPrepFunc_t func, void *data );
 
 // How many results of a finished wave the main thread used.
 void R_FrontEndPrep_CountUsed( frontEndPrepStage_t stage, int used );
-// A result the main thread worked out again under r_parallelFrontEndVerify.
-void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same );
-
+// A result the main thread worked out again under r_parallelFrontEndVerify,
+// starting at the time given. What that takes is what the estimates are of.
 uint64 R_FrontEndPrep_Nanoseconds( void );
-void R_FrontEndPrep_AddMainThreadTime( frontEndPrepStage_t stage, uint64 nanoseconds );
+void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same, uint64 start );
 
 void R_FrontEndPrepStatus_f( const idCmdArgs &args );
 
@@ -88,9 +91,15 @@ void R_FrontEndPrep_Shutdown( void );
 ===============================================================================
 */
 
-// Before and after the walk of R_AddModelSurfaces.
-void R_PrepareViewInteractions( viewEntity_t **sortedEntities, int numViewEntities );
+// The walk of R_AddModelSurfaces keeps, for every entity, an estimate of the
+// work its interactions were; the next view prepares the entities it is worth
+// it for. Expected returns nanoseconds, 0 = leave the entity to the walk.
+void R_BeginViewInteractions( void );
+int R_ExpectedInteractionWork( const idRenderEntityLocal *def );
+void R_EndEntityInteractions( idRenderEntityLocal *def );
 void R_FinishViewInteractions( void );
+// Runs on the worker that has the entity, in its frame memory.
+void R_PrepareEntityInteractions( const viewEntity_t *vEntity, int workerSlot );
 void R_FreeInteractionPrepMemory( void );
 
 // Whether an interaction the view can reach will want the face planes of a

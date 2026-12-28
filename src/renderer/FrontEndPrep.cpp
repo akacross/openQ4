@@ -41,7 +41,7 @@ static const int FRONTEND_PREP_BATCH_NANOSECONDS = 20000;
 static const int FRONTEND_PREP_MAX_BATCHES = 96;
 
 static const char * const frontEndPrepStageNames[FRONTEND_PREP_STAGE_COUNT] = { "interactions", "surfaces" };
-static const char * const frontEndPrepJobNames[FRONTEND_PREP_STAGE_COUNT] = { "InterPrep", "SurfPrep" };
+static const char * const frontEndPrepJobNames[FRONTEND_PREP_STAGE_COUNT] = { "EntityPrep", "SurfPrep" };
 
 typedef struct {
 	int64		waves;
@@ -53,7 +53,7 @@ typedef struct {
 	int64		mismatched;
 	int64		estimated;			// nanoseconds from here on
 	int64		wall;
-	int64		mainThread;
+	int64		serial;				// what verifying the results took
 } frontEndPrepStats_t;
 
 static frontEndPrepStats_t frontEndPrepStats[FRONTEND_PREP_STAGE_COUNT];
@@ -95,6 +95,21 @@ static void R_FrontEndPrep_BatchJob( const idFrameJobContext &ctx ) {
 
 /*
 ===============
+R_FrontEndPrep_WorthSharing
+===============
+*/
+bool R_FrontEndPrep_WorthSharing( frontEndPrepStage_t stage, int64 work ) {
+	if ( work > 0 && work >= static_cast<int64>( r_parallelFrontEndMinCost.GetInteger() ) * 1000 ) {
+		return true;
+	}
+	if ( work > 0 ) {
+		frontEndPrepStats[stage].keptSerial++;
+	}
+	return false;
+}
+
+/*
+===============
 R_FrontEndPrep_Run
 ===============
 */
@@ -108,12 +123,11 @@ bool R_FrontEndPrep_Run( frontEndPrepStage_t stage, const int *costs, int numIte
 	for ( int i = 0; i < numItems; ++i ) {
 		total += costs[i];
 	}
-	const int minCost = r_parallelFrontEndMinCost.GetInteger();
-	if ( total < static_cast<int64>( minCost ) * 1000 ) {
-		stats.keptSerial++;
+	if ( !R_FrontEndPrep_WorthSharing( stage, total ) ) {
 		return false;
 	}
 
+	const int minCost = r_parallelFrontEndMinCost.GetInteger();
 	openq4::parallelBatch_t batches[FRONTEND_PREP_MAX_BATCHES];
 	const int maxBatches = openq4::ParallelBatch_MaxForWorkers(
 		common->GetParallelWorkerCountForLane( JOB_LANE_FOREGROUND ), FRONTEND_PREP_MAX_BATCHES );
@@ -146,15 +160,12 @@ void R_FrontEndPrep_CountUsed( frontEndPrepStage_t stage, int used ) {
 	frontEndPrepStats[stage].used += used;
 }
 
-void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same ) {
+void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same, uint64 start ) {
+	frontEndPrepStats[stage].serial += static_cast<int64>( R_FrontEndPrep_Nanoseconds() - start );
 	frontEndPrepStats[stage].verified++;
 	if ( !same ) {
 		frontEndPrepStats[stage].mismatched++;
 	}
-}
-
-void R_FrontEndPrep_AddMainThreadTime( frontEndPrepStage_t stage, uint64 nanoseconds ) {
-	frontEndPrepStats[stage].mainThread += static_cast<int64>( nanoseconds );
 }
 
 /*
@@ -166,14 +177,14 @@ void R_FrontEndPrepStatus_f( const idCmdArgs &args ) {
 	for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
 		const frontEndPrepStats_t &stats = frontEndPrepStats[i];
 		common->Printf( "frontEndPrep %s: waves=%lld batches=%lld items=%lld used=%lld keptSerial=%lld verified=%lld mismatched=%lld "
-			"estimatedUs=%lld busyUs=%lld wallUs=%lld mainUs=%lld\n",
+			"estimatedUs=%lld busyUs=%lld wallUs=%lld serialUs=%lld\n",
 			frontEndPrepStageNames[i],
 			static_cast<long long>( stats.waves ), static_cast<long long>( stats.batches ),
 			static_cast<long long>( stats.items ), static_cast<long long>( stats.used ),
 			static_cast<long long>( stats.keptSerial ), static_cast<long long>( stats.verified ),
 			static_cast<long long>( stats.mismatched ), static_cast<long long>( stats.estimated / 1000 ),
 			static_cast<long long>( frontEndPrepBusy[i].load( std::memory_order_relaxed ) / 1000 ),
-			static_cast<long long>( stats.wall / 1000 ), static_cast<long long>( stats.mainThread / 1000 ) );
+			static_cast<long long>( stats.wall / 1000 ), static_cast<long long>( stats.serial / 1000 ) );
 	}
 	if ( args.Argc() > 1 && idStr::Icmp( args.Argv( 1 ), "reset" ) == 0 ) {
 		memset( frontEndPrepStats, 0, sizeof( frontEndPrepStats ) );

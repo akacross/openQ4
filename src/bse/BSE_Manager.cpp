@@ -63,6 +63,7 @@ static std::atomic<int> bse_frameRenderedAtomic(0);
 // one EndFrame to the next instead of being cleared by StartFrame.
 static double bse_speedsServiceTicks = 0.0;
 static double bse_speedsRenderTicks = 0.0;
+static int64_t bse_speedsRenderEstimate = 0;
 static int bse_speedsServiced = 0;
 static int bse_speedsSpawned = 0;
 static int bse_speedsRenderedModels = 0;
@@ -425,6 +426,7 @@ idRenderModel* rvBSEManagerLocal::RenderEffect(class rvRenderEffectLocal* def, c
 		const double start = Sys_GetClockTicks();
 		def->dynamicModel = def->effect->Render(def->dynamicModel, &def->parms, view);
 		bse_speedsRenderTicks += Sys_GetClockTicks() - start;
+		bse_speedsRenderEstimate += def->effect->EstimateRenderCost();
 		++bse_speedsRenderedModels;
 	}
 	else {
@@ -697,12 +699,13 @@ void rvBSEManagerLocal::EndFrame(void) {
 		// drawn since. "particles" are the ones written into effect models, so
 		// one in two views counts twice.
 		const double usecPerTick = 1000000.0 / Sys_ClockTicksPerSecond();
-		common->Printf("bse_time: service %.0f usec in %i effects with %i spawned, draw %.0f usec in %i models with %i particles\n",
+		common->Printf("bse_time: service %.0f usec in %i effects with %i spawned, draw %.0f usec (estimated %.0f) in %i models with %i particles\n",
 			bse_speedsServiceTicks * usecPerTick, bse_speedsServiced, bse_speedsSpawned,
-			bse_speedsRenderTicks * usecPerTick, bse_speedsRenderedModels, bse_speedsRenderedParticles.load(std::memory_order_relaxed));
+			bse_speedsRenderTicks * usecPerTick, static_cast<double>(bse_speedsRenderEstimate) / 1000.0, bse_speedsRenderedModels, bse_speedsRenderedParticles.load(std::memory_order_relaxed));
 	}
 	bse_speedsServiceTicks = 0.0;
 	bse_speedsRenderTicks = 0.0;
+	bse_speedsRenderEstimate = 0;
 	bse_speedsServiced = 0;
 	bse_speedsSpawned = 0;
 	bse_speedsRenderedModels = 0;

@@ -294,6 +294,8 @@ public:
 	idInteraction *			firstInteraction;		// doubly linked list
 	idInteraction *			lastInteraction;
 
+	int						interactionWork;		// nanoseconds of interaction work to expect in the next view (FrontEndPrep.h)
+
 	bool					needsPortalSky;
 
 	// Vulkan shadow-map admission (R_ShadowMapReceiversAllowMaps): whether a
