@@ -215,6 +215,7 @@ static void VK_ShadowMap_BeginFrame(){}
 static void VK_RayTracing_BeginFrame(int){}
 static void VK_Clustered_BeginFrame(int){}
 static void VK_GpuDriven_BeginFrame(int){}
+static void VK_SurfaceBuffer_BeginFrame(int){}
 static void VK_GpuDriven_InvalidateHistory(){}
 static void VK_Ring_MaybeGrowVertexRing(int){}
 static void VK_Ring_MaybeGrowIndexRing(int){}

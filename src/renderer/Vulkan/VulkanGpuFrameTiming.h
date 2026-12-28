@@ -49,6 +49,10 @@ enum vkGpuPhase_t {
 	// HDR display output phases (VK-08)
 	VK_GPU_PHASE_HDR_OUTPUT_REF,		// scene tone-map reference copy for highlight expansion
 	VK_GPU_PHASE_HDR_OUTPUT,			// final HDR10 / scRGB output encode pass
+	// The surface buffer (vk_SurfaceBuffer.cpp)
+	VK_GPU_PHASE_SURFACE_FILL,			// its own pass; the merged one is part of the world depth
+	VK_GPU_PHASE_SURFACE_DEPTH,			// linear depth and its levels
+	VK_GPU_PHASE_SURFACE_OCCLUSION,		// occlusion, history, filter and field
 	VK_GPU_PHASE_COUNT
 };
 bool VK_GpuPhaseTiming_Begin( VkCommandBuffer commandBuffer, vkGpuPhase_t phase );

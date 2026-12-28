@@ -37,7 +37,9 @@
 #include "VulkanDevice.h"
 #include "vk_ExecutorHooks.h"
 #include "vk_HDRScene.h"
+#include "vk_SurfaceBuffer.h"
 #include "shaders/scene_shaders_spv.h"
+#include "shaders/lightgrid_bent_spv.h"
 
 void VK_FixupClipSpaceZ( float dst[ 16 ], const float src[ 16 ] );
 
@@ -49,7 +51,8 @@ enum vkScenePassKind_t {
 	VK_SCENE_OUTLINE_MASK,
 	VK_SCENE_OUTLINE_SHELL,
 	VK_SCENE_BRIGHTSKIN,
-	VK_SCENE_RIMLIGHT
+	VK_SCENE_RIMLIGHT,
+	VK_SCENE_LIGHT_GRID_BENT
 };
 
 enum vkSceneModule_t {
@@ -59,6 +62,7 @@ enum vkSceneModule_t {
 	VK_SCENE_MODULE_OUTLINE_FRAG,
 	VK_SCENE_MODULE_RIMLIGHT_VERT,
 	VK_SCENE_MODULE_RIMLIGHT_FRAG,
+	VK_SCENE_MODULE_LIGHT_GRID_BENT_FRAG,
 	VK_SCENE_MODULE_COUNT
 };
 
@@ -74,7 +78,8 @@ static const vkSceneModuleSource_t vkSceneModuleSources[ VK_SCENE_MODULE_COUNT ]
 	{ vk_player_outline_vert_spv, vk_player_outline_vert_spv_size, "player outline vertex" },
 	{ vk_player_outline_frag_spv, vk_player_outline_frag_spv_size, "player outline fragment" },
 	{ vk_player_rimlight_vert_spv, vk_player_rimlight_vert_spv_size, "player rimlight vertex" },
-	{ vk_player_rimlight_frag_spv, vk_player_rimlight_frag_spv_size, "player rimlight fragment" }
+	{ vk_player_rimlight_frag_spv, vk_player_rimlight_frag_spv_size, "player rimlight fragment" },
+	{ vk_bent_lightgrid_indirect_frag_spv, vk_bent_lightgrid_indirect_frag_spv_size, "light grid bent-normal fragment" }
 };
 
 static VkShaderModule vkSceneModules[ VK_SCENE_MODULE_COUNT ];
@@ -236,6 +241,7 @@ typedef struct vkLightGridPassState_s {
 	int					depthWidth;
 	int					depthHeight;
 	VkPipeline			pipeline;
+	idImage *			bentField;		// occlusion field with bent normals, else NULL
 	bool				weaponRange;
 	VkDescriptorSet		lastSets[ 6 ];
 	bool				setsBound;
@@ -921,7 +927,7 @@ static bool VK_LightGrid_DrawSurface( vkLightGridPassState_t &pass, const drawSu
 		memcpy( block.flatDiffuseParams, flatDiffuseParams.ToFloatPtr(), sizeof( block.flatDiffuseParams ) );
 		block.portalBoundsMax[ 3 ] = albedo.vertexColorParams[ 0 ];
 		block.depthViewport[ 2 ] = albedo.vertexColorParams[ 1 ];
-		if ( !VK_LightGrid_Draw( pass, surf, mvp, globalImages->flatNormalMap, identity,
+		if ( !VK_LightGrid_Draw( pass, surf, mvp, pass.bentField != NULL ? pass.bentField : globalImages->flatNormalMap, identity,
 				albedo.image, albedo.matrix, block, gridSets ) ) {
 			return false;
 		}
@@ -1002,8 +1008,9 @@ static VkPipeline VK_LightGrid_SetDrawState( vkLightGridPassState_t &pass ) {
 	vkCmdSetFrontFace( pass.cmd, VK_Exec_CanonicalFrontFace() );
 
 	const int blendBits = replace ? ( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO ) : ( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE );
-	return VK_Scene_Pipeline( VK_SCENE_LIGHT_GRID, VK_SCENE_MODULE_LIGHT_GRID_VERT,
-			VK_SCENE_MODULE_LIGHT_GRID_FRAG, blendBits, 0 );
+	return VK_Scene_Pipeline( pass.bentField != NULL ? VK_SCENE_LIGHT_GRID_BENT : VK_SCENE_LIGHT_GRID,
+			VK_SCENE_MODULE_LIGHT_GRID_VERT,
+			pass.bentField != NULL ? VK_SCENE_MODULE_LIGHT_GRID_BENT_FRAG : VK_SCENE_MODULE_LIGHT_GRID_FRAG, blendBits, 0 );
 }
 
 static bool VK_SceneEffects_DrawLightGrid( const viewDef_t *viewDef ) {
@@ -1043,6 +1050,11 @@ static bool VK_SceneEffects_DrawLightGrid( const viewDef_t *viewDef ) {
 		return false;
 	}
 
+	// Receiver-only submission lights every surface through a flat bump map,
+	// whose slot the occlusion field takes where it has bent normals.
+	if ( VK_LightGrid_ReceiverOnlySubmission( pass.debugMode ) && VK_PostProcess_SSAOFieldBent( viewDef ) ) {
+		pass.bentField = VK_PostProcess_SurfaceFieldImage( viewDef );
+	}
 	pass.pipeline = VK_LightGrid_SetDrawState( pass );
 	if ( pass.pipeline == VK_NULL_HANDLE ) {
 		return false;

@@ -7353,6 +7353,8 @@ void R_InitCommands( void ) {
 	cmdSystem->AddCommand( "makeAmbientMap", R_MakeAmbientMap_f, CMD_FL_RENDERER|CMD_FL_CHEAT, "makes an ambient map" );
 	cmdSystem->AddCommand( "benchmark", R_Benchmark_f, CMD_FL_RENDERER, "benchmark" );
 	cmdSystem->AddCommand( "gfxInfo", GfxInfo_f, CMD_FL_RENDERER, "show graphics info" );
+	extern void R_SurfaceBuffer_Info_f( const idCmdArgs &args );
+	cmdSystem->AddCommand( "surfaceBufferInfo", R_SurfaceBuffer_Info_f, CMD_FL_RENDERER, "report the surface buffer (r_surfaceBuffer): whether the last view had one or why not, its size, what it holds and what reads it" );
 	cmdSystem->AddCommand( "rendererLowLatencyInfo", R_RendererLowLatencyInfo_f, CMD_FL_RENDERER, "report VRR (r_vrr) and Vulkan low-latency (VK_NV_low_latency2 / VK_AMD_anti_lag) state and timings" );
 	cmdSystem->AddCommand( "rendererTierSelfTest", R_RendererTierSelfTest_f, CMD_FL_RENDERER, "run renderer tier-selection self tests" );
 	cmdSystem->AddCommand( "rendererTierContractSelfTest", R_RendererTierContractSelfTest_f, CMD_FL_RENDERER, "run renderer tier workload-contract self tests" );

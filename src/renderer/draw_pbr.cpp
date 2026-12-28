@@ -38,6 +38,7 @@ idCVar r_glPBR( "r_glPBR", "1", CVAR_RENDERER | CVAR_BOOL,
 bool RB_GLSLInteractionVertexCache( const drawSurf_t *surf, idDrawVert *&ambientVertexPointer );
 // draw_common.cpp: the view's SSAO occlusion field, drawn before lighting
 bool RB_SSAOIndirectField( idImage **image, float invSize[2] );
+bool RB_SSAOBentNormalField( idImage **image, float invSize[2] );
 bool RB_GLSLSurfaceUsesGPUPosedGeometry( const drawSurf_t *surf );
 bool RB_GLSLInteractionsOwnedByModernPath( void );
 
@@ -185,7 +186,7 @@ static const char *glPBRVertexLibrary =
 	"uniform vec4 uPBRBlendMaterial;\n"	/* metallic2, roughness2, normal scale2, AO scalar2 */ \
 	"uniform vec4 uPBRBlendParallax;\n"	/* scale2, bias2, primaryParallax, blendParallax */ \
 	"uniform sampler2D uPBRScreenAOMap;\n" \
-	"uniform vec4 uPBRScreenAO;\n"	/* x SSAO field bound, yz 1 / its size */ \
+	"uniform vec4 uPBRScreenAO;\n"	/* x SSAO field bound, yz 1 / its size, w with bent normals */ \
 	"varying vec3 vPBRTangent0;\n" \
 	"varying vec3 vPBRTangent1;\n" \
 	"varying vec3 vPBRNormal;\n" \
@@ -1122,6 +1123,19 @@ static const char *RB_GLPBR_EnvironmentFragment( void ) {
 		"	vec3 data = PBRMaterialData( vSpecularTexCoord, blendW );\n"
 		"	return vec3( mode == 3 ? data.x : mode == 4 ? PBRRoughness( data.y ) : data.z );\n"
 		"}\n"
+		// Where the least occluded light of the pixel comes from: the world
+		// direction in the occlusion field's b and a (surface_ao.fs FieldMain).
+		"vec3 PBRBentNormal( vec3 n ) {\n"
+		"	if ( uPBRScreenAO.w < 0.5 ) return n;\n"
+		"	vec4 field = texture2D( uPBRScreenAOMap, gl_FragCoord.xy * uPBRScreenAO.yz );\n"
+		"	if ( field.b < 0.5 || field.a > 1.5 ) return n;\n"
+		"	vec2 oct = vec2( field.b - 1.0, field.a ) * 2.0 - 1.0;\n"
+		"	vec3 bent = vec3( oct, 1.0 - abs( oct.x ) - abs( oct.y ) );\n"
+		"	float fold = max( -bent.z, 0.0 );\n"
+		"	bent.x += bent.x >= 0.0 ? -fold : fold;\n"
+		"	bent.y += bent.y >= 0.0 ? -fold : fold;\n"
+		"	return SafeNormalize( bent );\n"
+		"}\n"
 		"void main() {\n"
 		"	PBRParallaxBegin();\n"
 		"	float blendW = PBRBlendFactor( vSpecularTexCoord );\n"
@@ -1152,7 +1166,11 @@ static const char *RB_GLPBR_EnvironmentFragment( void ) {
 		"	vec3 n = PBREnvironmentWorld( objectNormal );\n"
 		"	vec3 v = PBREnvironmentWorld( vViewVector );\n"
 		"	float NoV = clamp( dot( n, v ), 0.0, 1.0 );\n"
-		"	vec3 reflection = reflect( -v, n );\n"
+		// Diffuse light arrives around the bent normal; a rough reflection is
+		// wide enough to lean the same way.
+		"	vec3 ambientNormal = PBRBentNormal( n );\n"
+		"	vec3 reflection = uPBRScreenAO.w > 0.5\n"
+		"		? reflect( -v, SafeNormalize( mix( n, ambientNormal, roughness * roughness ) ) ) : reflect( -v, n );\n"
 		"	float lod = roughness * 6.0;\n"
 		"	int low = int( floor( lod ) );\n"
 		// The analytic studio environment lights only the laboratory
@@ -1160,13 +1178,15 @@ static const char *RB_GLPBR_EnvironmentFragment( void ) {
 		// its environment from authored probes and baked light grids.
 		"	vec3 prefiltered = mix( PBREnvironmentLevel( 8, reflection, low ),\n"
 		"		PBREnvironmentLevel( 8, reflection, min( low + 1, 6 ) ), fract( lod ) ) * uPBREnvironment.w;\n"
-		"	vec3 octNormal = n / max( abs( n.x ) + abs( n.y ) + abs( n.z ), 1.0e-6 );\n"
+		"	vec3 octNormal = ambientNormal\n"
+		"		/ max( abs( ambientNormal.x ) + abs( ambientNormal.y ) + abs( ambientNormal.z ), 1.0e-6 );\n"
 		"	vec2 oct = octNormal.xy;\n"
-		"	if ( n.z < 0.0 ) {\n"
-		"		oct = ( 1.0 - abs( octNormal.yx ) ) * vec2( n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0 );\n"
+		"	if ( ambientNormal.z < 0.0 ) {\n"
+		"		oct = ( 1.0 - abs( octNormal.yx ) )\n"
+		"			* vec2( ambientNormal.x >= 0.0 ? 1.0 : -1.0, ambientNormal.y >= 0.0 ? 1.0 : -1.0 );\n"
 		"	}\n"
 		"	vec3 irradiance = PBREnvironmentTile( 54 + 8, oct * 0.5 + 0.5, 32.0 ) * uPBREnvironment.w;\n"
-		"	PBRProbeBlend( vWorldPosition, reflection, n, roughness, prefiltered, irradiance );\n"
+		"	PBRProbeBlend( vWorldPosition, reflection, ambientNormal, roughness, prefiltered, irradiance );\n"
 		"	vec2 brdf = PBREnvironmentTile( 63, vec2( NoV, roughness ), 128.0 ).rg;\n"
 		"	vec3 f0 = mix( vec3( 0.04 ), albedo, metallic );\n"
 		"	vec3 fresnel = f0 + ( max( vec3( 1.0 - roughness ), f0 ) - f0 ) * PBRFresnelWeight( NoV );\n"
@@ -1182,7 +1202,7 @@ static const char *RB_GLPBR_EnvironmentFragment( void ) {
 		"		* PBREnergyCompensationColor( f0, brdf.x + brdf.y ) * specularAO;\n"
 		// A baked light grid replaces environment diffuse with its own
 		// irradiance and keeps the reflections (pbr_environment.glsl).
-		"	vec4 baked = ModernBakedIrradiance( vWorldPosition, n, true );\n"
+		"	vec4 baked = ModernBakedIrradiance( vWorldPosition, ambientNormal, true );\n"
 		"	if ( baked.x >= 0.0 ) {\n"
 		"		diffuse = ModernBakedClamp( ( 1.0 - fresnel ) * diffuseColor * baked.rgb * diffuseAO * vertexTint, "
 		"baked.w );\n"
@@ -1743,7 +1763,8 @@ static void RB_GLPBR_SetMaterialUniforms( const glPBRReceiverUniforms_t &uniform
 		idImage *field = NULL;
 		float invSize[2] = { 0.0f, 0.0f };
 		const bool screenAO = alphaScale <= 0.0f && !coverageOnly && RB_SSAOIndirectField( &field, invSize );
-		glUniform4fARB( uniforms.screenAO, screenAO ? 1.0f : 0.0f, invSize[0], invSize[1], 0.0f );
+		glUniform4fARB( uniforms.screenAO, screenAO ? 1.0f : 0.0f, invSize[0], invSize[1],
+			screenAO && RB_SSAOBentNormalField( &field, invSize ) ? 1.0f : 0.0f );
 		RB_GLPBR_BindRawUnit( GL_PBR_UNIT_SCREEN_AO, GL_TEXTURE_2D,
 			( screenAO ? field : globalImages->whiteImage )->GetDeviceHandle() );
 	}

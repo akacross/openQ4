@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""REN-23 surface buffer and the ambient occlusion drawn from it.
+
+Opt-in, local and hardware-bound. Each case launches a staged client into a
+stock map (hidden window, frozen game time, no synthesized input):
+
+- identity: with r_surfaceBuffer 0 the SSAO, HBAO and GTAO frames, lit and as
+  occlusion, before and after the buffer was on in the same process; with
+  --baseline-root the same frames of an unmodified runtime, byte for byte;
+- quality: GTAO with and without the buffer against the brute-force reference
+  that sees the bump normals (r_surfaceBuffer 1, r_ssaoMethod 3) and against
+  the one that rebuilds normals from depth: mean error, silhouette darkening
+  and the change under a small move;
+- lifecycle: resize, vid_restart, multisampling, half resolution, resolution
+  scale and a map change with everything on, back to the first frame;
+- cost: GPU time without the buffer, with it, without the depth levels, in a
+  pass of its own and with history. Run it alone on the machine.
+
+Every log must be free of validation and OpenGL errors.
+
+    python tools/tests/renderer_surface_buffer.py --runtime-root .install \\
+        --baseline-root .tmp/runtime/baseline --output-dir .tmp/surface-buffer --case identity
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import renderer_ao_reference as ao  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+POSES = {
+    **ao.POSES,
+    'airdefense1': ('game/airdefense1', None),
+}
+QUALITY, ULTRA = ao.QUALITY, ao.ULTRA
+OFF = {'r_surfaceBuffer': '0', 'r_gtaoTemporal': '0', 'r_gtaoDepthMips': '1', 'r_gtaoBentNormals': '1',
+       'r_surfaceBufferMerge': '1', 'r_surfaceBufferDebug': '0'}
+ON = {**OFF, 'r_surfaceBuffer': '1'}
+LIT = {'r_ssaoDebug': '0'}
+ERRORS = re.compile(r'Validation Error|VUID-|GL_INVALID_|GL_OUT_OF_MEMORY|GL error|^ERROR:|FATAL|shader compile|failed to link',
+                    re.IGNORECASE)
+
+
+def method(index: int, tier: dict, *extra: dict) -> dict:
+    merged = {**OFF, 'r_ssao': '1', 'r_ssaoDebug': '1', 'r_ssaoMethod': str(index), **tier}
+    for settings in extra:
+        merged.update(settings)
+    return merged
+
+
+# (capture, settings, moved pose)
+IDENTITY = [
+    (f'{name}-{view}{suffix}', method(index, QUALITY, {'r_ssaoDebug': '1' if view == 'ao' else '0'}), False)
+    for suffix in ('', '-again')
+    for index, name in enumerate(('ssao', 'hbao', 'gtao'))
+    for view in ('ao', 'lit')
+]
+IDENTITY.insert(6, ('on-lit', method(2, QUALITY, ON, LIT), False))
+IDENTITY_CASES = [('noao', {**OFF, 'r_ssao': '0', 'r_ssaoDebug': '0'}, False), *IDENTITY]
+
+QUALITY_CASES = [
+    ('off', {**OFF, 'r_ssao': '0', 'r_ssaoDebug': '0'}, False),
+    ('gtao-quality', method(2, QUALITY), False),
+    ('gtao-ultra', method(2, ULTRA), False),
+    ('reference', method(3, ULTRA), False),
+    ('surface-quality', method(2, QUALITY, ON), False),
+    ('surface-ultra', method(2, ULTRA, ON), False),
+    ('surface-ultra-nomips', method(2, ULTRA, ON, {'r_gtaoDepthMips': '0'}), False),
+    ('surface-ultra-own', method(2, ULTRA, ON, {'r_surfaceBufferMerge': '0'}), False),
+    ('surface-reference', method(3, ULTRA, ON), False),
+    ('surface-quality-temporal', method(2, QUALITY, ON, {'r_gtaoTemporal': '1'}), False),
+    ('gtao-quality-moved', method(2, QUALITY), True),
+    ('surface-quality-moved', method(2, QUALITY, ON), True),
+    ('reference-moved', method(3, ULTRA), True),
+    ('surface-reference-moved', method(3, ULTRA, ON), True),
+    ('surface-quality-temporal-moved', method(2, QUALITY, ON, {'r_gtaoTemporal': '1'}), True),
+    ('gtao-lit', method(2, QUALITY, LIT), False),
+    ('surface-lit', method(2, QUALITY, ON, LIT), False),
+    ('surface-lit-nobent', method(2, QUALITY, ON, LIT, {'r_gtaoBentNormals': '0'}), False),
+    *[(f'debug-{view}', method(2, ULTRA, ON, LIT, {'r_surfaceBufferDebug': str(view)}), False) for view in range(1, 12)],
+    ('gtao-quality-again', method(2, QUALITY), False),
+]
+
+# (capture, console commands before it)
+SURFACE = method(2, QUALITY, ON, LIT, {'r_gtaoTemporal': '1'})
+LIFECYCLE = [
+    ('first', []),
+    ('restart', ['vid_restart']),
+    ('small', ['r_customWidth 960', 'r_customHeight 600', 'r_windowWidth 960', 'r_windowHeight 600', 'vid_restart']),
+    ('resized', ['r_customWidth 1280', 'r_customHeight 800', 'r_windowWidth 1280', 'r_windowHeight 800', 'vid_restart partial']),
+    ('msaa', ['r_multiSamples 4', 'vid_restart']),
+    ('msaa-half', ['r_ssaoResolution 2']),
+    ('scaled', ['r_multiSamples 0', 'r_ssaoResolution 0', 'vid_restart', 'r_resolutionScaleMode 1', 'r_screenFraction 67']),
+    ('unscaled', ['r_screenFraction 100']),
+    ('off', ['r_surfaceBuffer 0']),
+    ('on', ['r_surfaceBuffer 1']),
+]
+
+COST_CASES = [
+    ('noao', {**OFF, 'r_ssao': '0', 'r_ssaoDebug': '0'}),
+    ('gtao', method(2, ULTRA, LIT, {'r_ssaoResolution': '1'})),
+    ('surface', method(2, ULTRA, ON, LIT, {'r_ssaoResolution': '1'})),
+    ('surface-nomips', method(2, ULTRA, ON, LIT, {'r_ssaoResolution': '1', 'r_gtaoDepthMips': '0'})),
+    ('surface-own', method(2, ULTRA, ON, LIT, {'r_ssaoResolution': '1', 'r_surfaceBufferMerge': '0'})),
+    ('surface-temporal', method(2, ULTRA, ON, LIT, {'r_ssaoResolution': '1', 'r_gtaoTemporal': '1'})),
+    ('surface-wide', method(2, ULTRA, ON, LIT, {'r_ssaoResolution': '1', 'r_ssaoRadius': '96'})),
+    ('surface-wide-nomips', method(2, ULTRA, ON, LIT, {'r_ssaoResolution': '1', 'r_ssaoRadius': '96', 'r_gtaoDepthMips': '0'})),
+    ('gtao-half', method(2, QUALITY, LIT, {'r_ssaoResolution': '2'})),
+    ('surface-half', method(2, QUALITY, ON, LIT, {'r_ssaoResolution': '2'})),
+    ('noao-again', {**OFF, 'r_ssao': '0', 'r_ssaoDebug': '0'}),
+]
+
+
+def assign(settings: dict) -> list[str]:
+    return [f'set {name} "{value}"' for name, value in settings.items()]
+
+
+def launch(args: argparse.Namespace, runtime: Path, backend: str, pose_name: str, label: str, body: list[str],
+           extra: dict | None = None) -> dict:
+    map_name, pose = POSES[pose_name]
+    save = args.output_dir / label
+    if save.exists():
+        raise SystemExit(f'refusing to reuse {save}')
+    (save / 'baseoq4').mkdir(parents=True)
+    (save / 'baseoq4/config.spec').write_text('')
+    cvars = {**ao.BASE, 'r_renderApi': backend, 'fs_game': 'baseoq4', 'fs_savepath': str(save), 'fs_devpath': str(save),
+             'r_vkValidation': '1' if backend == 'vulkan' and not args.no_validation else '0', 'r_ignoreGLErrors': '0',
+             'r_vkRenderThread': args.render_thread, 'win_allowMultipleInstances': '1', 'com_hiddenWindowCap': '0',
+             'g_autoExecAfterMapLoad': 'surface_buffer.cfg', 'g_autoExecAfterMapLoadDelayMs': '500', **(extra or {})}
+    for item in args.set:
+        name, _, value = item.partition('=')
+        cvars[name] = value
+    if args.basepath:
+        cvars['fs_basepath'] = str(args.basepath)
+    (save / 'baseoq4/autoexec.cfg').write_text('\n'.join(assign(cvars)) + '\n')
+    (save / 'baseoq4/surface_buffer.cfg').write_text('\n'.join([
+        'wait 30', 'god', 'notarget', 'noclip', 'g_stopTime 1',
+        *(['setviewpos ' + ' '.join(map(str, pose))] if pose else []), 'wait 30', *body, 'wait 5', 'quit']) + '\n')
+    early = [name for name in ('fs_game', 'fs_basepath', 'fs_savepath', 'fs_devpath', 'r_renderApi', 'r_fullscreen', 'r_hiddenWindow',
+                               'r_vkValidation', 'win_allowMultipleInstances', 'in_mouse', 's_noSound', 'logFile', 'logFileName')
+             if name in cvars]
+    exe = next(path for path in runtime.glob('openQ4-client_*') if path.suffix in ('', '.exe'))
+    command = [str(exe), *[part for name in early for part in ('+set', name, cvars[name])], '+exec', 'autoexec.cfg', '+map', map_name]
+    (save / 'command.json').write_text(json.dumps(command, indent=2))
+    start = time.monotonic()
+    with (save / 'process.log').open('w') as out:
+        process = subprocess.Popen(command, cwd=runtime, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            code = process.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            code = 124
+    log_path = save / 'baseoq4/logs/openq4.log'
+    log = log_path.read_text(errors='replace') if log_path.is_file() else (save / 'process.log').read_text(errors='replace')
+    failures = [] if code == 0 else [f'{label}: engine exited {code}']
+    errors = [line.strip() for line in log.splitlines() if ERRORS.search(line)]
+    failures += [f'{label}: {len(errors)} error lines, first: {errors[0][:240]}'] if errors else []
+    return {'save': save, 'seconds': round(time.monotonic() - start, 1), 'log': log, 'failures': failures}
+
+
+def moved(pose):
+    return (pose[0], pose[1] - 1.5, *pose[2:]) if pose else None
+
+
+def captures(cases, pose, settle: int) -> list[str]:
+    body = []
+    for name, settings, shifted in cases:
+        target = moved(pose) if shifted else pose
+        body += ['setviewpos ' + ' '.join(map(str, target))] if target else []
+        body += [*assign(settings), f'wait {settle}', f'echo SURFACE_{name}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
+    return body
+
+
+def load(result: dict, name: str, mode: str = 'L') -> np.ndarray | None:
+    path = result['save'] / f'baseoq4/screenshots/{name}.tga'
+    return np.asarray(Image.open(path).convert(mode), dtype=np.float64) if path.is_file() else None
+
+
+def digest(result: dict, name: str) -> str | None:
+    path = result['save'] / f'baseoq4/screenshots/{name}.tga'
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def run_identity(args, backend: str, pose_name: str) -> dict:
+    pose = POSES[pose_name][1]
+    body = captures(IDENTITY_CASES, pose, 12)
+    result = launch(args, args.runtime_root, backend, pose_name, f'identity-{backend}-{pose_name}', body)
+    failures = list(result['failures'])
+    hashes = {name: digest(result, name) for name, _, _ in IDENTITY_CASES}
+    failures += [f'missing capture {name}' for name, value in hashes.items() if value is None]
+    for name, value in hashes.items():
+        if name.endswith('-again') and value != hashes[name[:-len('-again')]]:
+            failures.append(f'{name} differs from the frame before the buffer was on')
+    if hashes['on-lit'] == hashes['gtao-lit']:
+        failures.append('the buffer changed nothing')
+    if args.baseline_root:
+        # The unmodified runtime has no surface buffer: skip its capture and command.
+        plain = [(name, {k: v for k, v in settings.items() if k not in OFF}, shifted)
+                 for name, settings, shifted in IDENTITY_CASES if name != 'on-lit']
+        baseline = launch(args, args.baseline_root, backend, pose_name, f'identity-{backend}-{pose_name}-baseline',
+                          [line for line in captures(plain, pose, 12) if line != 'surfaceBufferInfo'])
+        failures += baseline['failures']
+        for name, _, _ in plain:
+            if digest(baseline, name) != hashes[name]:
+                before, after = load(baseline, name, 'RGB'), load(result, name, 'RGB')
+                detail = 'missing' if before is None or after is None else \
+                    f'{int((before != after).any(axis=2).sum())} pixels, up to {int(np.abs(before - after).max())} levels'
+                failures.append(f'{name} differs from the unmodified runtime ({detail})')
+    return {'seconds': result['seconds'], 'hashes': hashes, 'failures': failures}
+
+
+def run_quality(args, backend: str, pose_name: str) -> dict:
+    result = launch(args, args.runtime_root, backend, pose_name, f'quality-{backend}-{pose_name}',
+                    captures(QUALITY_CASES, POSES[pose_name][1], 16))
+    failures = list(result['failures'])
+    images = {name: load(result, name) for name, _, _ in QUALITY_CASES}
+    missing = [name for name, image in images.items() if image is None]
+    if missing:
+        return {'failures': failures + [f'missing captures: {", ".join(missing)}']}
+    surface, depth = images['surface-reference'], images['reference']
+    covered = (surface < 254.5) | (depth < 254.5) | (images['gtao-ultra'] < 254.5) | (images['surface-ultra'] < 254.5)
+    band = ao.silhouette_band(images['off']) & covered
+
+    def against(name: str, reference: np.ndarray) -> dict:
+        image = images[name]
+        return {'meanAbsError': round(float(np.abs(image - reference)[covered].mean()), 3),
+                'meanSignedError': round(float((image - reference)[covered].mean()), 3),
+                'p95AbsError': round(float(np.percentile(np.abs(image - reference)[covered], 95)), 1),
+                'haloDarkening': round(float(np.maximum(reference - image, 0)[band].mean()) if band.any() else 0.0, 3)}
+
+    metrics = {f'{name} vs {label}': against(name, reference)
+               for name in ('gtao-quality', 'gtao-ultra', 'surface-quality', 'surface-quality-temporal', 'surface-ultra',
+                            'surface-ultra-nomips', 'surface-ultra-own')
+               for label, reference in (('surface reference', surface), ('depth reference', depth))}
+    metrics['merged against own pass'] = {
+        'pixels': int((images['surface-ultra'] != images['surface-ultra-own']).sum()),
+        'maxLevels': int(np.abs(images['surface-ultra'] - images['surface-ultra-own']).max())}
+    change = {'gtao-quality': 'reference', 'surface-quality': 'surface-reference', 'surface-quality-temporal': 'surface-reference'}
+    for name, reference in change.items():
+        expected = images[f'{reference}-moved'] - images[reference]
+        metrics[f'{name} crawl'] = round(float(np.abs(images[f'{name}-moved'] - images[name] - expected)[covered].mean()), 3)
+    metrics['coveredPixels'], metrics['bandPixels'] = int(covered.sum()), int(band.sum())
+    for tier in ('quality', 'ultra'):
+        new, old = (metrics[f'{name}-{tier} vs surface reference'] for name in ('surface', 'gtao'))
+        if new['meanAbsError'] >= old['meanAbsError']:
+            failures.append(f'{tier}: GTAO with bump normals is not closer to their reference than without')
+        # Each against the reference of its own normals: the halo is the kernel's.
+        halo_old = metrics[f'gtao-{tier} vs depth reference']['haloDarkening']
+        if new['haloDarkening'] > halo_old + 0.5:
+            failures.append(f'{tier}: silhouettes darken by {new["haloDarkening"]} levels, today {halo_old}')
+    if not np.array_equal(images['gtao-quality'], images['gtao-quality-again']):
+        failures.append('GTAO after the buffer is not byte-identical to GTAO before')
+    return {'seconds': result['seconds'], 'metrics': metrics, 'failures': failures}
+
+
+def run_lifecycle(args, backend: str, pose_name: str) -> dict:
+    pose = POSES[pose_name][1]
+    body = assign(SURFACE)
+    for name, commands in LIFECYCLE:
+        body += [*commands, 'wait 30', *(['setviewpos ' + ' '.join(map(str, pose))] if pose else []), 'wait 30',
+                 f'echo SURFACE_{name}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
+    result = launch(args, args.runtime_root, backend, pose_name, f'lifecycle-{backend}-{pose_name}-rt{args.render_thread}', body)
+    failures = list(result['failures'])
+    first = load(result, 'first', 'RGB')
+    report = {}
+    for name, _ in LIFECYCLE:
+        image = load(result, name, 'RGB')
+        if image is None or first is None:
+            failures.append(f'missing capture {name}')
+            continue
+        block = result['log'].split(f'SURFACE_{name}\n', 1)[-1].split('\n', 3)[:2]
+        report[name] = {'size': image.shape[1::-1], 'state': block}
+        if name in ('restart', 'resized', 'unscaled', 'on'):
+            difference = float(np.abs(image - first).mean()) if image.shape == first.shape else 255.0
+            report[name]['meanAbsAgainstFirst'] = round(difference, 3)
+            if difference > 1.0:
+                failures.append(f'{name}: the frame differs from the first by {difference:.2f} levels on average')
+    return {'seconds': result['seconds'], 'frames': report, 'failures': failures}
+
+
+def run_cost(args, backend: str, pose_name: str) -> dict:
+    body = ['r_rendererMetrics 0', 'wait 60']
+    for name, settings in COST_CASES * args.rounds:
+        body += [*assign(settings), 'wait 30', 'r_rendererGpuTimers 1', 'r_rendererMetrics 1',
+                 f'echo SURFACE_COST_{name}', *(['r_vkGpuPhaseProfile 150'] if backend == 'vulkan' else []), 'wait 170',
+                 'rendererBenchmarkCapture', 'r_rendererMetrics 0', 'wait 4']
+    args.no_validation = True
+    width, _, height = args.size.partition('x')
+    result = launch(args, args.runtime_root, backend, pose_name, f'cost-{backend}-{pose_name}', body,
+                    {'r_customWidth': width, 'r_customHeight': height, 'r_windowWidth': width, 'r_windowHeight': height,
+                     'r_ignoreGLErrors': '1', 'com_fixedTic': '0'})
+    frames: dict[str, list[float]] = {}
+    phases: dict[str, dict[str, list[float]]] = {}
+    current = None
+    for line in result['log'].splitlines():
+        marker = re.match(r'^SURFACE_COST_(\S+)', line.strip())
+        if marker:
+            current = marker.group(1)
+        elif current:
+            phase = re.match(r'^Vulkan GPU phase=(\S+) samples=(\d+) mean_us=([0-9.]+)', line.strip())
+            if phase and int(phase.group(2)) and phase.group(1).startswith(('surface', 'ssao', 'worldDepth', 'worldView')):
+                phases.setdefault(current, {}).setdefault(phase.group(1), []).append(float(phase.group(3)))
+            timing = re.search(r'OPENQ4_FRAME_TIMING_V1.*?\bgpuP50Us=(\d+)', line)
+            if timing:
+                frames.setdefault(current, []).append(float(timing.group(1)))
+    return {'seconds': result['seconds'], 'size': args.size,
+            'gpuP50Us': frames,
+            'phaseMeanUs': {name: {phase: round(statistics.median(values), 1) for phase, values in table.items()}
+                            for name, table in phases.items()},
+            'failures': result['failures']}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--runtime-root', type=Path, default=ROOT / '.install')
+    parser.add_argument('--baseline-root', type=Path, help='an unmodified runtime for the identity case')
+    parser.add_argument('--basepath', type=Path, help='Quake 4 install; the engine finds its own when omitted')
+    parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--case', choices=('identity', 'quality', 'lifecycle', 'cost'), required=True)
+    parser.add_argument('--api', choices=('gl', 'vk'), nargs='+', default=['gl', 'vk'])
+    parser.add_argument('--pose', choices=tuple(POSES), nargs='+', default=['storage2'])
+    parser.add_argument('--render-thread', default='0', help='r_vkRenderThread')
+    parser.add_argument('--no-validation', action='store_true')
+    parser.add_argument('--set', action='append', default=[], metavar='CVAR=VALUE')
+    parser.add_argument('--size', default='2560x1440', help='window of the cost case')
+    parser.add_argument('--rounds', type=int, default=2, help='passes over the cost settings')
+    parser.add_argument('--timeout', type=int, default=600)
+    args = parser.parse_args()
+    args.output_dir = args.output_dir.resolve()
+    args.runtime_root = args.runtime_root.resolve()
+    if args.baseline_root:
+        args.baseline_root = args.baseline_root.resolve()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    run = {'identity': run_identity, 'quality': run_quality, 'lifecycle': run_lifecycle, 'cost': run_cost}[args.case]
+    report, failures = {}, []
+    for pose in args.pose:
+        for api in args.api:
+            verdict = run(args, {'gl': 'gl', 'vk': 'vulkan'}[api], pose)
+            report[f'{args.case}/{pose}/{api}'] = verdict
+            failures += [f'{pose}/{api}: {failure}' for failure in verdict['failures']]
+            print(f'{args.case} {pose}/{api}: {json.dumps(verdict, indent=1, default=str)}', flush=True)
+    (args.output_dir / f'{args.case}.json').write_text(json.dumps(report, indent=2, default=str))
+    print('Failures: ' + ('none' if not failures else '\n  '.join(['', *failures])))
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

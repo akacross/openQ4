@@ -86,6 +86,7 @@
 #include "vk_RayTracing.h"
 #include "vk_ClusteredLighting.h"
 #include "vk_GpuDriven.h"
+#include "vk_SurfaceBuffer.h"
 #include "shaders/gui_shaders_spv.h"
 #include "shaders/pbr_blend_spv.h"
 #include "shaders/pbr_blend_hdr_spv.h"
@@ -7118,6 +7119,7 @@ void VK_GuiExecutor_Shutdown( void ) {
 	// modules first; their pipelines are destroyed with the others below
 	// (a pipeline outlives the modules it was built from)
 	VK_HDRScene_Shutdown();
+	VK_SurfaceBuffer_Shutdown();
 	VK_PostProcess_Shutdown();
 	VK_Exec_ReleaseStencilReadbacks();
 	VK_Exec_ReleaseHDRReadbacks();
@@ -8018,6 +8020,7 @@ bool VK_GuiExecutor_BeginFrame( void ) {
 	VK_Exec_BakedBeginFrame( slot );
 	VK_Exec_PBRBlendBeginFrame( slot );
 	VK_Exec_InteractionEffectsBeginFrame( slot );
+	VK_SurfaceBuffer_BeginFrame( slot );
 	VK_MaterialPrograms_BeginFrame( slot );
 	if ( r_vkResourceProfile.GetBool() ) { ++vkResourceProfile.frames; }
 	vkExec.vertexRings[ slot ].overflowWarned = false;
@@ -8875,6 +8878,79 @@ bool VK_Exec_SetRenderTarget( idRenderTexture *renderTexture, int cubeFace, bool
 		return true;
 	}
 	applyClearOverride();
+	return VK_Exec_BeginMainRendering( false );
+}
+
+/*
+====================
+VK_Exec_PushSurfaceAttachment
+
+The surface buffer (vk_SurfaceBuffer.cpp) draws over the active target's own
+depth, whichever image that is: a render texture's, the window's or a headset
+eye's. Its image takes the place of the target's colors, or with beside joins
+them, until VK_Exec_PopSurfaceAttachment. Copies out of the target may
+interrupt the scope in between; a target change may not. Multisampled targets
+are refused.
+====================
+*/
+static struct {
+	bool				active;
+	vkPipelineTarget_t	target;
+	vkImageEntry_t *	entries[ VK_MAX_COLOR_ATTACHMENTS ];
+	VkImageView			views[ VK_MAX_COLOR_ATTACHMENTS ];
+	vkImageEntry_t *	surface;
+} vkExecSurfaceAttachment;
+
+static void VK_Exec_RestoreSurfaceAttachment( void ) {
+	vkExec.activePipelineTarget = vkExecSurfaceAttachment.target;
+	memcpy( vkExec.activeColorEntries, vkExecSurfaceAttachment.entries, sizeof( vkExec.activeColorEntries ) );
+	memcpy( vkExec.activeColorAttachmentViews, vkExecSurfaceAttachment.views, sizeof( vkExec.activeColorAttachmentViews ) );
+	vkExecSurfaceAttachment.active = false;
+}
+
+bool VK_Exec_PushSurfaceAttachment( idImage *image, bool beside ) {
+	vkImageEntry_t *entry = image != NULL ? VK_Image_GetEntry( image->GetDeviceHandle() ) : NULL;
+	const uint32_t index = beside ? vkExec.activePipelineTarget.colorCount : 0;
+	if ( !vkExec.frameOpen || vkExec.cmd == VK_NULL_HANDLE || vkExecSurfaceAttachment.active
+			|| entry == NULL || entry->view == VK_NULL_HANDLE || entry->samples != VK_SAMPLE_COUNT_1_BIT
+			|| ( entry->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ) == 0
+			|| entry->width < (int)vkExec.activeExtent.width || entry->height < (int)vkExec.activeExtent.height
+			|| vkExec.activeDepthAttachmentView == VK_NULL_HANDLE
+			|| vkExec.activePipelineTarget.samples != VK_SAMPLE_COUNT_1_BIT
+			|| index >= VK_MAX_COLOR_ATTACHMENTS ) {
+		return false;
+	}
+	// A clear the target still waits for belongs to its own attachments.
+	if ( !VK_Exec_BeginMainRendering( false ) ) {
+		return false;
+	}
+	VK_Exec_EndMainRendering();
+	vkExecSurfaceAttachment.active = true;
+	vkExecSurfaceAttachment.target = vkExec.activePipelineTarget;
+	memcpy( vkExecSurfaceAttachment.entries, vkExec.activeColorEntries, sizeof( vkExec.activeColorEntries ) );
+	memcpy( vkExecSurfaceAttachment.views, vkExec.activeColorAttachmentViews, sizeof( vkExec.activeColorAttachmentViews ) );
+	vkExecSurfaceAttachment.surface = entry;
+	VK_Exec_TransitionImage( entry, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL );
+	vkExec.activeColorEntries[ index ] = entry;
+	vkExec.activeColorAttachmentViews[ index ] = entry->view;
+	vkExec.activePipelineTarget.colorFormats[ index ] = entry->format;
+	vkExec.activePipelineTarget.colorCount = index + 1;
+	if ( !VK_Exec_BeginMainRendering( false ) ) {
+		VK_Exec_RestoreSurfaceAttachment();
+		return false;
+	}
+	entry->everUploaded = true;
+	return true;
+}
+
+bool VK_Exec_PopSurfaceAttachment( void ) {
+	if ( !vkExecSurfaceAttachment.active ) {
+		return false;
+	}
+	VK_Exec_EndMainRendering();
+	VK_Exec_RestoreSurfaceAttachment();
+	vkExecSurfaceAttachment.surface->materialSampleFlipY = !VK_Exec_ActiveLowerOrigin();
+	VK_Exec_TransitionImage( vkExecSurfaceAttachment.surface, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL );
 	return VK_Exec_BeginMainRendering( false );
 }
 
@@ -12857,6 +12933,7 @@ bool VK_GuiExecutor_ReadPixels( int x, int y, int width, int height, void *pixel
 		VK_Exec_BakedBeginFrame( submittedSlot );
 		VK_Exec_PBRBlendBeginFrame( submittedSlot );
 		VK_Exec_InteractionEffectsBeginFrame( submittedSlot );
+		VK_SurfaceBuffer_BeginFrame( submittedSlot );
 		VK_MaterialPrograms_BeginFrame( submittedSlot );
 		vkExec.vertexRings[ submittedSlot ].overflowWarned = false;
 		vkExec.indexRings[ submittedSlot ].overflowWarned = false;
@@ -22405,6 +22482,7 @@ typedef struct vkDepthFillState_s {
 	VkPipeline					boundPipeline;	// same-value re-binds are skipped
 	VkDescriptorSet				boundSet;
 	VkViewport					viewport;		// maxDepth follows the weapon range
+	bool						surfaceBuffer;	// the fill writes the surface buffer too (vk_SurfaceBuffer.h)
 } vkDepthFillState_t;
 
 static bool VK_Exec_FillDepthSurface( VkCommandBuffer cmd, int slot, const viewDef_t *viewDef,
@@ -22538,13 +22616,17 @@ static bool VK_Exec_FillDepthSurface( VkCommandBuffer cmd, int slot, const viewD
 			if ( nativePBRCoverage && push.params[ 1 ] == 1.0f ) {
 				push.params[ 1 ] = vkExec.alphaToCoverageSurface ? 3.0f : 4.0f;
 			}
-			VK_Exec_SetPushTextureMatrix( pStage, regs, push );
-			VK_Exec_CmdBindPipeline( cmd, pipeline );
-			fill.boundPipeline = pipeline;
-			VK_Exec_CmdBindDescSet0( cmd, vkExec.pipelineLayout, stageDescriptor );
-			fill.boundSet = stageDescriptor;
-			vkCmdPushConstants( cmd, vkExec.pipelineLayout,
-					VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( push ), &push );
+			if ( fill.surfaceBuffer ) {
+				VK_SurfaceBuffer_BindPrepassDraw( cmd, drawSurf, stage, fill.mvp );
+			} else {
+				VK_Exec_SetPushTextureMatrix( pStage, regs, push );
+				VK_Exec_CmdBindPipeline( cmd, pipeline );
+				fill.boundPipeline = pipeline;
+				VK_Exec_CmdBindDescSet0( cmd, vkExec.pipelineLayout, stageDescriptor );
+				fill.boundSet = stageDescriptor;
+				vkCmdPushConstants( cmd, vkExec.pipelineLayout,
+						VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( push ), &push );
+			}
 			VK_Device_CountDrawIndexed( (int)( tri->numIndexes ), (int)( tri->numVerts ) );
 			VK_Exec_PassTraceNoteDraw();
 			vkCmdDrawIndexed( cmd, VK_Device_DrawIndexCount( tri->numIndexes ), 1, 0, 0, 0 );
@@ -22571,12 +22653,16 @@ static bool VK_Exec_FillDepthSurface( VkCommandBuffer cmd, int slot, const viewD
 		VkDescriptorSet whiteDescriptor = VK_GuiExecutor_GetImageDescriptor( globalImages->whiteImage->GetDeviceHandle() );
 		VkPipeline pipeline = VK_GuiExecutor_GetPipeline( fillBlendBits );
 		if ( whiteDescriptor != VK_NULL_HANDLE && pipeline != VK_NULL_HANDLE ) {
-			VK_Exec_CmdBindPipeline( cmd, pipeline );
-			fill.boundPipeline = pipeline;
-			VK_Exec_CmdBindDescSet0( cmd, vkExec.pipelineLayout, whiteDescriptor );
-			fill.boundSet = whiteDescriptor;
-			vkCmdPushConstants( cmd, vkExec.pipelineLayout,
-					VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( push ), &push );
+			if ( fill.surfaceBuffer ) {
+				VK_SurfaceBuffer_BindPrepassDraw( cmd, drawSurf, -1, fill.mvp );
+			} else {
+				VK_Exec_CmdBindPipeline( cmd, pipeline );
+				fill.boundPipeline = pipeline;
+				VK_Exec_CmdBindDescSet0( cmd, vkExec.pipelineLayout, whiteDescriptor );
+				fill.boundSet = whiteDescriptor;
+				vkCmdPushConstants( cmd, vkExec.pipelineLayout,
+						VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof( push ), &push );
+			}
 			VK_Device_CountDrawIndexed( (int)( tri->numIndexes ), (int)( tri->numVerts ) );
 			VK_Exec_PassTraceNoteDraw();
 			vkCmdDrawIndexed( cmd, VK_Device_DrawIndexCount( tri->numIndexes ), 1, 0, 0, 0 );
@@ -23093,6 +23179,7 @@ bool VK_Exec_DrawWorldDepth( const viewDef_t *viewDef, bool ( *accept )( const d
 			(float)fbHeight ) ) {
 		return false;
 	}
+	fill.surfaceBuffer = false;
 	VK_Exec_InvalidateStateCache();
 	VK_Exec_CmdSetViewport( cmd, fill.viewport );
 	VK_Exec_SetViewScissor( cmd, viewDef, fbHeight );
@@ -23974,6 +24061,8 @@ void VK_GuiExecutor_Draw3DView( const viewDef_t *viewDef ) {
 	fill.boundPipeline = VK_NULL_HANDLE;
 	fill.boundSet = VK_NULL_HANDLE;
 	fill.viewport = viewport;
+	fill.surfaceBuffer = VK_SurfaceBuffer_BeginPrepass( viewDef, drawSurfs, numDrawSurfs );
+	cmd = vkExec.cmd;
 
 	// ---- pass 1: depth fill (RB_STD_FillDepthBuffer contract) ----
 	// SSAO and the cel world ink want depth snapshots of part of the scene
@@ -24072,7 +24161,7 @@ void VK_GuiExecutor_Draw3DView( const viewDef_t *viewDef ) {
 			fill.viewport.maxDepth = 1.0f;
 			fill.boundPipeline = VK_NULL_HANDLE;
 			fill.boundSet = VK_NULL_HANDLE;
-		} else if ( VK_Exec_FillDepthPhaseParallel( slot, viewDef, drawSurfs, numDrawSurfs, fbHeight,
+		} else if ( !fill.surfaceBuffer && VK_Exec_FillDepthPhaseParallel( slot, viewDef, drawSurfs, numDrawSurfs, fbHeight,
 				fill.viewport, fillPhase, worldDepthCaptures, filterPhase, snapshotOnlyPhase, parallelPhaseDrawn ) ) {
 			fillPhaseDrawn[ fillPhase ] += parallelPhaseDrawn;
 			fill.currentSpace = NULL;
@@ -24124,11 +24213,23 @@ void VK_GuiExecutor_Draw3DView( const viewDef_t *viewDef ) {
 	weaponDepthRange = fill.weaponDepthRange;
 	memcpy( mvp, fill.mvp, sizeof( mvp ) );
 	viewport = fill.viewport;
+	if ( fill.surfaceBuffer ) {
+		VK_SurfaceBuffer_EndPrepass();
+	}
 
 	// Native PBR keeps SSAO off its direct light: the occlusion field its
 	// indirect light reads is drawn now, from the complete prepass depth.
-	bool ssaoFieldPrepared = false;
-	if ( worldDepthCaptures != 0 && VK_PostProcess_PrepareSSAOField( viewDef ) ) {
+	// With the surface buffer the field comes from it, in any view that has one.
+	bool surfaceStateChanged = false;
+	bool ssaoFieldPrepared = VK_SurfaceBuffer_DrawView( viewDef, drawSurfs, numDrawSurfs, surfaceStateChanged );
+	if ( surfaceStateChanged ) {
+		cmd = vkExec.cmd;
+		currentSpace = NULL;
+		weaponDepthRange = false;
+		viewport.maxDepth = 1.0f;
+		vkCmdSetViewport( cmd, 0, 1, &viewport );
+	}
+	if ( !ssaoFieldPrepared && worldDepthCaptures != 0 && VK_PostProcess_PrepareSSAOField( viewDef ) ) {
 		ssaoFieldPrepared = true;
 		currentSpace = NULL;
 		vkCmdSetViewport( cmd, 0, 1, &viewport );

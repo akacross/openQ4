@@ -1533,6 +1533,18 @@ if get_option('build_native_tests')
     timeout: 30,
   )
 
+  openq4_surface_buffer_core_test = executable(
+    'openq4-surface-buffer-core-test',
+    files('tools/tests/native/SurfaceBufferCoreTest.cpp'),
+    include_directories: root_include_dir,
+    install: false,
+  )
+  test(
+    'openq4-surface-buffer-core',
+    openq4_surface_buffer_core_test,
+    timeout: 30,
+  )
+
   openq4_transparency_batch_test = executable(
     'openq4-transparency-batch-test',
     files('tools/tests/native/TransparencyBatchTest.cpp'),

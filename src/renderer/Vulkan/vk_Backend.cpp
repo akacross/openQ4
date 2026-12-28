@@ -2257,7 +2257,10 @@ bool RB_ShadowMapPointPoolHasRoom( void ) {
 void RB_ShutdownShadowMapResources( void ) {
 }
 
+void VK_SurfaceBuffer_FreeImages( void );	// vk_SurfaceBuffer.cpp
+
 void RB_ShutdownScenePostProcess( void ) {
+	VK_SurfaceBuffer_FreeImages();
 }
 
 // The debug-tool buffers, RB_DrawBounds and RB_ShutdownDebugTools come from

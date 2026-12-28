@@ -1,0 +1,734 @@
+// Copyright (C) 2026 DarkMatter Productions
+//
+// The surface buffer (REN-23) and the occlusion drawn from it, OpenGL backend.
+//
+// RB_STD_DrawView hands the view here right after its depth fill. The opaque
+// surfaces draw again into an RGBA16F target over the scene's own depth,
+// writing where they are the visible surface; GTAO and its bent normals then
+// come out as the occlusion field RB_PrepareSSAOIndirectField would have
+// drawn, so everything after it (the classic factor, native PBR's indirect
+// light) stays as it is. A view this owner declines is drawn exactly as
+// without it.
+
+#include "tr_local.h"
+#include "RendererCaps.h"
+#include "GLStateCache.h"
+#include "draw_pbr.h"
+#include "SurfaceBuffer.h"
+
+#include <cstring>
+#include <string>
+
+using namespace openq4::surface_buffer;
+
+// draw_common.cpp
+bool	RB_SurfaceBufferHost_LinkProgram( const char *name, const char *defines, GLhandleARB &program, GLhandleARB &vertexShader, GLhandleARB &fragmentShader );
+bool	RB_SurfaceBufferHost_DrawCaches( const drawSurf_t *surf );
+void	RB_SurfaceBufferHost_BeginFullscreen( int width, int height );
+void	RB_SurfaceBufferHost_DrawFullscreen( void );
+void	RB_SurfaceBufferHost_EndFullscreen( void );
+void	RB_SurfaceBufferHost_RestoreView( idRenderTexture *sceneTarget );
+bool	RB_SurfaceBufferHost_Depths( int viewWidth, int viewHeight, idImage *&world, idImage *&finished, idImage *&classic );
+idRenderTexture *RB_SurfaceBufferHost_FieldTarget( int width, int height );
+void	RB_SurfaceBufferHost_PublishField( int width, int height, bool bent );
+idImage *RB_SurfaceBufferHost_FieldImage( void );
+void	RB_SurfaceBufferHost_ReleaseField( void );
+
+enum rbSurfaceProgramIndex_t {
+	RB_SURFACE_PROGRAM_FILL,
+	RB_SURFACE_PROGRAM_LINEAR,
+	RB_SURFACE_PROGRAM_MIP,
+	RB_SURFACE_PROGRAM_OCCLUSION,
+	RB_SURFACE_PROGRAM_TEMPORAL,
+	RB_SURFACE_PROGRAM_FILTER,
+	RB_SURFACE_PROGRAM_FIELD,
+	RB_SURFACE_PROGRAM_DEBUG,
+	RB_SURFACE_PROGRAM_COUNT
+};
+
+static const int RB_SURFACE_MAX_UNIFORMS = 16;
+
+typedef struct rbSurfaceProgram_s {
+	GLhandleARB		program;
+	GLhandleARB		vertexShader;
+	GLhandleARB		fragmentShader;
+	int				generation;
+	bool			failed;
+	GLint			uniforms[RB_SURFACE_MAX_UNIFORMS];
+} rbSurfaceProgram_t;
+
+// One per vec4 of the shared blocks, in their order.
+static const char *const rbSurfaceUniformNames[] = {
+	"bumpMatrixS", "bumpMatrixT", "blendBumpMatrixS", "blendBumpMatrixT", "specularMatrixS", "specularMatrixT",
+	"alphaMatrixS", "alphaMatrixT", "normalInfo", "response", "specularColor", "layerInfo", "alphaInfo"
+};
+static const char *const rbOcclusionUniformNames[] = {
+	"projection", "depthInfo", "params", "viewInfo", "sourceInfo", "bentInfo", "frameInfo", "filterInfo",
+	"viewToWorld0", "viewToWorld1", "viewToWorld2", "reproject0", "reproject1", "reproject2", "previousProjection"
+};
+static_assert( sizeof( rbSurfaceUniformNames ) / sizeof( rbSurfaceUniformNames[0] ) * 16 == sizeof( surfaceBlock_t ), "one name per row of the surface block" );
+static_assert( sizeof( rbOcclusionUniformNames ) / sizeof( rbOcclusionUniformNames[0] ) * 16 == sizeof( occlusionBlock_t ), "one name per row of the occlusion block" );
+static const int RB_OCCLUSION_FILTER_INFO = 7;
+
+// Texture units of surface_ao.fs, by sampler.
+enum rbOcclusionUnit_t {
+	RB_UNIT_LINEAR_DEPTH,
+	RB_UNIT_SURFACE,
+	RB_UNIT_FINAL_DEPTH,
+	RB_UNIT_OCCLUSION,
+	RB_UNIT_HISTORY,
+	RB_UNIT_HISTORY_INFO,
+	RB_UNIT_WORLD_DEPTH,
+	RB_UNIT_CLASSIC_DEPTH,
+	RB_UNIT_COUNT
+};
+static const char *const rbOcclusionSamplers[RB_UNIT_COUNT] = {
+	"LinearDepth", "SurfaceMap", "FinalDepth", "Occlusion", "History", "HistoryInfo", "WorldDepth", "ClassicDepth"
+};
+static const char *const rbSurfaceSamplers[] = {
+	"BumpMap", "SpecularMap", "AlphaMap", "BlendBumpMap", "BlendSpecularMap", "MetallicMap"
+};
+
+typedef struct rbSurfaceState_s {
+	rbSurfaceProgram_t	programs[RB_SURFACE_PROGRAM_COUNT];
+	surfaceBufferImages_t images;
+	GLuint				depthTexture;		// R32F, SURFACE_DEPTH_MIPS + 1 levels
+	GLuint				depthTargets[SURFACE_DEPTH_MIPS + 1];
+	int					depthWidth;
+	int					depthHeight;
+	int					generation;			// tr.glContextGeneration of the objects above
+
+	// The view the buffer was last drawn for.
+	const viewDef_t *	view;
+	int					frame;
+	int					depthLevels;
+	bool				linearDepth;
+	surfaceBufferView_t	current;
+	occlusionBlock_t	block;
+	surfaceBufferStatus_t status;
+} rbSurfaceState_t;
+
+static rbSurfaceState_t	rbSurface;
+
+/*
+===============================================================================
+
+Resources
+
+===============================================================================
+*/
+
+static void RB_SurfaceBuffer_FreeDepthPyramid( bool contextLive ) {
+	if ( contextLive ) {
+		for ( int i = 0; i <= SURFACE_DEPTH_MIPS; i++ ) {
+			if ( rbSurface.depthTargets[i] != 0 ) {
+				glDeleteFramebuffers( 1, &rbSurface.depthTargets[i] );
+			}
+		}
+		if ( rbSurface.depthTexture != 0 ) {
+			glDeleteTextures( 1, &rbSurface.depthTexture );
+		}
+		// The deleted name can come back for another image.
+		R_GLStateCache().InvalidateAll( "surface buffer depth pyramid freed" );
+	}
+	memset( rbSurface.depthTargets, 0, sizeof( rbSurface.depthTargets ) );
+	rbSurface.depthTexture = 0;
+	rbSurface.depthWidth = rbSurface.depthHeight = 0;
+}
+
+// Every image, so the buffer costs nothing while no effect uses it.
+static void RB_SurfaceBuffer_FreeImages( void ) {
+	if ( rbSurface.images.allocated || rbSurface.depthTexture != 0 ) {
+		R_SurfaceBuffer_FreeImages( rbSurface.images );
+		RB_SurfaceBuffer_FreeDepthPyramid( glConfig.isInitialized && rbSurface.generation == tr.glContextGeneration );
+		R_SurfaceBuffer_ResetHistory();
+	}
+	rbSurface.view = NULL;
+}
+
+void RB_SurfaceBuffer_Shutdown( void ) {
+	RB_SurfaceBuffer_FreeImages();
+	const bool contextLive = glConfig.isInitialized;
+	for ( int i = 0; i < RB_SURFACE_PROGRAM_COUNT; i++ ) {
+		rbSurfaceProgram_t &program = rbSurface.programs[i];
+		if ( program.program != 0 && contextLive && program.generation == tr.glContextGeneration ) {
+			glDetachObjectARB( program.program, program.vertexShader );
+			glDetachObjectARB( program.program, program.fragmentShader );
+			glDeleteObjectARB( program.vertexShader );
+			glDeleteObjectARB( program.fragmentShader );
+			glDeleteObjectARB( program.program );
+		}
+		memset( &program, 0, sizeof( program ) );
+	}
+}
+
+static const rbSurfaceProgram_t *RB_SurfaceBuffer_Program( int index ) {
+	rbSurfaceProgram_t &program = rbSurface.programs[index];
+	if ( program.generation == tr.glContextGeneration && ( program.program != 0 || program.failed ) ) {
+		return program.failed ? NULL : &program;
+	}
+	memset( &program, 0, sizeof( program ) );
+	program.generation = tr.glContextGeneration;
+	const bool fill = index == RB_SURFACE_PROGRAM_FILL;
+	const char *defines = fill ? NULL : va( "#define SURFACE_AO_MODE %d\n", index - RB_SURFACE_PROGRAM_LINEAR );
+	if ( !RB_SurfaceBufferHost_LinkProgram( fill ? "surface_buffer" : "surface_ao", defines,
+			program.program, program.vertexShader, program.fragmentShader ) ) {
+		program.failed = true;
+		return NULL;
+	}
+	glUseProgramObjectARB( program.program );
+	const char *const *samplers = fill ? rbSurfaceSamplers : rbOcclusionSamplers;
+	const int samplerCount = fill ? static_cast<int>( sizeof( rbSurfaceSamplers ) / sizeof( rbSurfaceSamplers[0] ) ) : RB_UNIT_COUNT;
+	for ( int unit = 0; unit < samplerCount; unit++ ) {
+		const GLint location = glGetUniformLocationARB( program.program, samplers[unit] );
+		if ( location >= 0 ) {
+			glUniform1iARB( location, unit );
+		}
+	}
+	const char *const *names = fill ? rbSurfaceUniformNames : rbOcclusionUniformNames;
+	const int count = static_cast<int>( fill ? sizeof( rbSurfaceUniformNames ) / sizeof( rbSurfaceUniformNames[0] )
+		: sizeof( rbOcclusionUniformNames ) / sizeof( rbOcclusionUniformNames[0] ) );
+	for ( int i = 0; i < count; i++ ) {
+		program.uniforms[i] = glGetUniformLocationARB( program.program, names[i] );
+	}
+	glUseProgramObjectARB( 0 );
+	return &program;
+}
+
+static void RB_SurfaceBuffer_Upload( const rbSurfaceProgram_t *program, const float *rows, size_t bytes ) {
+	const int count = static_cast<int>( bytes / ( 4 * sizeof( float ) ) );
+	for ( int i = 0; i < count; i++ ) {
+		if ( program->uniforms[i] >= 0 ) {
+			glUniform4fvARB( program->uniforms[i], 1, rows + i * 4 );
+		}
+	}
+}
+
+static bool RB_SurfaceBuffer_EnsureDepthPyramid( int targetWidth, int targetHeight ) {
+	const int width = PyramidExtent( targetWidth );
+	const int height = PyramidExtent( targetHeight );
+	if ( rbSurface.depthTexture != 0 && rbSurface.depthWidth == width && rbSurface.depthHeight == height ) {
+		return true;
+	}
+	RB_SurfaceBuffer_FreeDepthPyramid( true );
+	GL_SelectTexture( RB_UNIT_LINEAR_DEPTH );
+	glGenTextures( 1, &rbSurface.depthTexture );
+	glBindTexture( GL_TEXTURE_2D, rbSurface.depthTexture );
+	for ( int level = 0; level <= SURFACE_DEPTH_MIPS; level++ ) {
+		glTexImage2D( GL_TEXTURE_2D, level, GL_R32F, width >> level, height >> level, 0, GL_RED, GL_FLOAT, NULL );
+	}
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0 );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, SURFACE_DEPTH_MIPS );
+	bool complete = true;
+	glGenFramebuffers( SURFACE_DEPTH_MIPS + 1, rbSurface.depthTargets );
+	for ( int level = 0; level <= SURFACE_DEPTH_MIPS; level++ ) {
+		R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rbSurface.depthTargets[level] );
+		glFramebufferTexture2D( GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rbSurface.depthTexture, level );
+		glDrawBuffer( GL_COLOR_ATTACHMENT0 );
+		glReadBuffer( GL_COLOR_ATTACHMENT0 );
+		complete = glCheckFramebufferStatus( GL_FRAMEBUFFER ) == GL_FRAMEBUFFER_COMPLETE && complete;
+	}
+	backEnd.glState.tmu[RB_UNIT_LINEAR_DEPTH].current2DMap = -1;
+	globalImages->BindNull();
+	rbSurface.depthWidth = width;
+	rbSurface.depthHeight = height;
+	if ( !complete ) {
+		RB_SurfaceBuffer_FreeDepthPyramid( true );
+	}
+	return complete;
+}
+
+/*
+===============================================================================
+
+The surface pass
+
+===============================================================================
+*/
+
+static void RB_SurfaceBuffer_BindMaterial( const surfaceBufferDraw_t &draw ) {
+	idImage *const images[] = { draw.bump, draw.specular, draw.alpha, draw.blendBump, draw.blendSpecular, draw.metallic };
+	for ( int unit = 5; unit >= 0; unit-- ) {
+		GL_SelectTexture( unit );
+		images[unit]->Bind();
+	}
+}
+
+static void RB_SurfaceBuffer_DrawSurface( const rbSurfaceProgram_t *program, const drawSurf_t *surf, bool ownDepth ) {
+	const idMaterial *material = surf->material;
+	const srfTriangles_t *tri = surf->geo;
+	const bool native = material->HasPBR() && RB_GLPBR_SurfaceOwned( surf );
+	surfaceBufferDraw_t draw;
+	R_SurfaceBuffer_Material( surf, native, draw );
+
+	const void *vertexes = vertexCache.Position( tri->ambientCache );
+	const GLsizei stride = sizeof( idDrawVert );
+	glVertexPointer( 3, GL_FLOAT, stride, RB_DrawVertAttributePointer( vertexes, offsetof( idDrawVert, xyz ) ) );
+	glTexCoordPointer( 2, GL_FLOAT, stride, RB_DrawVertAttributePointer( vertexes, offsetof( idDrawVert, st ) ) );
+	glColorPointer( 4, GL_UNSIGNED_BYTE, stride, RB_DrawVertAttributePointer( vertexes, offsetof( idDrawVert, color ) ) );
+	glVertexAttribPointerARB( 9, 3, GL_FLOAT, false, stride, RB_DrawVertAttributePointer( vertexes, DRAWVERT_TANGENT0_OFFSET ) );
+	glVertexAttribPointerARB( 10, 3, GL_FLOAT, false, stride, RB_DrawVertAttributePointer( vertexes, DRAWVERT_TANGENT1_OFFSET ) );
+	glVertexAttribPointerARB( 11, 3, GL_FLOAT, false, stride, RB_DrawVertAttributePointer( vertexes, offsetof( idDrawVert, normal ) ) );
+
+	rbSurface.status.surfaces++;
+	rbSurface.status.nativePBR += native ? 1 : 0;
+	rbSurface.status.moving += draw.block.layerInfo[2] == static_cast<float>( SURFACE_KIND_MOVING ) ? 1 : 0;
+
+	idImage *albedo = NULL;
+	for ( int i = 0; ownDepth && native && albedo == NULL && i < material->GetNumStages(); i++ ) {
+		albedo = RB_GLPBR_DepthCoverageImage( surf, material->GetStage( i ) );
+	}
+	int stage = R_SurfaceBuffer_AlphaStage( surf, 0, albedo, false, draw );
+	if ( stage == SURFACE_ALPHA_EMPTY ) {
+		return;
+	}
+	if ( !ownDepth ) {
+		// The scene's depth already holds covered texels alone.
+		draw.block.alphaInfo[0] = 0.0f;
+	}
+	do {
+		float units;
+		const bool offset = R_SurfaceBuffer_PolygonOffset( surf, stage, units );
+		if ( offset ) {
+			glEnable( GL_POLYGON_OFFSET_FILL );
+			glPolygonOffset( r_offsetFactor.GetFloat(), r_offsetUnits.GetFloat() * units );
+		}
+		RB_SurfaceBuffer_BindMaterial( draw );
+		RB_SurfaceBuffer_Upload( program, &draw.block.bumpMatrix[0][0], sizeof( draw.block ) );
+		RB_DrawElementsWithCounters( tri );
+		if ( offset ) {
+			glDisable( GL_POLYGON_OFFSET_FILL );
+		}
+		// A depth of its own takes one draw per tested stage, as the prepass did.
+		stage = ownDepth && stage >= 0 ? R_SurfaceBuffer_AlphaStage( surf, stage + 1, albedo, false, draw ) : SURFACE_ALPHA_SOLID;
+	} while ( stage >= 0 );
+}
+
+static bool RB_SurfaceBuffer_FillSurface( const rbSurfaceProgram_t *program, drawSurf_t **drawSurfs, int numDrawSurfs, bool ownDepth ) {
+	const viewDef_t *viewDef = backEnd.viewDef;
+	backEnd.renderTexture = rbSurface.images.surface.target;
+	if ( !rbSurface.images.surface.target->MakeCurrent() ) {
+		return false;
+	}
+	GL_State( ownDepth ? GLS_DEPTHFUNC_LESS : ( GLS_DEPTHMASK | GLS_DEPTHFUNC_EQUAL ) );
+	glDisable( GL_SCISSOR_TEST );
+	glDisable( GL_STENCIL_TEST );
+	glEnable( GL_DEPTH_TEST );
+	glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
+	glClear( ownDepth ? GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT );
+	glEnable( GL_SCISSOR_TEST );
+	glDisable( GL_VERTEX_PROGRAM_ARB );
+	glDisable( GL_FRAGMENT_PROGRAM_ARB );
+	glUseProgramObjectARB( program->program );
+	GL_SelectTexture( 0 );
+	glEnableClientState( GL_TEXTURE_COORD_ARRAY );
+	glEnableClientState( GL_COLOR_ARRAY );
+	glEnableVertexAttribArrayARB( 9 );
+	glEnableVertexAttribArrayARB( 10 );
+	glEnableVertexAttribArrayARB( 11 );
+	backEnd.currentSpace = NULL;
+	backEnd.currentScissor.Clear();
+	// The prepass culls every material alike; two-sided ones carry both sides.
+	GL_Cull( CT_FRONT_SIDED );
+
+	for ( int i = 0; i < numDrawSurfs; i++ ) {
+		const drawSurf_t *surf = drawSurfs[i];
+		// Over the scene's depth only what the buffer holds draws; over its own,
+		// everything that can stand in front.
+		if ( !( ownDepth ? R_SurfaceBuffer_InPrepass( surf ) : R_SurfaceBuffer_Draws( surf ) )
+				|| !RB_SurfaceBufferHost_DrawCaches( surf ) || surf->geo->ambientCache == NULL ) {
+			continue;
+		}
+		if ( surf->space != backEnd.currentSpace ) {
+			glLoadMatrixf( surf->space->modelViewMatrix );
+			backEnd.currentSpace = surf->space;
+			RB_SetSurfaceWinding( surf->space );
+		}
+		const bool depthHack = surf->space->weaponDepthHack || surf->space->modelDepthHack != 0.0f;
+		if ( surf->space->weaponDepthHack ) {
+			RB_EnterWeaponDepthHack();
+		}
+		if ( surf->space->modelDepthHack != 0.0f ) {
+			RB_EnterModelDepthHack( surf->space->modelDepthHack );
+		}
+		if ( r_useScissor.GetBool() && !backEnd.currentScissor.Equals( surf->scissorRect ) ) {
+			backEnd.currentScissor = surf->scissorRect;
+			glScissor( viewDef->viewport.x1 + surf->scissorRect.x1, viewDef->viewport.y1 + surf->scissorRect.y1,
+				surf->scissorRect.x2 + 1 - surf->scissorRect.x1, surf->scissorRect.y2 + 1 - surf->scissorRect.y1 );
+		}
+		RB_SurfaceBuffer_DrawSurface( program, surf, ownDepth );
+		if ( depthHack ) {
+			RB_LeaveDepthHack();
+		}
+	}
+
+	glDisableVertexAttribArrayARB( 9 );
+	glDisableVertexAttribArrayARB( 10 );
+	glDisableVertexAttribArrayARB( 11 );
+	GL_SelectTexture( 0 );
+	glDisableClientState( GL_COLOR_ARRAY );
+	glUseProgramObjectARB( 0 );
+	return true;
+}
+
+/*
+===============================================================================
+
+Occlusion
+
+===============================================================================
+*/
+
+static void RB_SurfaceBuffer_BindDepthTexture( idImage *image, int unit ) {
+	GL_SelectTexture( unit );
+	image->Bind();
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE );
+	glTexParameteri( GL_TEXTURE_2D, GL_DEPTH_TEXTURE_MODE, GL_LUMINANCE );
+}
+
+static void RB_SurfaceBuffer_BindImage( idImage *image, int unit ) {
+	GL_SelectTexture( unit );
+	image->Bind();
+}
+
+static void RB_SurfaceBuffer_DepthLevels( int base, int last ) {
+	GL_SelectTexture( RB_UNIT_LINEAR_DEPTH );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, base );
+	glTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, last );
+}
+
+static void RB_SurfaceBuffer_BindPyramid( void ) {
+	GL_SelectTexture( RB_UNIT_LINEAR_DEPTH );
+	glBindTexture( GL_TEXTURE_2D, rbSurface.depthTexture );
+	backEnd.glState.tmu[RB_UNIT_LINEAR_DEPTH].current2DMap = -1;
+}
+
+static bool RB_SurfaceBuffer_DrawPass( int index, idRenderTexture *target, int x, int y, int width, int height ) {
+	const rbSurfaceProgram_t *program = RB_SurfaceBuffer_Program( index );
+	if ( program == NULL ) {
+		return false;
+	}
+	if ( target != NULL ) {
+		backEnd.renderTexture = target;
+		if ( !target->MakeCurrent() ) {
+			return false;
+		}
+	}
+	glViewport( x, y, width, height );
+	glScissor( x, y, width, height );
+	glUseProgramObjectARB( program->program );
+	RB_SurfaceBuffer_Upload( program, rbSurface.block.projection, sizeof( rbSurface.block ) );
+	GL_SelectTexture( 0 );
+	RB_SurfaceBufferHost_DrawFullscreen();
+	return true;
+}
+
+static bool RB_SurfaceBuffer_BuildPyramid( idImage *worldDepth, int viewWidth, int viewHeight ) {
+	RB_SurfaceBuffer_BindDepthTexture( worldDepth, RB_UNIT_WORLD_DEPTH );
+	// Sampling one level while another is drawn needs the sampled range to
+	// exclude the drawn level.
+	RB_SurfaceBuffer_BindPyramid();
+	RB_SurfaceBuffer_DepthLevels( SURFACE_DEPTH_MIPS, SURFACE_DEPTH_MIPS );
+	R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rbSurface.depthTargets[0] );
+	bool drawn = RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_LINEAR, NULL, 0, 0, viewWidth, viewHeight );
+	for ( int level = 1; level <= rbSurface.depthLevels && drawn; level++ ) {
+		RB_SurfaceBuffer_DepthLevels( level - 1, level - 1 );
+		R_GLStateCache().BindFramebuffer( GL_FRAMEBUFFER, rbSurface.depthTargets[level] );
+		rbSurface.block.filterInfo[0] = static_cast<float>( LevelExtent( viewWidth, level - 1 ) );
+		rbSurface.block.filterInfo[1] = static_cast<float>( LevelExtent( viewHeight, level - 1 ) );
+		drawn = RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_MIP, NULL, 0, 0,
+			LevelExtent( viewWidth, level ), LevelExtent( viewHeight, level ) );
+	}
+	RB_SurfaceBuffer_DepthLevels( 0, SURFACE_DEPTH_MIPS );
+	return drawn;
+}
+
+static bool RB_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *finishedDepth, idImage *classicDepth ) {
+	int width, height, targetWidth, targetHeight;
+	R_SurfaceBuffer_OcclusionExtent( rbSurface.current.viewWidth, rbSurface.current.viewHeight, width, height );
+	R_SurfaceBuffer_OcclusionExtent( rbSurface.current.targetWidth, rbSurface.current.targetHeight, targetWidth, targetHeight );
+	idRenderTexture *fieldTarget = RB_SurfaceBufferHost_FieldTarget( rbSurface.current.targetWidth, rbSurface.current.targetHeight );
+	const bool filtered = R_SSAOFiltered();
+	if ( fieldTarget == NULL
+			|| !R_SurfaceBuffer_EnsureTarget( rbSurface.images, rbSurface.images.occlusion, "_surfaceOcclusion", targetWidth, targetHeight )
+			|| ( filtered && !R_SurfaceBuffer_EnsureTarget( rbSurface.images, rbSurface.images.filter, "_surfaceOcclusionFilter", targetWidth, targetHeight ) ) ) {
+		return false;
+	}
+	occlusionBlock_t &block = rbSurface.block;
+	surfaceBufferStatus_t &status = rbSurface.status;
+	status.occlusionWidth = width;
+	status.occlusionHeight = height;
+
+	RB_SurfaceBuffer_BindImage( rbSurface.images.surface.image, RB_UNIT_SURFACE );
+	RB_SurfaceBuffer_BindDepthTexture( finishedDepth, RB_UNIT_FINAL_DEPTH );
+
+	// History before the raw pass: it chooses this frame's sample patterns.
+	const int slot = idMath::ClampInt( 0, SURFACE_HISTORY_SLOTS - 1, viewDef->temporalHistorySlot );
+	const int frame = backEnd.frameCount;
+	const char *historyDecline = R_SurfaceBuffer_HistoryDecline( viewDef );
+	bool history = historyDecline == NULL;
+	if ( !history ) {
+		R_SurfaceBuffer_FreeHistory( rbSurface.images );
+	} else if ( !R_SurfaceBuffer_EnsureHistory( rbSurface.images, slot, targetWidth, targetHeight ) ) {
+		history = false;
+		historyDecline = "allocation";
+	}
+	status.history = historyDecline;
+	if ( history ) {
+		status.history = R_SurfaceBuffer_BeginHistory( viewDef, frame, rbSurface.images.historyGeneration, block ) ? "on" : "started";
+	}
+
+	if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_OCCLUSION, rbSurface.images.occlusion.target, 0, 0, width, height ) ) {
+		return false;
+	}
+	idImage *source = rbSurface.images.occlusion.image;
+	if ( history ) {
+		const int write = rbSurface.images.historyWrite[slot];
+		RB_SurfaceBuffer_BindImage( source, RB_UNIT_OCCLUSION );
+		RB_SurfaceBuffer_BindImage( rbSurface.images.history[slot][write ^ 1][0], RB_UNIT_HISTORY );
+		RB_SurfaceBuffer_BindImage( rbSurface.images.history[slot][write ^ 1][1], RB_UNIT_HISTORY_INFO );
+		if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_TEMPORAL, rbSurface.images.historyTargets[slot][write], 0, 0, width, height ) ) {
+			return false;
+		}
+		source = rbSurface.images.history[slot][write][0];
+		rbSurface.images.historyWrite[slot] = write ^ 1;
+		R_SurfaceBuffer_EndHistory( viewDef, frame, rbSurface.images.historyGeneration, block );
+	}
+	if ( filtered ) {
+		for ( int axis = 0; axis < 2; axis++ ) {
+			block.filterInfo[0] = axis == 0 ? 1.0f : 0.0f;
+			block.filterInfo[1] = axis == 0 ? 0.0f : 1.0f;
+			RB_SurfaceBuffer_BindImage( source, RB_UNIT_OCCLUSION );
+			const surfaceBufferTarget_t &target = axis == 0 ? rbSurface.images.filter : rbSurface.images.occlusion;
+			if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_FILTER, target.target, 0, 0, width, height ) ) {
+				return false;
+			}
+			source = target.image;
+		}
+	}
+
+	RB_SurfaceBuffer_BindImage( source, RB_UNIT_OCCLUSION );
+	if ( classicDepth != NULL ) {
+		RB_SurfaceBuffer_BindDepthTexture( classicDepth, RB_UNIT_CLASSIC_DEPTH );
+		block.bentInfo[2] = 1.0f;
+	} else if ( status.nativePBR > 0 ) {
+		// The whole finished frame takes one factor (cel shading's world ink).
+		block.bentInfo[2] = -1.0f;
+	}
+	if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_FIELD, fieldTarget, 0, 0,
+			rbSurface.current.targetWidth, rbSurface.current.targetHeight ) ) {
+		return false;
+	}
+	RB_SurfaceBufferHost_PublishField( rbSurface.current.targetWidth, rbSurface.current.targetHeight, block.bentInfo[0] > 0.0f );
+	status.occlusion = true;
+	status.bent = block.bentInfo[0] > 0.0f;
+	return true;
+}
+
+/*
+===============================================================================
+
+The view
+
+===============================================================================
+*/
+
+static int RB_SurfaceBuffer_BackendDecline( bool depthOwnedElsewhere ) {
+	if ( !glConfig.GLSLProgramAvailable || !glConfig.GLSL130Available ) {
+		// Apple's GL 2.1 context and other GLSL 1.20 drivers.
+		return SURFACE_DECLINE_GLSL;
+	}
+	if ( !glConfig.backendCaps.hasFixedFunctionCompatibility || glConfig.maxTextureImageUnits < RB_UNIT_COUNT
+			|| glConfig.maxTextureUnits < RB_UNIT_COUNT || glGenFramebuffers == NULL ) {
+		return SURFACE_DECLINE_CONTEXT;
+	}
+	if ( glConfig.disableARB2Interactions
+			|| ( RendererDriverQuirks_LastReport().flags & RENDERER_DRIVER_QUIRK_DISABLE_ARB2_INTERACTIONS ) != 0 ) {
+		return SURFACE_DECLINE_LEGACY_CORRIDOR;
+	}
+	if ( depthOwnedElsewhere ) {
+		return SURFACE_DECLINE_MODERN_OWNER;
+	}
+	if ( backEnd.renderTexture == NULL || backEnd.renderTexture->GetNumColorImages() == 0 ) {
+		return SURFACE_DECLINE_TARGET_FORMAT;
+	}
+	return SURFACE_DECLINE_NONE;
+}
+
+/*
+====================
+RB_SurfaceBuffer_DrawView
+
+Between a view's depth fill and its first light. True when the occlusion field
+came from the surface buffer; false leaves the field to
+RB_PrepareSSAOIndirectField.
+====================
+*/
+bool RB_SurfaceBuffer_DrawView( drawSurf_t **drawSurfs, int numDrawSurfs, bool depthOwnedElsewhere ) {
+	const viewDef_t *viewDef = backEnd.viewDef;
+	int decline = R_SurfaceBuffer_Decline( viewDef );
+	if ( decline == SURFACE_DECLINE_OFF || decline == SURFACE_DECLINE_METHOD || decline == SURFACE_DECLINE_NO_CONSUMER ) {
+		if ( rbSurface.images.allocated ) {
+			RB_SurfaceBuffer_FreeImages();
+			RB_SurfaceBufferHost_ReleaseField();
+			surfaceBufferStatus_t &off = rbSurface.status;
+			memset( &off, 0, sizeof( off ) );
+			off.backend = "OpenGL";
+			off.decline = decline;
+			R_SurfaceBuffer_Report( off );
+		}
+		return false;
+	}
+	if ( decline == SURFACE_DECLINE_NO_VIEW ) {
+		// 2D views do not speak for the frame.
+		return false;
+	}
+	if ( rbSurface.images.allocated && rbSurface.generation != tr.glContextGeneration ) {
+		RB_SurfaceBuffer_FreeImages();
+	}
+	rbSurface.generation = tr.glContextGeneration;
+	rbSurface.view = NULL;
+	rbSurface.linearDepth = false;
+	if ( decline == SURFACE_DECLINE_NONE ) {
+		decline = RB_SurfaceBuffer_BackendDecline( depthOwnedElsewhere );
+	}
+	surfaceBufferStatus_t &status = rbSurface.status;
+	const bool rootView = decline != SURFACE_DECLINE_SUBVIEW && decline != SURFACE_DECLINE_PORTAL_SKY && decline != SURFACE_DECLINE_XRAY;
+	if ( rootView ) {
+		memset( &status, 0, sizeof( status ) );
+		status.backend = "OpenGL";
+	}
+	if ( decline != SURFACE_DECLINE_NONE ) {
+		if ( rootView ) {
+			status.decline = decline;
+			R_SurfaceBuffer_Report( status );
+		}
+		return false;
+	}
+
+	RB_LogComment( "---------- RB_SurfaceBuffer_DrawView ----------\n" );
+
+	idRenderTexture *sceneTarget = backEnd.renderTexture;
+	surfaceBufferView_t &current = rbSurface.current;
+	current.originX = viewDef->viewport.x1;
+	current.originY = viewDef->viewport.y1;
+	current.viewWidth = viewDef->viewport.x2 - viewDef->viewport.x1 + 1;
+	current.viewHeight = viewDef->viewport.y2 - viewDef->viewport.y1 + 1;
+	current.targetWidth = sceneTarget->GetWidth();
+	current.targetHeight = sceneTarget->GetHeight();
+	status.consumers = R_SurfaceBuffer_Consumers( viewDef );
+	status.targetWidth = current.targetWidth;
+	status.targetHeight = current.targetHeight;
+	status.viewWidth = current.viewWidth;
+	status.viewHeight = current.viewHeight;
+
+	GLfloat clearColor[4];
+	glGetFloatv( GL_COLOR_CLEAR_VALUE, clearColor );
+
+	// The scene's own depth where the surface image can stand over it, so the
+	// buffer holds exactly the surface the scene shows; else a depth of its own.
+	idImage *sceneDepth = sceneTarget->GetDepthImage();
+	const bool ownDepth = sceneDepth == NULL || sceneDepth->GetOpts().numMSAASamples > 1 || sceneDepth->GetOpts().textureType != TT_2D
+		|| sceneDepth->GetUploadWidth() != current.targetWidth || sceneDepth->GetUploadHeight() != current.targetHeight;
+	const rbSurfaceProgram_t *fill = RB_SurfaceBuffer_Program( RB_SURFACE_PROGRAM_FILL );
+	idImage *worldDepth = NULL;
+	idImage *finishedDepth = NULL;
+	idImage *classicDepth = NULL;
+	bool field = false;
+	if ( fill == NULL ) {
+		status.decline = SURFACE_DECLINE_PROGRAM;
+	} else if ( !RB_SurfaceBufferHost_Depths( current.viewWidth, current.viewHeight, worldDepth, finishedDepth, classicDepth )
+			|| !R_SurfaceBuffer_EnsureSurface( rbSurface.images, ownDepth ? NULL : sceneDepth, current.targetWidth, current.targetHeight )
+			|| !RB_SurfaceBuffer_EnsureDepthPyramid( current.targetWidth, current.targetHeight ) ) {
+		status.decline = SURFACE_DECLINE_ALLOCATION;
+	} else {
+		current.surface = rbSurface.images.surface.image;
+		status.ownDepth = ownDepth;
+		R_SurfaceBuffer_BeginView( viewDef, backEnd.frameCount );
+		if ( RB_SurfaceBuffer_FillSurface( fill, drawSurfs, numDrawSurfs, ownDepth ) ) {
+			rbSurface.view = viewDef;
+			rbSurface.frame = backEnd.frameCount;
+
+			R_SurfaceBuffer_OcclusionBlock( viewDef, current.viewWidth, current.viewHeight, rbSurface.block );
+			rbSurface.block.sourceInfo[0] = static_cast<float>( current.originX );
+			rbSurface.block.sourceInfo[1] = static_cast<float>( current.originY );
+			rbSurface.block.frameInfo[3] = ownDepth ? 1.0f : 0.0f;
+			rbSurface.depthLevels = static_cast<int>( rbSurface.block.params[3] );
+			status.depthLevels = rbSurface.depthLevels;
+
+			RB_SurfaceBufferHost_BeginFullscreen( current.viewWidth, current.viewHeight );
+			rbSurface.linearDepth = RB_SurfaceBuffer_BuildPyramid( worldDepth, current.viewWidth, current.viewHeight );
+			if ( rbSurface.linearDepth && ( status.consumers & SURFACE_CONSUMER_OCCLUSION ) != 0 ) {
+				field = RB_SurfaceBuffer_DrawOcclusion( viewDef, finishedDepth, classicDepth );
+			}
+			glUseProgramObjectARB( 0 );
+			for ( int unit = RB_UNIT_COUNT - 1; unit >= 0; unit-- ) {
+				GL_SelectTexture( unit );
+				globalImages->BindNull();
+			}
+			RB_SurfaceBufferHost_EndFullscreen();
+		} else {
+			status.decline = SURFACE_DECLINE_ALLOCATION;
+		}
+	}
+	glClearColor( clearColor[0], clearColor[1], clearColor[2], clearColor[3] );
+	RB_SurfaceBufferHost_RestoreView( sceneTarget );
+	status.bytes = MemoryEstimate( current.targetWidth, current.targetHeight, current.targetWidth, current.targetHeight,
+		ownDepth, R_SSAOHalfResolution(), rbSurface.images.history[0][0][0] != NULL );
+	R_SurfaceBuffer_Report( status );
+	return field;
+}
+
+/*
+====================
+RB_SurfaceBuffer_DrawDebug
+
+r_surfaceBufferDebug over the lit view.
+====================
+*/
+void RB_SurfaceBuffer_DrawDebug( void ) {
+	const int view = r_surfaceBufferDebug.GetInteger();
+	if ( view == 0 || rbSurface.view != backEnd.viewDef || rbSurface.frame != backEnd.frameCount || !rbSurface.linearDepth ) {
+		return;
+	}
+	idRenderTexture *sceneTarget = backEnd.renderTexture;
+	const int x = RB_TileOffsetX() + rbSurface.current.originX;
+	const int y = RB_TileOffsetY() + rbSurface.current.originY;
+	RB_SurfaceBufferHost_BeginFullscreen( rbSurface.current.viewWidth, rbSurface.current.viewHeight );
+	idImage *fieldImage = RB_SurfaceBufferHost_FieldImage();
+	rbSurface.block.filterInfo[0] = static_cast<float>( x );
+	rbSurface.block.filterInfo[1] = static_cast<float>( y );
+	rbSurface.block.filterInfo[2] = static_cast<float>( view );
+	rbSurface.block.filterInfo[3] = 0.0f;
+	RB_SurfaceBuffer_BindPyramid();
+	RB_SurfaceBuffer_BindImage( rbSurface.images.surface.image, RB_UNIT_SURFACE );
+	RB_SurfaceBuffer_BindImage( fieldImage != NULL ? fieldImage : globalImages->whiteImage, RB_UNIT_OCCLUSION );
+	RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_DEBUG, NULL, x, y, rbSurface.current.viewWidth, rbSurface.current.viewHeight );
+	glUseProgramObjectARB( 0 );
+	for ( int unit = RB_UNIT_OCCLUSION; unit >= 0; unit-- ) {
+		GL_SelectTexture( unit );
+		globalImages->BindNull();
+	}
+	RB_SurfaceBufferHost_EndFullscreen();
+	RB_SurfaceBufferHost_RestoreView( sceneTarget );
+}
+
+bool RB_SurfaceBuffer_Get( const viewDef_t *viewDef, surfaceBufferView_t &out ) {
+	if ( viewDef == NULL || rbSurface.view != viewDef || rbSurface.frame != backEnd.frameCount ) {
+		return false;
+	}
+	out = rbSurface.current;
+	return true;
+}
+
+unsigned int RB_SurfaceBuffer_LinearDepth( const viewDef_t *viewDef, int &levels ) {
+	if ( viewDef == NULL || rbSurface.view != viewDef || rbSurface.frame != backEnd.frameCount || !rbSurface.linearDepth ) {
+		return 0;
+	}
+	levels = rbSurface.depthLevels;
+	return rbSurface.depthTexture;
+}

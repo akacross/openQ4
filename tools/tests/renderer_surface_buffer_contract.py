@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""Static contracts of the surface buffer (REN-23).
+
+The two backends draw the buffer and its occlusion with the same shader text,
+and what one side writes the other side reads by agreed numbers. This holds
+them together, and keeps the feature opt-in: its CVars default to nothing
+drawn, and a view that declines it uses the occlusion it always had.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SHADERS = ROOT / "src" / "renderer" / "Vulkan" / "shaders"
+PROGRAMS = ROOT / "content" / "baseoq4" / "pak0" / "glprogs"
+RENDERER = ROOT / "src" / "renderer"
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+
+
+def body(text: str, mark: str, label: str) -> str:
+    begin, end = f"// [{mark}]", f"// [/{mark}]"
+    assert text.count(begin) == 1 and text.count(end) == 1, f"{label}: {begin} and {end} once each"
+    return text[text.index(begin) : text.index(end)]
+
+
+def function(text: str, signature: str, label: str) -> str:
+    start = text.find(signature)
+    assert start >= 0, f"{label}: no {signature!r}"
+    depth = 0
+    for index in range(text.index("{", start), len(text)):
+        depth += {"{": 1, "}": -1}.get(text[index], 0)
+        if depth == 0:
+            return text[start : index + 1]
+    raise AssertionError(f"{label}: {signature!r} does not end")
+
+
+def require(text: str, token: str, label: str) -> None:
+    assert token in text, f"{label}: missing {token!r}"
+
+
+def validate_shared_shader_text() -> None:
+    for name, mark in (("surface_buffer", "surface-buffer-body"), ("surface_ao", "surface-ao-body")):
+        vulkan = body(read(SHADERS / f"{name}.glsl"), mark, f"{name}.glsl")
+        opengl = body(read(PROGRAMS / f"{name}.fs"), mark, f"{name}.fs")
+        assert vulkan == opengl, f"{name}.glsl and {name}.fs differ between their marks"
+    # The compute pyramid builds what the OpenGL passes build.
+    occlusion, compute = read(SHADERS / "surface_ao.glsl"), read(SHADERS / "surface_depth.comp")
+    for signature in ("float LinearizeDepth( float depth )", "float FilterDepthBlock( vec4 depths, float radius )"):
+        assert function(occlusion, signature, "surface_ao.glsl") \
+            == function(compute, signature, "surface_depth.comp").replace("pc.depthInfo", "depthInfo"), \
+            f"surface_depth.comp: {signature} differs from surface_ao.glsl"
+    # The light grid decodes the bent normal alike; only the texture fetch differs.
+    signature = "vec3 BentNormal( vec3 normal )"
+    decoders = [re.sub(r"vec4 field = [^;]+;", "", function(read(path), signature, path.name))
+                for path in (SHADERS / "lightgrid_indirect.frag", PROGRAMS / "lightgrid_indirect.fs")]
+    assert decoders[0] == decoders[1], "lightgrid_indirect: BentNormal differs between the backends"
+
+
+def validate_agreed_numbers() -> None:
+    core = read(RENDERER / "SurfaceBufferCore.h")
+    kinds = re.findall(r"\b(SURFACE_KIND_\w+) = (\d+)", core)
+    assert kinds == [("SURFACE_KIND_NONE", "0"), ("SURFACE_KIND_STATIC", "1"), ("SURFACE_KIND_MOVING", "2"),
+                     ("SURFACE_KIND_WEAPON", "3")], "SurfaceBufferCore.h: the shaders count on these surface kinds"
+    environment = read(SHADERS / "pbr_environment.glsl")
+    require(environment, "(dataFlags & 4096) == 0", "pbr_environment.glsl")
+    require(read(RENDERER / "Vulkan" / "vk_Interactions.cpp"), "VK_PostProcess_SSAOFieldBent( viewDef ) ? 4096 : 0",
+            "vk_Interactions.cpp")
+    hooks = read(RENDERER / "Vulkan" / "vk_ExecutorHooks.h")
+    bases = sorted(int(value) for value in re.findall(r"VK_EXTRA_KIND_\w+_BASE\s*=\s*(\d+)", hooks))
+    assert bases and all(b - a >= 16 for a, b in zip(bases, bases[1:])) and bases[-1] == 112, \
+        "vk_ExecutorHooks.h: pipeline kinds of two owners overlap"
+
+
+def validate_opt_in() -> None:
+    shared = read(RENDERER / "SurfaceBuffer.cpp")
+    for name, default in (("r_surfaceBuffer", "0"), ("r_surfaceBufferDebug", "0"), ("r_gtaoTemporal", "0")):
+        require(shared, f'idCVar {name}( "{name}", "{default}",', "SurfaceBuffer.cpp")
+    decline = function(shared, "int R_SurfaceBuffer_Decline( const viewDef_t *viewDef )", "SurfaceBuffer.cpp")
+    first = decline[decline.index("{") + 1 :].lstrip()
+    assert first.startswith("if ( !r_surfaceBuffer.GetBool() ) {"), "R_SurfaceBuffer_Decline: r_surfaceBuffer 0 must decide first"
+    # A declined view goes on to the occlusion it always had.
+    gl = read(RENDERER / "draw_common.cpp")
+    vk = read(RENDERER / "Vulkan" / "vk_GuiExecutor.cpp")
+    require(gl, "const bool surfaceField = RB_SurfaceBuffer_DrawView( drawSurfs, numDrawSurfs, modernDepthSkipped );", "draw_common.cpp")
+    require(gl, "if ( !surfaceField ) {\n\t\t\tRB_PrepareSSAOIndirectField();", "draw_common.cpp")
+    require(vk, "bool ssaoFieldPrepared = VK_SurfaceBuffer_DrawView( viewDef, drawSurfs, numDrawSurfs, surfaceStateChanged );",
+            "vk_GuiExecutor.cpp")
+    require(vk, "if ( !ssaoFieldPrepared && worldDepthCaptures != 0 && VK_PostProcess_PrepareSSAOField( viewDef ) ) {", "vk_GuiExecutor.cpp")
+    sources = read(ROOT / "tools" / "build" / "meson_sources.py")
+    assert sources.count('"src/renderer/draw_surfacebuffer.cpp"') == 2, \
+        "meson_sources.py: the OpenGL owner stays out of the Vulkan and OpenGL ES modules"
+
+
+def main() -> int:
+    try:
+        validate_shared_shader_text()
+        validate_agreed_numbers()
+        validate_opt_in()
+    except AssertionError as error:
+        print(f"renderer_surface_buffer_contract: FAILED - {error}")
+        return 1
+    print("renderer_surface_buffer_contract: OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -130,6 +130,7 @@ static idCVar r_vkPBRBakedFailureAfter( "r_vkPBRBakedFailureAfter", "0", CVAR_RE
 #include "../RenderWorld_local.h"
 #include <unordered_map>
 bool VK_PostProcess_SSAOField( const viewDef_t *viewDef, idImage **image, bool *flip );
+bool VK_PostProcess_SSAOFieldBent( const viewDef_t *viewDef );
 bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
     idImage *images[3], float params[7][4] );
 void VK_PBR_PrepareBakedView( const viewDef_t *view );
@@ -3067,7 +3068,7 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	// laboratory mode only. Classic draws use b.y for their ambient direction.
 	push.b[1] = r_pbrAnalyticEnvironment.GetBool() ? 1.0f : 0.0f;
 	push.c[0] = float( material.dataFlags | ( !blendLayer && info.ao.present ? 8 : 0 )
-		| ( screenAOUsed ? 32 | ( screenAOFlip ? 64 : 0 ) : 0 )
+		| ( screenAOUsed ? 32 | ( screenAOFlip ? 64 : 0 ) | ( VK_PostProcess_SSAOFieldBent( viewDef ) ? 4096 : 0 ) : 0 )
 		| VK_PBRBlendDataFlags( material ) );
 	push.c[1] = float( material.normalFormat );
 	push.c[2] = diagnostic ? float( debugMode )

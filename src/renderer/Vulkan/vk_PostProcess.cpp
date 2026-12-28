@@ -73,6 +73,7 @@
 #include "vk_HDRScene.h"
 #include "vk_Image.h"
 #include "vk_RayTracing.h"
+#include "vk_SurfaceBuffer.h"
 #include "shaders/post_shaders_spv.h"
 #include "shaders/hdr_luminance_spv.h"
 #include "shaders/volumetric_shaders_spv.h"
@@ -326,6 +327,7 @@ typedef struct vkPostSceneState_s {
 	const viewDef_t *	ssaoFieldView;
 	int					ssaoFieldFrame;
 	bool				ssaoFieldFlip;		// its rows run opposite to the view's target
+	bool				ssaoFieldBent;		// drawn from the surface buffer, with bent normals
 
 	// The occlusion target (VK_Post_DrawSSAOOcclusion): r AO, g view depth, ba its slope
 	idImage *			ssaoOcclusion[ VK_POST_SCRATCH_BANKS ];
@@ -1726,6 +1728,7 @@ int VK_PostProcess_WorldDepthCaptures( const viewDef_t *viewDef ) {
 	vkPostScene.ssaoClassicDepthFrame = -1;
 	vkPostScene.ssaoFieldFrame = -1;
 	vkPostScene.ssaoFieldView = NULL;
+	vkPostScene.ssaoFieldBent = false;
 	int captures = 0;
 	if ( VK_Post_CelInkRequested( viewDef ) ) {
 		captures |= VK_POST_CAPTURE_CEL_WORLD;
@@ -3176,6 +3179,7 @@ The caller re-establishes its draw state afterwards.
 bool VK_PostProcess_PrepareSSAOField( const viewDef_t *viewDef ) {
 	vkPostScene.ssaoFieldFrame = -1;
 	vkPostScene.ssaoFieldView = NULL;
+	vkPostScene.ssaoFieldBent = false;
 	const int width = VK_Post_ViewWidth( viewDef );
 	const int height = VK_Post_ViewHeight( viewDef );
 	if ( vkPostScene.ssaoClassicDepthFrame != backEnd.frameCount || vkPostScene.ssaoWorldDepthFrame != backEnd.frameCount
@@ -3235,6 +3239,74 @@ bool VK_PostProcess_PrepareSSAOField( const viewDef_t *viewDef ) {
 	vkPostScene.ssaoFieldFrame = backEnd.frameCount;
 	vkPostScene.ssaoFieldView = viewDef;
 	return true;
+}
+
+// ---- the field drawn from the surface buffer (vk_SurfaceBuffer.cpp) ----
+
+bool VK_PostProcess_SurfaceDepths( const viewDef_t *viewDef, idImage *&world, idImage *&finished, idImage *&classic ) {
+	const int bank = VK_Post_ScratchBank( viewDef );
+	finished = VK_Post_EnsureImage( vkPostScene.ssaoFieldDepth[ bank ],
+			bank == 0 ? "_vkSSAOFieldDepth" : "_vkSSAOFieldDepth_b1", VK_Post_DepthImage );
+	if ( !VK_Post_CaptureDepth( finished, viewDef ) ) {
+		return false;
+	}
+	world = finished;
+	classic = NULL;
+	if ( vkPostScene.ssaoWorldDepthFrame == backEnd.frameCount && vkPostScene.ssaoWorldDepthView == viewDef
+			&& vkPostScene.ssaoWorldDepthWidth == VK_Post_ViewWidth( viewDef )
+			&& vkPostScene.ssaoWorldDepthHeight == VK_Post_ViewHeight( viewDef ) ) {
+		world = vkPostScene.ssaoWorldDepthActive != NULL
+			? vkPostScene.ssaoWorldDepthActive : vkPostScene.ssaoWorldDepth[ bank ];
+		if ( vkPostScene.ssaoClassicDepthFrame == backEnd.frameCount ) {
+			classic = vkPostScene.ssaoClassicDepth[ bank ];
+		}
+	}
+	return world != NULL;
+}
+
+VkShaderModule VK_PostProcess_FullscreenVertex( void ) {
+	return VK_Post_EnsureModules() ? vkPost.fullscreenVert : VK_NULL_HANDLE;
+}
+
+idRenderTexture *VK_PostProcess_SurfaceFieldTarget( int width, int height ) {
+	return VK_Post_EnsureColorTarget( vkPostScene.ssaoField, vkPostScene.ssaoFieldTarget, "_vkSSAOField",
+		width, height, TF_NEAREST, "SSAO field" ) ? vkPostScene.ssaoFieldTarget : NULL;
+}
+
+void VK_PostProcess_PublishSurfaceField( const viewDef_t *viewDef, bool flip, bool bent ) {
+	vkPostScene.ssaoFieldFlip = flip;
+	vkPostScene.ssaoFieldFrame = backEnd.frameCount;
+	vkPostScene.ssaoFieldView = viewDef;
+	vkPostScene.ssaoFieldBent = bent;
+}
+
+idImage *VK_PostProcess_SurfaceFieldImage( const viewDef_t *viewDef ) {
+	return VK_Post_SSAOFieldValid( viewDef ) ? vkPostScene.ssaoField : NULL;
+}
+
+// Classic views have no field of their own to keep; native PBR ones make
+// theirs again.
+void VK_PostProcess_ReleaseSurfaceField( void ) {
+	vkPostScene.ssaoFieldFrame = -1;
+	vkPostScene.ssaoFieldView = NULL;
+	vkPostScene.ssaoFieldBent = false;
+	if ( vkPostScene.ssaoFieldTarget != NULL ) {
+		tr.DestroyRenderTexture( vkPostScene.ssaoFieldTarget );
+		vkPostScene.ssaoFieldTarget = NULL;
+	}
+	if ( vkPostScene.ssaoField != NULL ) {
+		vkPostScene.ssaoField->PurgeImage();
+		vkPostScene.ssaoField = NULL;
+	}
+	for ( int bank = 0; bank < VK_POST_SCRATCH_BANKS; bank++ ) {
+		if ( vkPostScene.ssaoFieldDepth[ bank ] != NULL ) {
+			vkPostScene.ssaoFieldDepth[ bank ]->Resize( 32, 32 );
+		}
+	}
+}
+
+bool VK_PostProcess_SSAOFieldBent( const viewDef_t *viewDef ) {
+	return vkPostScene.ssaoFieldBent && VK_Post_SSAOFieldValid( viewDef );
 }
 
 // ---- motion blur (RB_STD_MotionBlur) ----
@@ -5422,6 +5494,7 @@ static bool VK_Post_DrawSceneEffectsInView( const viewDef_t *viewDef ) {
 			VK_Post_WarnOnce( ssaoWarned, "r_ssao" );
 		}
 	}
+	drew |= VK_SurfaceBuffer_DrawDebug( viewDef );
 	// Depth of field before motion blur and bloom, as a camera would.
 	static bool dofWarned = false;
 	vkPostFailReason = NULL;

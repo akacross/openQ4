@@ -203,7 +203,20 @@ EXTRA_HEADERS = [
          ("decal_surface.vert", "decal_surface.frag", "decal_wet_clearcoat.frag")],
         "__VK_DECAL_SURFACE_SPV_H__",
     ),
+    (
+        REPO_ROOT / "src/renderer/Vulkan/shaders/surface_buffer_spv.h",
+        [REPO_ROOT / "src/renderer/Vulkan/shaders" / name for name in
+         ("surface_buffer.vert", "surface_buffer.frag", "surface_buffer_merged.frag",
+          "surface_depth.comp", "surface_ao_occlusion.frag", "surface_ao_temporal.frag",
+          "surface_ao_filter.frag", "surface_ao_field.frag", "surface_ao_debug.frag")],
+        "__VK_SURFACE_BUFFER_SPV_H__",
+    ),
 ]
+
+# The light grid pass looking up along the occlusion field's bent normals.
+LIGHTGRID_BENT_COMMITTED = REPO_ROOT / "src/renderer/Vulkan/shaders/lightgrid_bent_spv.h"
+LIGHTGRID_BENT_SHADERS = [REPO_ROOT / "src/renderer/Vulkan/shaders/lightgrid_indirect.frag"]
+LIGHTGRID_BENT_OPTIONS = ["--define", "LIGHTGRID_BENT_NORMAL", "--symbol-prefix", "vk_bent_"]
 
 
 HDR_DOMAIN_COMMITTED = REPO_ROOT / "src/renderer/Vulkan/shaders/hdr_domain_spv.h"
@@ -320,6 +333,8 @@ def main() -> int:
     ok = check_header(COMMITTED, SHADERS)
     for committed, shaders, guard in EXTRA_HEADERS:
         ok = check_header(committed, shaders, guard) and ok
+    ok = check_header(LIGHTGRID_BENT_COMMITTED, LIGHTGRID_BENT_SHADERS,
+                      "__VK_LIGHTGRID_BENT_SPV_H__", LIGHTGRID_BENT_OPTIONS) and ok
     ok = check_header(HDR_DOMAIN_COMMITTED, HDR_DOMAIN_SHADERS,
                       "__VK_HDR_DOMAIN_SPV_H__", HDR_DOMAIN_OPTIONS) and ok
     ok = check_header(PBR_BLEND_COMMITTED, PBR_BLEND_SHADERS,

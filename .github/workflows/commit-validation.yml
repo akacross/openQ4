@@ -871,6 +871,8 @@ jobs:
             tools/tests/renderer_cinematic_dof.py \
             tools/tests/renderer_shadow_adaptive_tiers.py \
             tools/tests/renderer_shadow_vogel_pcf.py \
+            tools/tests/renderer_surface_buffer.py \
+            tools/tests/renderer_surface_buffer_contract.py \
             tools/tests/renderer_vk07_diagnostics_capture.py \
             tools/tests/renderer_vulkan_hdr_combinations.py \
             tools/tests/renderer_vulkan_material_parity.py \
@@ -1175,6 +1177,7 @@ jobs:
           python tools/tests/bse_retail_parity.py
           python tools/tests/terrain_effects_contract.py
           python tools/tests/renderer_low_tier_costs.py
+          python tools/tests/renderer_surface_buffer_contract.py
           python tools/tests/mp_lag_compensation_contract.py
           python tools/tests/mp_lag_compensation_state.py
           python tools/tests/mp_predicted_hitscan_state.py

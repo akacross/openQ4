@@ -37,10 +37,12 @@ static const int VK_EXTRA_PIPELINE_POINTS = 1 << 3;			// point-list topology
 static const int VK_EXTRA_PIPELINE_POST_COMPOSITE = 1 << 4;	// post composite layout (sets 0..6 + set 7 aux)
 
 // VK_Exec_ExtraPipeline kind ranges: vk_PostProcess.cpp 1-31,
-// vk_SceneEffects.cpp 32-63, vk_DebugTools.cpp 64-95, vk_GuiExecutor.cpp 96+
+// vk_SceneEffects.cpp 32-63, vk_DebugTools.cpp 64-95, vk_GuiExecutor.cpp
+// 96-111, vk_SurfaceBuffer.cpp 112+
 static const int VK_EXTRA_KIND_SCENE_BASE = 32;
 static const int VK_EXTRA_KIND_DEBUG_BASE = 64;
 static const int VK_EXTRA_KIND_EXECUTOR_BASE = 96;
+static const int VK_EXTRA_KIND_SURFACE_BASE = 112;
 
 // OpenXR (vk_VRPresentation.cpp): an eye or the virtual screen stands in for
 // the window while a VR frame renders into it, so everything that draws to,
