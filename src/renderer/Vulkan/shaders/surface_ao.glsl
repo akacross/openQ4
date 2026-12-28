@@ -269,9 +269,8 @@ float SliceAngle( vec3 projected, float projectedLength, vec3 ortho, vec3 view )
 
 // Ground-truth ambient occlusion: one or two slices per texel, every step
 // reading the pyramid level that matches its distance. A horizon starts at the
-// surface's plane or at the edge of the normal's hemisphere, whichever is
-// lower: what rises above the plane occludes, and a surface that curves away
-// from its plane sees past it. Beyond the view's edge the plane goes on.
+// surface's plane, whatever its normal: below it a direction leads into the
+// surface itself. Only what rises above the plane takes light away.
 vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, vec3 plane, float pattern ) {
 	vec3 view = normalize( -centre );
 	vec3 sliceX = SafeNormal( vec3( view.z, 0.0, -view.x ), vec3( 1.0, 0.0, 0.0 ) );
@@ -303,12 +302,10 @@ vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, vec3 plane, fl
 		vec3 projectedPlane = plane - axis * dot( plane, axis );
 		float p = SliceAngle( projectedPlane, length( projectedPlane ), ortho, view );
 		vec3 lift = view + axis * ( dot( axis, plane ) / max( dot( view, plane ), 0.05 ) );
-		float lowAhead = cos( max( n, p ) + kHalfPi );
-		float lowBehind = cos( min( n, p ) - kHalfPi );
+		float lowAhead = cos( p + kHalfPi );
+		float lowBehind = cos( p - kHalfPi );
 		float ahead = lowAhead;
 		float behind = lowBehind;
-		bool aheadSeen = false;
-		bool behindSeen = false;
 		for ( int j = 0; j < 8; ++j ) {
 			if ( float( j ) >= stepCount ) {
 				break;
@@ -321,23 +318,21 @@ vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, vec3 plane, fl
 			ivec2 b = pixel - offset;
 			if ( a.x >= 0 && a.y >= 0 && a.x <= last.x && a.y <= last.y ) {
 				HorizonSample( a, level, centre, ortho, lift, lowAhead, ahead );
-				aheadSeen = true;
 			}
 			if ( b.x >= 0 && b.y >= 0 && b.x <= last.x && b.y <= last.y ) {
 				HorizonSample( b, level, centre, ortho, lift, lowBehind, behind );
-				behindSeen = true;
 			}
 		}
 		float cosN = cos( n );
 		float sinN = sin( n );
 		vec2 change = vec2( 0.0 );
-		if ( aheadSeen ) {
+		if ( ahead > lowAhead ) {
 			float h1 = FastAcos( ahead );
 			lost += projectedLength * ( IntegrateArc( min( h1, n + kHalfPi ), n, cosN, sinN )
 				- IntegrateArc( min( n, p ) + kHalfPi, n, cosN, sinN ) );
 			change += IntegrateDirections( h1 ) - IntegrateDirections( p + kHalfPi );
 		}
-		if ( behindSeen ) {
+		if ( behind > lowBehind ) {
 			float h0 = -FastAcos( behind );
 			lost += projectedLength * ( IntegrateArc( max( h0, n - kHalfPi ), n, cosN, sinN )
 				- IntegrateArc( max( n, p ) - kHalfPi, n, cosN, sinN ) );
@@ -351,7 +346,9 @@ vec4 GroundTruthOcclusion( ivec2 pixel, vec3 centre, vec3 normal, vec3 plane, fl
 }
 
 // The brute-force reference: 256 cosine-weighted rays per pixel, 24 steps
-// each through the full-size depth.
+// each through the full-size depth. A bump normal's hemisphere reaches below
+// the surface's plane, where a ray starts inside the surface; the depth test's
+// tolerance would let it out again beside a silhouette.
 vec4 ReferenceOcclusion( vec3 centre, vec3 normal, vec3 plane, float pattern ) {
 	vec3 helper = abs( normal.z ) < 0.999 ? vec3( 0.0, 0.0, 1.0 ) : vec3( 1.0, 0.0, 0.0 );
 	vec3 tangent = normalize( cross( normal, helper ) );
@@ -364,10 +361,10 @@ vec4 ReferenceOcclusion( vec3 centre, vec3 normal, vec3 plane, float pattern ) {
 		float phi = fract( float( ray ) * 0.618033989 + rotation ) * 2.0 * kPi;
 		float r = sqrt( u );
 		vec3 direction = tangent * ( r * cos( phi ) ) + bitangent * ( r * sin( phi ) ) + normal * sqrt( max( 0.0, 1.0 - u ) );
-		float hit = 0.0;
+		float hit = dot( direction, plane ) > 0.0 ? 0.0 : 1.0;
 		for ( int i = 0; i < 24; ++i ) {
 			vec3 position = centre + direction * ( params.x * ( float( i ) + 0.5 ) / 24.0 );
-			if ( position.z > -0.01 ) {
+			if ( hit > 0.5 || position.z > -0.01 ) {
 				break;
 			}
 			vec2 ndc = position.xy / ( -position.z * projection.xy ) - projection.zw;

@@ -28,8 +28,9 @@ idCVar r_gtaoTemporal( "r_gtaoTemporal", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVA
 	"with r_surfaceBuffer: accumulate GTAO over the last frames, which steadies it and averages more sample directions" );
 
 static const float SURFACE_HISTORY_FRAMES = 8.0f;
-// log2 of the pixels between a sample and its centre that one level-1 texel
-// may span less 1: a sample reads texels an eleventh of its distance wide.
+// A sample reads level floor( log2( its distance in pixels ) - this ): texels a
+// sixth to an eleventh of the distance wide. Twice as wide darkens silhouettes
+// more than GTAO over full-size depth does.
 static const float SURFACE_LEVEL_BIAS = 2.5f;
 
 /*
@@ -533,8 +534,11 @@ const char *R_SurfaceBuffer_HistoryDecline( const viewDef_t *viewDef ) {
 
 bool R_SurfaceBuffer_BeginHistory( const viewDef_t *viewDef, int frame, int generation, occlusionBlock_t &block ) {
 	const surfaceCameraHistory_t &history = surfaceCameras[R_SurfaceBuffer_Slot( viewDef )];
-	// Sixteen patterns per frame, an eighth of a pattern on per frame.
-	block.frameInfo[0] = static_cast<float>( frame & 7 ) * 0.125f;
+	// The filter averages the sixteen patterns of one frame. A golden fraction
+	// of all sixteen per frame gives each texel slices far apart over the
+	// frames it keeps.
+	const float turn = static_cast<float>( frame & 7 ) * 0.61803399f;
+	block.frameInfo[0] = 16.0f * ( turn - idMath::Floor( turn ) );
 	block.frameInfo[1] = 0.0f;
 	if ( !history.valid || history.frame != frame - 1 || history.generation != generation
 			|| history.world != viewDef->renderWorld || history.cutGeneration != viewDef->temporalHistoryGeneration

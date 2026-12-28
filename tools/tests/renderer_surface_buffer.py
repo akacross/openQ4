@@ -28,7 +28,6 @@ import argparse
 import hashlib
 import json
 import re
-import shutil
 import statistics
 import subprocess
 import sys
@@ -83,6 +82,8 @@ QUALITY_CASES = [
     ('surface-ultra-own', method(2, ULTRA, ON, {'r_surfaceBufferMerge': '0'}), False),
     ('surface-reference', method(3, ULTRA, ON), False),
     ('surface-quality-temporal', method(2, QUALITY, ON, {'r_gtaoTemporal': '1'}), False),
+    ('surface-quality-temporal-next', method(2, QUALITY, ON, {'r_gtaoTemporal': '1'}), False),
+    ('surface-quality-temporal-step', method(2, QUALITY, ON, {'r_gtaoTemporal': '1'}), True),
     ('gtao-quality-moved', method(2, QUALITY), True),
     ('surface-quality-moved', method(2, QUALITY, ON), True),
     ('reference-moved', method(3, ULTRA), True),
@@ -94,6 +95,10 @@ QUALITY_CASES = [
     *[(f'debug-{view}', method(2, ULTRA, ON, LIT, {'r_surfaceBufferDebug': str(view)}), False) for view in range(1, 12)],
     ('gtao-quality-again', method(2, QUALITY), False),
 ]
+
+# Frames between the settings and the capture where the default would hide what
+# it shows: the same history a few frames on, and right after a camera step.
+SETTLE = {'surface-quality-temporal-next': 2, 'surface-quality-temporal-step': 1}
 
 # (capture, console commands before it)
 SURFACE = method(2, QUALITY, ON, LIT, {'r_gtaoTemporal': '1'})
@@ -140,10 +145,7 @@ def launch(args: argparse.Namespace, runtime: Path, backend: str, pose_name: str
     save = args.output_dir / label
     if save.exists():
         raise SystemExit(f'refusing to reuse {save}')
-    if args.overlay:
-        shutil.copytree(args.overlay, save / 'baseoq4')
-    else:
-        (save / 'baseoq4').mkdir(parents=True)
+    (save / 'baseoq4').mkdir(parents=True)
     (save / 'baseoq4/config.spec').write_text('')
     cvars = {**ao.BASE, 'r_renderApi': backend, 'fs_game': 'baseoq4', 'fs_savepath': str(save), 'fs_devpath': str(save),
              'r_vkValidation': '1' if backend == 'vulkan' and not args.no_validation else '0', 'r_ignoreGLErrors': '0',
@@ -190,7 +192,7 @@ def captures(cases, pose, settle: int) -> list[str]:
     for name, settings, shifted in cases:
         target = moved(pose) if shifted else pose
         body += ['setviewpos ' + ' '.join(map(str, target))] if target else []
-        body += [*assign(settings), f'wait {settle}', f'echo {marker(name)}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
+        body += [*assign(settings), f'wait {SETTLE.get(name, settle)}', f'echo {marker(name)}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
     return body
 
 
@@ -262,6 +264,13 @@ def run_quality(args, backend: str, pose_name: str) -> dict:
     for name, reference in change.items():
         expected = images[f'{reference}-moved'] - images[reference]
         metrics[f'{name} crawl'] = round(float(np.abs(images[f'{name}-moved'] - images[name] - expected)[covered].mean()), 3)
+    metrics['temporal, frame to frame'] = round(float(np.abs(
+        images['surface-quality-temporal-next'] - images['surface-quality-temporal'])[covered].mean()), 3)
+    # History that outlived its surface would show right after the step.
+    for name in ('surface-quality-moved', 'surface-quality-temporal-step', 'surface-quality-temporal-moved'):
+        metrics[f'{name} vs its reference'] = round(float(np.abs(images[name] - images['surface-reference-moved'])[covered].mean()), 3)
+    if metrics['surface-quality-temporal-step vs its reference'] > metrics['surface-quality-temporal-moved vs its reference'] + 0.5:
+        failures.append('a camera step leaves history of other surfaces behind')
     metrics['coveredPixels'], metrics['bandPixels'] = int(covered.sum()), int(band.sum())
     for tier in ('quality', 'ultra'):
         new, old = (metrics[f'{name}-{tier} vs surface reference'] for name in ('surface', 'gtao'))
@@ -345,7 +354,6 @@ def main() -> int:
     parser.add_argument('--render-thread', default='0', help='r_vkRenderThread')
     parser.add_argument('--no-validation', action='store_true')
     parser.add_argument('--set', action='append', default=[], metavar='CVAR=VALUE')
-    parser.add_argument('--overlay', type=Path, help='loose files for the save path, such as glprogs being worked on')
     parser.add_argument('--size', default='2560x1440', help='window of the cost case')
     parser.add_argument('--rounds', type=int, default=2, help='passes over the cost settings')
     parser.add_argument('--timeout', type=int, default=600)
