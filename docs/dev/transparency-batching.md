@@ -43,7 +43,7 @@ under the save path.
    and visited front to back. Every stream keeps one bit per tile for "full" and
    a bit-sliced counter per tile, so a whole row of tiles is updated with a few
    integer operations. A primitive whose tiles are all full is rejected before
-   its edges are computed.
+   its edges are computed, except while the cap fades.
 5. **Emit.** Only survivors are written, straight into frame memory.
 
 Tile coverage, the separating-axis test and corner evaluation have scalar,
@@ -69,13 +69,22 @@ GPU class, with the expected CPU cost.
 - `canDrop == false` proves that capping would change nothing. Such a frame is
   always skipped.
 
-Capped and uncapped pictures differ, so neither change happens at once. Capping
-starts with a layer limit that no tile reaches, which is the uncapped picture,
-and sheds `1 + extra / 16` of the farthest layers per frame until it reaches
-`r_transparencyMaxLayers`. It stops the same way in reverse. Every frame in
-between is an ordinary capped picture with a higher limit. While the limit is
-raised, dense smoke does not hide the emissive layers behind it, because it
-would hide some that the configured limit shows.
+Capped and uncapped pictures differ, so a view that is on screen never changes
+from one to the other at once. For `CAP_FADE_STEPS` (64) frames the primitives
+that the cap drops are still drawn, weaker from frame to frame. The farthest go
+first, in proportion to the pixels they fill. Smoke hides what is behind it, so
+the nearest dropped smoke makes most of the difference and gets half of the
+time. What the cap keeps is the same in every frame of the fade, the last frame
+is the ordinary capped picture, and capping stops the same way in reverse. The
+strength scales vertex alpha or colour, whichever the material's blend needs. A
+stage that ignores vertex colour cannot fade: its primitives leave one by one,
+each when its strength passes one half.
+
+A view with no earlier frame, for example after a map load, starts capped.
+
+Batching has steps of its own. It draws whole groups in depth order, and a group
+that merges or splits changes the order of overlapping smoke and fire. That
+happens in any moving scene, and a fade can trigger it too.
 
 The second eye and the subviews of a frame follow its first main view.
 
@@ -86,4 +95,10 @@ The second eye and the subviews of a frame follow its first main view.
 - `openq4-transparency-batch-benchmark [--iterations N] [capture.tbq ...]` times
   every stage and vector level on synthetic sets and on captures.
 - `tools/tests/renderer_transparency_batch.py` runs the live checks. See its
-  `--help` for the cases.
+  `--help` for the cases. `off` and `parity` compare whole captures with those
+  of another build, and `fade` compares every frame of a fade with the
+  frame-to-frame change of the same scene in motion.
+
+A quad twisted into a bow tie can lie outside its own edges in every tile.
+Capping then treats it as off screen, so such a quad disappears while capping
+runs.
