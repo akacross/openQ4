@@ -43,6 +43,15 @@ A gap of any width between two occluders has open edges along it, so there is no
 resolution at which a gap can be missed. The box is grown by one unit plus 0.3%
 of its distance before the test.
 
+**Where an occluder is drawn.** An area is drawn only inside its scissor
+rectangle: the portals it was seen through, cut down to the outline of its
+bounds, or nothing at all when it is too small for `r_lod_entities_percent`. The
+outline is rounded in a way that can leave out the last row or column of the
+area's own pixels, so the picture without culling has hairline gaps at the seam
+between two areas. `R_EntityDrawnScissor` gives the stage the same rectangle, and
+`TriangleDrawnWithin` holds every occluding triangle to it: one with a pixel
+outside does not count as drawn, and what shows through the gap stays.
+
 **What is asked.** Entities, bounded lights and the static surfaces of the world.
 An object found visible is asked again after 1, 2, 4 up to 16 frames and a few
 more that differ per object; a hidden one is asked every frame. Each view asks
@@ -122,8 +131,9 @@ includes OpenGL ES and the OpenGL 2.1 path on macOS.
 
 ## Tests
 
-- `openq4-occlusion-culling-core-test`: meshes, folds, gaps, cones, random
-  scenes against ray casts, threads, the schedule and the governor.
+- `openq4-occlusion-culling-core-test`: meshes, folds, gaps, scissor
+  rectangles, cones, random scenes against ray casts, threads, the schedule and
+  the governor.
 - `openq4-gpu-driven-visibility-test`: the pyramid and its queries against every
   pixel they stand for, frustum planes and the two phases.
 - `tools/tests/renderer_occlusion_culling.py`: live runs of the staged game. Its

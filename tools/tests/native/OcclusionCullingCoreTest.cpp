@@ -40,7 +40,7 @@ struct vec_t {
 	float	v[ 3 ];
 };
 
-const auto g_allDrawn = []( int ) { return true; };
+const auto g_allDrawn = []( int, const float ( & )[ 3 ][ 3 ] ) { return true; };
 
 // The tests look along +x with +y to the left and +z up.
 OcclusionView_t LookAlongX( float x = 0.0f, float y = 0.0f, float z = 0.0f ) {
@@ -210,7 +210,7 @@ void TestOneWall( void ) {
 	}
 
 	OcclusionScratch_t scratch;
-	Require( !Hidden( mesh, LookAlongX(), MakeBox( 200.0f, 0.0f, 0.0f, 10.0f ), []( int ) { return false; }, scratch ),
+	Require( !Hidden( mesh, LookAlongX(), MakeBox( 200.0f, 0.0f, 0.0f, 10.0f ), []( int, const float ( & )[ 3 ][ 3 ] ) { return false; }, scratch ),
 		"a wall that is not drawn hides nothing" );
 
 	// Seen from behind, the wall is not there.
@@ -295,6 +295,83 @@ void TestFolds( void ) {
 	AddWall( block, 200.0f, -400.0f, 400.0f, -400.0f, 400.0f );
 	block.Finish();
 	Require( Hidden( block, LookAlongX(), MakeBox( 300.0f, 90.0f, 0.0f, 20.0f ) ), "the wall behind it hides the rest" );
+	g_passed++;
+}
+
+void TestScissor( void ) {
+	g_case = "scissor";
+	// A view of 960 by 720 pixels along +x whose edges have the tangents of Window( 1, 1, 0.75, 0.75 ).
+	static constexpr float WIDTH = 960.0f, HEIGHT = 720.0f;
+	static const float rows[ 3 ][ 3 ] = { { 0.0f, -1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f / 0.75f }, { 1.0f, 0.0f, 0.0f } };
+	const OcclusionPixels_t whole = { 0, 0, 959, 719 };
+
+	// Two walls that share an edge, seen on the line of pixel 624.6. The one on
+	// the left is drawn in a rectangle that ends before that pixel or behind it.
+	const float edge = -100.0f * ( 624.6f / 480.0f - 1.0f );
+	OccluderMesh_t mesh;
+	AddWall( mesh, 100.0f, edge, 300.0f, -200.0f, 200.0f, 1 );
+	AddWall( mesh, 100.0f, -300.0f, edge, -200.0f, 200.0f, 0 );
+	mesh.Finish();
+	OcclusionScratch_t scratch;
+	const OcclusionBox_t behind = MakeBox( 200.0f, edge * 2.0f, 0.0f, 10.0f );
+	const auto hidden = [&]( int x2, int y1, int y2 ) {
+		const OcclusionPixels_t left = { 0, y1, x2, y2 };
+		return Hidden( mesh, LookAlongX(), behind, [&]( int surface, const float ( &rel )[ 3 ][ 3 ] ) {
+			return TriangleDrawnWithin( rows, WIDTH, HEIGHT, rel, whole, surface == 1 ? left : whole ); }, scratch );
+	};
+	Require( hidden( 624, 0, 719 ), "a rectangle that holds the wall is as good as the whole view" );
+	Require( !hidden( 623, 0, 719 ), "a column that the rectangle leaves out shows what is behind" );
+	Require( !hidden( 624, 1, 719 ) && !hidden( 624, 0, 718 ), "and so does a row" );
+
+	random_t rng = { 99u };
+	int accepted = 0, rejected = 0;
+	for ( int i = 0; i < 20000; i++ ) {
+		float rel[ 3 ][ 3 ];
+		int touched[ 4 ] = { 1 << 20, 1 << 20, -( 1 << 20 ), -( 1 << 20 ) };
+		for ( auto &v : rel ) {
+			v[ 0 ] = rng.Range( i % 8 == 0 ? -50.0f : 20.0f, 400.0f );
+			v[ 1 ] = rng.Range( -200.0f, 200.0f );
+			v[ 2 ] = rng.Range( -200.0f, 200.0f );
+		}
+		const float corner[ 4 ] = { rng.Range( 0.0f, 959.0f ), rng.Range( 0.0f, 719.0f ), rng.Range( 0.0f, 959.0f ), rng.Range( 0.0f, 719.0f ) };
+		const float cut[ 4 ] = { rng.Range( 0.0f, 480.0f ), rng.Range( 0.0f, 360.0f ), rng.Range( 480.0f, 959.0f ), rng.Range( 360.0f, 719.0f ) };
+		const OcclusionPixels_t wanted = { static_cast<int>( (std::min)( corner[ 0 ], corner[ 2 ] ) ), static_cast<int>( (std::min)( corner[ 1 ], corner[ 3 ] ) ),
+			static_cast<int>( (std::max)( corner[ 0 ], corner[ 2 ] ) ), static_cast<int>( (std::max)( corner[ 1 ], corner[ 3 ] ) ) };
+		const OcclusionPixels_t drawn = { static_cast<int>( cut[ 0 ] ), static_cast<int>( cut[ 1 ] ), static_cast<int>( cut[ 2 ] ), static_cast<int>( cut[ 3 ] ) };
+		const bool within = TriangleDrawnWithin( rows, WIDTH, HEIGHT, rel, wanted, drawn );
+		for ( int k = 0; k < 40; k++ ) {
+			// corners first, then points inside
+			float a = k < 3 ? ( k == 0 ? 1.0f : 0.0f ) : rng.Range( 0.0f, 1.0f );
+			float b = k < 3 ? ( k == 1 ? 1.0f : 0.0f ) : rng.Range( 0.0f, 1.0f );
+			if ( a + b > 1.0f ) {
+				a = 1.0f - a;
+				b = 1.0f - b;
+			}
+			float p[ 3 ];
+			for ( int c = 0; c < 3; c++ ) {
+				p[ c ] = rel[ 0 ][ c ] * a + rel[ 1 ][ c ] * b + rel[ 2 ][ c ] * ( 1.0f - a - b );
+			}
+			if ( p[ 0 ] < 0.1f ) {
+				continue;
+			}
+			const int x = static_cast<int>( std::floor( ( -p[ 1 ] / p[ 0 ] + 1.0f ) * 480.0f ) );
+			const int y = static_cast<int>( std::floor( ( p[ 2 ] / p[ 0 ] / 0.75f + 1.0f ) * 360.0f ) );
+			touched[ 0 ] = (std::min)( touched[ 0 ], x );
+			touched[ 1 ] = (std::min)( touched[ 1 ], y );
+			touched[ 2 ] = (std::max)( touched[ 2 ], x );
+			touched[ 3 ] = (std::max)( touched[ 3 ], y );
+			if ( x >= wanted.x1 && x <= wanted.x2 && y >= wanted.y1 && y <= wanted.y2 ) {
+				Require( !within || ( x >= drawn.x1 && x <= drawn.x2 && y >= drawn.y1 && y <= drawn.y2 ), "a pixel outside the rectangle was called drawn" );
+			}
+		}
+		accepted += within ? 1 : 0;
+		rejected += within ? 0 : 1;
+		if ( (std::min)( rel[ 0 ][ 0 ], (std::min)( rel[ 1 ][ 0 ], rel[ 2 ][ 0 ] ) ) > 1.0f ) {
+			const OcclusionPixels_t roomy = { touched[ 0 ] - 1, touched[ 1 ] - 1, touched[ 2 ] + 1, touched[ 3 ] + 1 };
+			Require( TriangleDrawnWithin( rows, WIDTH, HEIGHT, rel, wanted, roomy ), "a rectangle around the triangle was refused" );
+		}
+	}
+	Require( accepted > 1000 && rejected > 1000, "both answers are reached" );
 	g_passed++;
 }
 
@@ -494,7 +571,8 @@ void TestAgainstRays( int scenes ) {
 		scene_t scene;
 		BuildScene( rng, scene );
 		const int undrawn = rng.Range( 0.0f, 1.0f ) < 0.3f ? static_cast<int>( rng.Range( 1.0f, 60.0f ) ) : -1;
-		const auto drawn = [undrawn]( int surface ) { return surface != undrawn; };
+		const auto traced = [undrawn]( int surface ) { return surface != undrawn; };
+		const auto drawn = [traced]( int surface, const float ( & )[ 3 ][ 3 ] ) { return traced( surface ); };
 		for ( int q = 0; q < 40; q++ ) {
 			const float eye[ 3 ] = { rng.Range( -80.0f, 60.0f ), rng.Range( -80.0f, 80.0f ), rng.Range( -60.0f, 60.0f ) };
 			const OcclusionView_t view = LookAlongX( eye[ 0 ], eye[ 1 ], eye[ 2 ] );
@@ -540,7 +618,7 @@ void TestAgainstRays( int scenes ) {
 				if ( enter > leave ) {
 					continue;	// rounding took the ray past a corner
 				}
-				const double hit = TraceFront( scene.reference, view.eye, dir, view.nearDepth, drawn );
+				const double hit = TraceFront( scene.reference, view.eye, dir, view.nearDepth, traced );
 				rays = hit <= enter + 1.0e-3;
 			}
 			Require( !hidden || rays, "a box called hidden is seen" );
@@ -669,11 +747,12 @@ int main( int argc, char **argv ) {
 	TestOneWall();
 	TestGaps();
 	TestFolds();
+	TestScissor();
 	TestCone();
 	TestAgainstRays( scenes );
 	TestThreads();
 	TestSchedule();
 	TestGovernor();
-	std::printf( "OcclusionCullingCoreTest: %d/9 passed\n", g_passed );
-	return g_passed == 9 ? 0 : 1;
+	std::printf( "OcclusionCullingCoreTest: %d/10 passed\n", g_passed );
+	return g_passed == 10 ? 0 : 1;
 }

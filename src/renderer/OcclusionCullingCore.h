@@ -908,12 +908,57 @@ static inline bool TriangleInFront( const OcclusionView_t &view, const Occlusion
 	return nearer && pastNear;
 }
 
+// Pixels from one corner to the other, both included.
+struct OcclusionPixels_t {
+	int		x1, y1, x2, y2;
+};
+
+/*
+====================
+TriangleDrawnWithin
+
+A scissor rectangle can end short of the geometry it is made for. True when no
+pixel of the wanted ones that the triangle may touch lies outside the drawn
+ones. rows are x, y and w of the view projection for directions from the eye.
+====================
+*/
+static inline bool TriangleDrawnWithin( const float rows[ 3 ][ 3 ], float width, float height, const float rel[ 3 ][ 3 ],
+		const OcclusionPixels_t &wanted, const OcclusionPixels_t &drawn ) {
+	const auto within = [&wanted, &drawn]( float x1, float y1, float x2, float y2 ) {
+		// what the raster grid and rounding can move an edge by
+		static constexpr float SLACK = 0.125f;
+		const float left = (std::max)( floorf( x1 - SLACK ), static_cast<float>( wanted.x1 ) );
+		const float right = (std::min)( floorf( x2 + SLACK ), static_cast<float>( wanted.x2 ) );
+		const float low = (std::max)( floorf( y1 - SLACK ), static_cast<float>( wanted.y1 ) );
+		const float high = (std::min)( floorf( y2 + SLACK ), static_cast<float>( wanted.y2 ) );
+		return left > right || low > high
+			|| ( left >= static_cast<float>( drawn.x1 ) && right <= static_cast<float>( drawn.x2 )
+				&& low >= static_cast<float>( drawn.y1 ) && high <= static_cast<float>( drawn.y2 ) );
+	};
+	float mins[ 2 ] = { 1.0e30f, 1.0e30f };
+	float maxs[ 2 ] = { -1.0e30f, -1.0e30f };
+	for ( int i = 0; i < 3; i++ ) {
+		const float w = Dot3( rows[ 2 ], rel[ i ] );
+		if ( !( w > 1.0f ) ) {
+			// it reaches past the eye, so it can touch any pixel
+			return within( -1.0e6f, -1.0e6f, 1.0e6f, 1.0e6f );
+		}
+		const float at[ 2 ] = { ( Dot3( rows[ 0 ], rel[ i ] ) / w + 1.0f ) * 0.5f * width, ( Dot3( rows[ 1 ], rel[ i ] ) / w + 1.0f ) * 0.5f * height };
+		for ( int k = 0; k < 2; k++ ) {
+			mins[ k ] = (std::min)( mins[ k ], at[ k ] );
+			maxs[ k ] = (std::max)( maxs[ k ], at[ k ] );
+		}
+	}
+	return within( mins[ 0 ], mins[ 1 ], maxs[ 0 ], maxs[ 1 ] );
+}
+
 /*
 ====================
 FloodHides
 
-Tries to prove from one triangle that the mesh hides the box. isDrawn( surface )
-tells whether the triangles of a surface are drawn over the whole cone.
+Tries to prove from one triangle that the mesh hides the box. isDrawn( surface,
+rel ) tells whether a triangle of a surface, given relative to the eye, is drawn
+wherever the cone meets it.
 ====================
 */
 template<class drawnFn_t>
@@ -937,7 +982,6 @@ static inline occlusionFloodResult_t FloodHides( const OccluderMesh_t &mesh, con
 
 	int sheets = 0;
 	int num = 1;
-	int lastSurface = -1;
 	for ( int done = 0; done < num; done++ ) {
 		const entry_t &e = scratch.entries[ done ];
 		const OccluderTri_t &tri = mesh.Tri( e.tri );
@@ -951,11 +995,8 @@ static inline occlusionFloodResult_t FloodHides( const OccluderMesh_t &mesh, con
 		const bool edgeOn = !hasArea || fabsf( eyeDist ) < size * 0.004f;
 		const bool front = hasArea && eyeDist < 0.0f;
 		if ( front || edgeOn ) {
-			if ( tri.surface != lastSurface ) {
-				if ( !isDrawn( tri.surface ) ) {
-					return OCC_FLOOD_NOT_DRAWN;
-				}
-				lastSurface = tri.surface;
+			if ( !isDrawn( tri.surface, e.rel ) ) {
+				return OCC_FLOOD_NOT_DRAWN;
 			}
 			if ( !TriangleInFront( view, box, cone, tri, e.rel, eyeDist, front ) ) {
 				return OCC_FLOOD_NOT_IN_FRONT;

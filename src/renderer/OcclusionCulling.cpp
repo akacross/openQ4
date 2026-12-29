@@ -41,6 +41,7 @@ static constexpr int OCC_LANE_BATCH = 16;			// questions that a job takes at a t
 static constexpr int OCC_INLINE_ASKS = 64;			// fewer than these are not worth waking a worker
 static constexpr int OCC_AUTO_SEARCHES = 32;		// searches for a new occluder in one view in auto mode
 static constexpr int OCC_FORCE_SEARCHES = 256;
+static constexpr uint64_t OCC_RECT_UNKNOWN = ~0ull;
 
 // What an unseen object costs the frame, in microseconds. The governor weighs
 // it against the stage's own measured time. Fitted to frame times of stock maps
@@ -125,6 +126,9 @@ struct occWorld_t {
 	// Twice the stamp of the view in which the material of a surface was last
 	// looked at, plus one if it occludes there.
 	std::unique_ptr<std::atomic<uint32_t>[]> occludes;
+	// The rectangle in which each area is drawn in this view, OCC_RECT_UNKNOWN
+	// until a question comes to it.
+	std::unique_ptr<std::atomic<uint64_t>[]> areaRects;
 	OcclusionGovernor_t			governor;
 	uint32_t					viewStamp = 0;
 	int							slotFrame = -1;
@@ -287,6 +291,7 @@ static void R_Occ_BuildWorld( const idRenderWorldLocal *world ) {
 	}
 	w.mesh.Finish();
 	w.occludes = std::make_unique<std::atomic<uint32_t>[]>( w.surfaces.size() );
+	w.areaRects = std::make_unique<std::atomic<uint64_t>[]>( w.areas.size() );
 	w.buildMsec = R_Occ_MicrosSince( start ) * 0.001f;
 	common->DPrintf( "occlusion: %d occluder triangles, %d areas, %.1f KB, %.1f ms\n", w.mesh.NumTris(),
 		static_cast<int>( w.areas.size() ), w.mesh.MemoryUsed() / 1024.0f, w.buildMsec );
@@ -322,8 +327,12 @@ struct occQuery_t {
 	idScreenRect		rect;				// where the object may be drawn
 	idScreenRect		covered;			// pixels of rect that the cone reaches
 	const OcclusionCone_t *cone;
+	mutable int			surfaceChecked;
+	mutable bool		surfaceDrawn;
 	mutable int			areaChecked;
-	mutable bool		areaCovers;
+	mutable bool		areaDrawn;			// at least in part
+	mutable bool		areaCovers;			// all of covered
+	mutable OcclusionPixels_t areaPixels;
 
 	void	Begin( const viewDef_t *viewDef ) {
 		float vp[ 16 ];
@@ -357,7 +366,10 @@ struct occQuery_t {
 
 	void	SetCone( const OcclusionCone_t &c ) {
 		cone = &c;
+		surfaceChecked = -1;
+		surfaceDrawn = false;
 		areaChecked = -1;
+		areaDrawn = false;
 		areaCovers = false;
 		covered = rect;
 		float mins[ 2 ] = { 1.0e30f, 1.0e30f };
@@ -379,8 +391,49 @@ struct occQuery_t {
 		covered.y2 = Min( rect.y2, static_cast<short>( idMath::ClampFloat( -32000.0f, 32000.0f, ( maxs[ 1 ] + 1.0f ) * 0.5f * height + 1.0f ) ) );
 	}
 
-	// An area is drawn only inside the portals it was seen through.
-	bool	operator()( int surface ) const {
+	// An area is drawn inside the portals it was seen through, cut down to the
+	// outline of its bounds. That outline is rounded, and may leave out the last
+	// row or column of the area's own pixels.
+	idScreenRect	AreaRect( int area ) const {
+		const occWorld_t &w = g_occWorld;
+		idScreenRect rect;
+		uint64_t bits = w.areaRects[ area ].load( std::memory_order_relaxed );
+		if ( bits == OCC_RECT_UNKNOWN ) {
+			const idRenderEntityLocal *def = w.areas[ area ].def;
+			rect.Clear();
+			if ( def->viewCount == tr.viewCount && def->viewEntity != NULL
+					&& def->parms.customShader == NULL && def->parms.customSkin == NULL
+					&& def->parms.suppressSurfaceMask == 0 ) {
+				rect = R_EntityDrawnScissor( def->viewEntity );
+			}
+			const short corners[ 4 ] = { rect.x1, rect.y1, rect.x2, rect.y2 };
+			memcpy( &bits, corners, sizeof( bits ) );
+			w.areaRects[ area ].store( bits, std::memory_order_relaxed );
+			return rect;
+		}
+		short corners[ 4 ];
+		memcpy( corners, &bits, sizeof( bits ) );
+		rect.x1 = corners[ 0 ];
+		rect.y1 = corners[ 1 ];
+		rect.x2 = corners[ 2 ];
+		rect.y2 = corners[ 3 ];
+		return rect;
+	}
+
+	bool	operator()( int surface, const float rel[ 3 ][ 3 ] ) const {
+		if ( surface != surfaceChecked ) {
+			surfaceChecked = surface;
+			surfaceDrawn = SurfaceDrawn( surface );
+		}
+		if ( !surfaceDrawn || areaCovers ) {
+			return surfaceDrawn;
+		}
+		const OcclusionPixels_t wanted = { covered.x1, covered.y1, covered.x2, covered.y2 };
+		return TriangleDrawnWithin( rows, width, height, rel, wanted, areaPixels );
+	}
+
+	// Whether the surface occludes and its area is drawn at all.
+	bool	SurfaceDrawn( int surface ) const {
 		const occWorld_t &w = g_occWorld;
 		const occSurface_t &s = w.surfaces[ surface ];
 		uint32_t occludes = w.occludes[ surface ].load( std::memory_order_relaxed );
@@ -393,16 +446,12 @@ struct occQuery_t {
 		}
 		if ( s.area != areaChecked ) {
 			areaChecked = s.area;
-			const idRenderEntityLocal *def = w.areas[ s.area ].def;
-			areaCovers = false;
-			if ( def->viewCount == tr.viewCount && def->viewEntity != NULL
-					&& def->parms.customShader == NULL && def->parms.customSkin == NULL
-					&& def->parms.suppressSurfaceMask == 0 ) {
-				const idScreenRect &r = def->viewEntity->scissorRect;
-				areaCovers = r.x1 <= covered.x1 && r.x2 >= covered.x2 && r.y1 <= covered.y1 && r.y2 >= covered.y2;
-			}
+			const idScreenRect r = AreaRect( s.area );
+			areaDrawn = !r.IsEmpty();
+			areaCovers = areaDrawn && r.x1 <= covered.x1 && r.x2 >= covered.x2 && r.y1 <= covered.y1 && r.y2 >= covered.y2;
+			areaPixels = { r.x1, r.y1, r.x2, r.y2 };
 		}
-		return areaCovers;
+		return areaDrawn;
 	}
 };
 
@@ -808,6 +857,9 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 	}
 	for ( OcclusionScratch_t &scratch : w.scratch ) {
 		scratch.trisVisited = 0;
+	}
+	for ( size_t i = 0; i < w.areas.size(); i++ ) {
+		w.areaRects[ i ].store( OCC_RECT_UNKNOWN, std::memory_order_relaxed );
 	}
 
 	occQuery_t query;

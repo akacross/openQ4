@@ -5201,6 +5201,37 @@ void R_AddThroughWorldOutlines( void ) {
 	}
 }
 
+// The share of the screen that a rectangle covers, for the detail of entities.
+static float R_ScissorCoverage( const idScreenRect &rect, const int viewW, const int viewH ) {
+	if ( rect.IsEmpty() || viewW <= 0 || viewH <= 0 ) {
+		return 0.0f;
+	}
+	const float sizeY = static_cast<float>( rect.y2 - rect.y1 );
+	const float sizeX = static_cast<float>( rect.x2 - rect.x1 );
+	return 0.5f * ( sizeY / static_cast<float>( viewH ) + sizeX / static_cast<float>( viewW ) );
+}
+
+/*
+===================
+R_EntityDrawnScissor
+
+The rectangle in which R_AddModelSurfaces is going to draw the entity, empty if
+it is not going to. For the time between the portal flood and that pass.
+===================
+*/
+idScreenRect R_EntityDrawnScissor( viewEntity_t *vEntity ) {
+	idScreenRect rect = vEntity->scissorRect;
+	if ( r_useEntityScissors.GetBool() && !R_ShouldDisableEntityCullingForLevelshot() && !rect.IsEmpty() ) {
+		rect.Intersect( R_CalcEntityScissorRectangle( vEntity ) );
+	}
+	const int viewW = tr.viewDef->viewport.x2 - tr.viewDef->viewport.x1 + 1;
+	const int viewH = tr.viewDef->viewport.y2 - tr.viewDef->viewport.y1 + 1;
+	if ( r_lod_entities.GetBool() && R_ScissorCoverage( rect, viewW, viewH ) < r_lod_entities_percent.GetFloat() ) {
+		rect.Clear();
+	}
+	return rect;
+}
+
 /*
 ===================
 R_FinishEntityScissor
@@ -5211,13 +5242,7 @@ when it draws nothing itself: what remains then is its shadow.
 */
 static void R_FinishEntityScissor( viewEntity_t *vEntity, const int viewW, const int viewH, const bool lodEntities,
 		const float lodEntitiesPercent ) {
-	if ( vEntity->scissorRect.IsEmpty() || viewW <= 0 || viewH <= 0 ) {
-		vEntity->screenCoverage = 0.0f;
-	} else {
-		const float sizeY = static_cast<float>( vEntity->scissorRect.y2 - vEntity->scissorRect.y1 );
-		const float sizeX = static_cast<float>( vEntity->scissorRect.x2 - vEntity->scissorRect.x1 );
-		vEntity->screenCoverage = 0.5f * ( sizeY / static_cast<float>( viewH ) + sizeX / static_cast<float>( viewW ) );
-	}
+	vEntity->screenCoverage = R_ScissorCoverage( vEntity->scissorRect, viewW, viewH );
 	if ( lodEntities && vEntity->screenCoverage < lodEntitiesPercent ) {
 		vEntity->scissorRect.Clear();
 	}

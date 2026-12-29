@@ -1898,6 +1898,8 @@ void R_ShadowMapAssignAtlasTiles( viewDef_t *viewDef );
 bool R_ShadowMapViewHasRoom( const viewDef_t *viewDef );
 // whether this light is certain to draw its prelight volume if a surface in the view receives it
 bool R_LightDrawsPrelightVolume( viewLight_t *vLight );
+// the rectangle in which R_AddModelSurfaces is going to draw the entity
+idScreenRect R_EntityDrawnScissor( viewEntity_t *vEntity );
 // whether no light can be held to stencil shadows by this entity
 bool R_ShadowMapReceiverIsPlain( idRenderEntityLocal *def );
 // backend-published: shadow-map resources were successfully prepared this video generation (draw_arb2.cpp)
