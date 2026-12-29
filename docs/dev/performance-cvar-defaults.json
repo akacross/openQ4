@@ -4,6 +4,11 @@
  "released_through": "2026-12-25",
  "pending": [
   {
+   "name": "r_parallelFrontEndStages",
+   "old": "2",
+   "new": "3"
+  },
+  {
    "name": "r_rendererModernClassicShapes",
    "old": "127",
    "new": "1023"
@@ -451,7 +456,7 @@
   "r_parallaxShadows": "0",
   "r_parallelFrontEnd": "1",
   "r_parallelFrontEndMinCost": "600",
-  "r_parallelFrontEndStages": "2",
+  "r_parallelFrontEndStages": "3",
   "r_parallelFrontEndVerify": "0",
   "r_pbrAnalyticEnvironment": "0",
   "r_pbrDebug": "0",

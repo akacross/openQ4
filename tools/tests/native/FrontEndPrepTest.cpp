@@ -4,12 +4,15 @@
 //      against a plain per-triangle reference.
 //   3. A view's light interactions prepared on idJobSystem workers into per-worker
 //      frame slabs and committed in order, frame after frame, against one thread.
+//   4. Vertex streams laid out in one reserved block (src/renderer/FrameStreamLayout.h),
+//      written by the workers that make the vertices and handed over in order.
 // With --bench it prints what waking workers costs on this machine and what the
 // kernels cost per index.
 
 #include "src/framework/ParallelBatchPlan.h"
 #include "src/framework/ParallelJobSystem.h"
 #include "src/renderer/FrameMemoryArena.h"
+#include "src/renderer/FrameStreamLayout.h"
 #include "src/renderer/InteractionPrepCore.h"
 
 #include <algorithm>
@@ -481,6 +484,178 @@ void TestParallelInteractions() {
 }
 
 // -------------------------------------------------------------------------
+// streams written by workers into one block
+
+void TestStreamLayout() {
+	int used = 0;
+	TEST_REQUIRE( openq4::FrameStream_Place( used, 0, 100 ) == -1 && used == 0 );
+	TEST_REQUIRE( openq4::FrameStream_Place( used, -5, 100 ) == -1 && used == 0 );
+	TEST_REQUIRE( openq4::FrameStream_Place( used, 5, 100 ) == 0 && used == 5 );
+	TEST_REQUIRE( openq4::FrameStream_Place( used, 85, 100 ) == -1 && used == 5 );
+	TEST_REQUIRE( openq4::FrameStream_Place( used, 84, 100 ) == 16 && used == 100 );
+	TEST_REQUIRE( openq4::FrameStream_Place( used, 1, 100 ) == -1 && used == 100 );
+	// close to the largest offset nothing wraps around
+	used = 0x7ffffff1;
+	TEST_REQUIRE( openq4::FrameStream_Place( used, 16, 0x7fffffff ) == -1 && used == 0x7ffffff1 );
+	used = 0;
+	TEST_REQUIRE( openq4::FrameStream_Place( used, 0x7fffffff, 0x7fffffff ) == 0 && used == 0x7fffffff );
+
+	Random random( 41 );
+	for ( int round = 0; round < 500; ++round ) {
+		const int limit = 1 + random.Below( 20000 );
+		int end = 0;
+		used = 0;
+		for ( int i = 0; i < 60; ++i ) {
+			const int before = used;
+			const int bytes = random.Below( 900 ) - 20;
+			const int offset = openq4::FrameStream_Place( used, bytes, limit );
+			if ( offset < 0 ) {
+				TEST_REQUIRE( used == before );
+				TEST_REQUIRE( bytes <= 0 || ( before + 15 ) / 16 * 16 + bytes > limit );
+				continue;
+			}
+			TEST_REQUIRE( offset % openq4::FRAME_STREAM_ALIGNMENT == 0 && offset >= end && offset < end + 16 );
+			end = offset + bytes;
+			TEST_REQUIRE( used == end && end <= limit );
+		}
+	}
+}
+
+struct SkinnedMesh {
+	int seed;
+	int numVerts;
+	std::vector<float> positions;	// written by the worker that has the mesh
+	bool wantsPositions;
+	bool wantsPairs;
+	int positionOffset;				// into the block, -1 = left to the main thread
+	int pairOffset;
+};
+
+void WritePositions( const SkinnedMesh &mesh, float *out ) {
+	std::memcpy( out, mesh.positions.data(), mesh.positions.size() * sizeof( float ) );
+}
+
+// the shape of a shadow stream: every vertex once with w 1 and once with w 0
+void WritePairs( const SkinnedMesh &mesh, float *out ) {
+	for ( int v = 0; v < mesh.numVerts; ++v ) {
+		for ( int side = 0; side < 2; ++side ) {
+			for ( int axis = 0; axis < 3; ++axis ) {
+				*out++ = mesh.positions[static_cast<size_t>( v * 3 + axis )];
+			}
+			*out++ = side == 0 ? 1.0f : 0.0f;
+		}
+	}
+}
+
+struct SkinWave {
+	std::vector<SkinnedMesh> *meshes;
+	const openq4::parallelBatch_t *batches;
+	unsigned char *block;			// NULL = nothing was reserved
+};
+
+void SkinMesh( SkinnedMesh &mesh, unsigned char *block ) {
+	Random random( static_cast<std::uint32_t>( mesh.seed ) );
+	for ( float &value : mesh.positions ) {
+		value = random.Signed();
+	}
+	if ( block != nullptr && mesh.positionOffset >= 0 ) {
+		WritePositions( mesh, reinterpret_cast<float *>( block + mesh.positionOffset ) );
+	}
+	if ( block != nullptr && mesh.pairOffset >= 0 ) {
+		WritePairs( mesh, reinterpret_cast<float *>( block + mesh.pairOffset ) );
+	}
+}
+
+void SkinJob( const idFrameJobContext &ctx ) {
+	const SkinWave *wave = static_cast<const SkinWave *>( ctx.data );
+	for ( int b = ctx.rangeStart; b < ctx.rangeEnd; ++b ) {
+		for ( int i = wave->batches[b].first; i < wave->batches[b].first + wave->batches[b].count; ++i ) {
+			SkinMesh( ( *wave->meshes )[static_cast<size_t>( i )], wave->block );
+		}
+	}
+}
+
+void AddBytes( std::uint64_t &hash, const void *data, size_t bytes ) {
+	const unsigned char *p = static_cast<const unsigned char *>( data );
+	for ( size_t i = 0; i < bytes; ++i ) {
+		hash = ( hash ^ p[i] ) * 1099511628211ULL;
+	}
+}
+
+// What a frame draws from: the stream in the block, or one the main thread
+// makes where there is none.
+std::uint64_t CommitStreams( const std::vector<SkinnedMesh> &meshes, const unsigned char *block ) {
+	std::uint64_t hash = 14695981039346656037ULL;
+	std::vector<float> own;
+	for ( const SkinnedMesh &mesh : meshes ) {
+		if ( mesh.wantsPositions ) {
+			own.resize( mesh.positions.size() );
+			const void *stream = own.data();
+			if ( block != nullptr && mesh.positionOffset >= 0 ) {
+				stream = block + mesh.positionOffset;
+			} else {
+				WritePositions( mesh, own.data() );
+			}
+			AddBytes( hash, stream, own.size() * sizeof( float ) );
+		}
+		if ( mesh.wantsPairs ) {
+			own.resize( static_cast<size_t>( mesh.numVerts ) * 8 );
+			const void *stream = own.data();
+			if ( block != nullptr && mesh.pairOffset >= 0 ) {
+				stream = block + mesh.pairOffset;
+			} else {
+				WritePairs( mesh, own.data() );
+			}
+			AddBytes( hash, stream, own.size() * sizeof( float ) );
+		}
+	}
+	return hash;
+}
+
+void TestParallelStreams() {
+	idJobSystem jobs;
+	StartJobs( jobs );
+	const int workers = static_cast<int>( jobs.GetWorkerThreadCountForLane( idJobLane::FOREGROUND ) );
+	Random random( 3 );
+	int overflowed = 0;
+
+	for ( int frame = 0; frame < 80; ++frame ) {
+		std::vector<SkinnedMesh> meshes( static_cast<size_t>( 2 + random.Below( 120 ) ) );
+		const int limit = random.Below( 4 ) == 0 ? 4000 : 0x100000;
+		int used = 0;
+		for ( SkinnedMesh &mesh : meshes ) {
+			mesh.seed = static_cast<int>( random.Next() >> 1 );
+			mesh.numVerts = 1 + random.Below( 90 );
+			mesh.positions.assign( static_cast<size_t>( mesh.numVerts ) * 3, 0.0f );
+			mesh.wantsPositions = random.Below( 3 ) != 0;
+			mesh.wantsPairs = random.Below( 3 ) != 0;
+			mesh.positionOffset = mesh.wantsPositions
+				? openq4::FrameStream_Place( used, mesh.numVerts * 3 * static_cast<int>( sizeof( float ) ), limit ) : -1;
+			mesh.pairOffset = mesh.wantsPairs
+				? openq4::FrameStream_Place( used, mesh.numVerts * 8 * static_cast<int>( sizeof( float ) ), limit ) : -1;
+			overflowed += ( mesh.wantsPairs && mesh.pairOffset < 0 ) ? 1 : 0;
+		}
+		std::vector<SkinnedMesh> serial = meshes;
+		for ( SkinnedMesh &mesh : serial ) {
+			SkinMesh( mesh, nullptr );
+		}
+
+		// exactly as large as was reserved, for the address sanitizer
+		std::vector<unsigned char> block( static_cast<size_t>( used ) );
+		unsigned char *memory = ( used > 0 && random.Below( 8 ) != 0 ) ? block.data() : nullptr;
+		openq4::parallelBatch_t batches[96];
+		const int numBatches = openq4::ParallelBatch_Plan( static_cast<int>( meshes.size() ),
+			[&]( int i ) { return meshes[static_cast<size_t>( i )].numVerts; }, 1 + random.Below( 300 ),
+			openq4::ParallelBatch_MaxForWorkers( workers, 96 ), batches );
+		SkinWave wave = { &meshes, batches, memory };
+		jobs.ParallelForFrame( numBatches, SkinJob, &wave, 1, idJobLane::FOREGROUND );
+		TEST_REQUIRE( CommitStreams( meshes, memory ) == CommitStreams( serial, nullptr ) );
+	}
+	TEST_REQUIRE( overflowed > 0 );
+	jobs.Shutdown( idJobShutdownMode::DRAIN );
+}
+
+// -------------------------------------------------------------------------
 
 double Microseconds( std::chrono::steady_clock::duration elapsed ) {
 	return std::chrono::duration<double, std::micro>( elapsed ).count();
@@ -546,6 +721,8 @@ int main( int argc, char **argv ) {
 	TestBatchPlan();
 	TestKernels();
 	TestParallelInteractions();
+	TestStreamLayout();
+	TestParallelStreams();
 	std::printf( "FrontEndPrepTest passed\n" );
 	return 0;
 }

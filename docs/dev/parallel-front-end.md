@@ -11,8 +11,8 @@ small effects) and how the result is checked.
 ## Rules
 
 - The serial walk over a view's entities is the only code that decides, links,
-  counts, allocates zone memory or touches the vertex cache. Workers only
-  compute geometry.
+  counts, allocates zone memory or hands out vertex cache memory. Workers only
+  compute geometry, and write it where they were told to.
 - A worker writes to its own frame slab (`idScopedFrameAllocWorker`,
   `src/renderer/FrameMemoryArena.h`). The slabs are emptied with the rest of the
   frame memory, so nothing built by a worker outlives its frame; what must live
@@ -34,37 +34,81 @@ On the measured machine (a Core i7-13700H) a wave costs its caller about 45
 microseconds before it does anything, and the work itself takes the workers two
 to four times as long as the main thread: they are often efficiency cores, and
 the vertices they read were last touched by the main thread. What they write has
-to come back the same way, because the walk uploads or links it. Skinning the
-38,000 vertices of 64 monsters (0.3 milliseconds) in a wave made the front end 40
-to 50 microseconds slower; the 153,000 vertices of the same monsters at
-`r_md5Subdivision 1` made it 190 to 230 faster.
+to come back the same way if the walk reads it again. So a wave pays when a
+worker does everything there is to do with a piece of data and leaves the main
+thread little to read. Skinning 64 monsters in a wave and nothing else made the
+front end 40 to 50 microseconds slower. With the face planes, the vertex streams
+and the stencil volumes done on the workers as well, the same crowd on
+`airdefense1` takes 2.6 instead of 3.8 milliseconds on OpenGL and 3.0 instead of
+4.3 on Vulkan (means of 1,500 and 1,000 pairs of neighbouring frames), and its
+99th percentile falls by 21 and 43 percent. The back end gets the streams from
+other cores too; with it the whole frame is 0.9 and 1.2 milliseconds shorter.
 
 `R_FrontEndWave_Run` and `R_FrontEndPrep_Run` hold every wave of the front end
 to `r_parallelFrontEndMinCost`, by estimates in nanoseconds that were measured on
 the stock maps. The waves of a whole view (portal culling, the scissors of its
 entities, the preparation of its lights) are far below the limit there: culling
 all of a large view to its portals takes 10 to 35 microseconds. With the default
-limit the stock scenes run the serial front end, at its speed, and a wave starts
-where a view skins more than about 75,000 vertices.
+limit scenes with a dozen monsters (`combat_airdefense1`, `hub2`, Horde) run the
+serial front end; deciding that takes 3 to 9 microseconds. A limit of 300 let the
+interactions of `combat_airdefense1` be shared, 0.4 milliseconds of work, and
+gained nothing.
 
 Portal culling decides before it collects its pairs, by what the views before
 needed, because collecting them costs more than culling a small view.
 
+## Animated models
+
+`R_PrewarmDynamicMD5ModelsParallel` skins the animated models of a view in one
+wave, before the walk asks for them: those the view draws, and those it does not
+draw but whose shadows reach into it (`R_EntityWantsUndrawnModel`). In a crowd
+two of three skinned surfaces belong to the second kind, which only needs
+positions.
+
+The worker that skins a surface still has its vertices in its cache, so it also
+does everything else the walk would do with them (`R_PlanSkinnedSurface`):
+
+- the face planes, where a light will select triangles or cast a volume by them;
+- the ambient vertex stream of a drawn surface;
+- the shadow vertex stream of a surface that casts a stencil volume.
+
+The streams go straight into the frame's temporary memory of the vertex cache.
+The main thread adds up what the wave needs (`FrameStreamLayout.h`), reserves it
+in one piece (`idVertexCache::OpenFrameTempBlock`), and afterwards turns each
+part into an ordinary cache block, in serial order (`FrameTempInBlock`). The
+piece is a range of the persistently mapped upload buffer, a range mapped with
+`glMapBufferRange` for the length of the wave where buffers are not mapped
+persistently, or a part of the Vulkan back end's client-side arena, which its
+upload rings are filled from. Where none of these can be written directly, where
+the frame's memory has no room for the whole wave, or where the render thread may
+still draw an earlier frame (`r_vkRenderThread` 2 while frames overlap), the
+wave runs without streams and the walk fills the cache as it always did.
+
+Shadow vertices of an animated pose live in temporary memory in the serial front
+end as well. They used to take a static buffer each, several hundred a frame in a
+crowd. `srfTriangles_t::tempShadowCacheFrame` marks such a block, as
+`tempAmbientCacheFrame` does for ambient vertices; a surface that is drawn again
+in a later frame without a new pose gets a lasting block.
+
+What the walk will want is a guess, and a wrong one costs time and nothing else.
+The hard part is stencil volumes: while shadow maps are on, the walk settles late
+and light by light which lights still need volumes. A light therefore remembers
+the last frame in which something that moves had a volume built for it
+(`idRenderLightLocal::castVolumesFrame`), and the waves go by that.
+
 ## Light interactions
 
-This stage is off by default (`r_parallelFrontEndStages 2`). Its results are
-exact and every part of it is tested, but it does not pay on any measured scene:
-in an arena with 64 monsters the triangle selection of all interactions is 0.17
-of the 3 milliseconds that the walk takes, and reading prepared results from
-another core costs the walk most of that again. The walk spends its time
-creating surfaces and filling the vertex cache, which stay on the main thread.
-
-With the stage on, a wave over the view's entities runs before the walk. The worker that has an
+A wave over the view's entities runs before the walk. The worker that has an
 entity goes over the interactions the walk will visit and computes what each of
 them will need (`R_PrepareEntityInteractions`): the view test and scissor of its
 shadow frustum, the light triangles of its surfaces, and the stencil volumes of
 its shadow casters. The same wave evaluates the registers of the entity's
 ambient materials, which otherwise have a wave of their own.
+
+It pays because of the volumes. Selecting triangles for light alone is a small
+part of the walk, and reading the prepared lists from another core costs most of
+it again, so a scene without volumes stays below the limit and serial. In the
+crowd scene the walk builds some 400 volumes a frame, a third of its time.
 
 The main thread does not look at an interaction to decide whether the wave is
 worth it. The walk adds up, for each entity, an estimate of the work its
@@ -84,7 +128,7 @@ Not prepared, and computed by the walk as before:
 - models whose geometry is not settled when the wave starts (an entity callback
   or an animated model that has not been instantiated yet);
 - static, exactly clipped shadow volumes (models over 3000 units), overlays and
-  volumes of a light that may draw shadow maps in this view;
+  volumes of moving things for a light that built none in the last two frames;
 - packed MD5R geometry.
 
 Shared inputs that are created on first use, such as the face planes of a static
@@ -130,9 +174,9 @@ on the costs, never on timing.
 | Name | Default | Meaning |
 | --- | --- | --- |
 | `r_parallelFrontEnd` | 1 | every parallel stage of the front end |
-| `r_parallelFrontEndStages` | 2 | 1 = light interactions, 2 = deforms and decals (the numbers add up) |
+| `r_parallelFrontEndStages` | 3 | 1 = light interactions, 2 = deforms and decals (the numbers add up) |
 | `r_parallelFrontEndMinCost` | 600 | estimated microseconds of a wave below which the main thread runs it alone; 0 = always share |
-| `r_parallelFrontEndVerify` | 0 | the main thread computes every used light-interaction result again and compares |
+| `r_parallelFrontEndVerify` | 0 | the main thread computes every used light-interaction result again and compares; under Vulkan also every vertex stream a worker wrote (mapped GL memory cannot be read back) |
 | `bse_parallelMinCost` | 300 | the same limit for effect geometry; at 160 a wave neither gained nor lost |
 | `r_showFrontEndDigest` | 0 | prints hashes of each view's draw lists and counters; 2 = also one line for every surface |
 | `r_stableViewOrder` | 0 | groups a view's entities by model name instead of model address, so two processes draw in the same order |
@@ -142,12 +186,16 @@ and items run, the results used, the waves kept serial, the results checked and
 found different, the estimated, worker and wall time, and how many batches the
 Vulkan render thread took (`onRenderThread`). With
 `r_parallelFrontEndVerify` it also prints what the main thread needed for the
-same results (`serialUs`), which is what the estimates should be near.
+same results (`serialUs`), which is what the estimates should be near. The line
+`skinning` counts the skinning waves, the surfaces they skinned, those of them of
+models that only cast shadows, the vertex streams used, their bytes, and the
+waves whose streams found no room (`refused`).
 
 ## Checking it
 
 `openq4-front-end-prep` tests the batch planner and the interaction loops
-against plain reference versions, and runs them from many threads. It is part of
+against plain reference versions, and runs them from many threads. It also lays
+out streams of a wave and has many threads write them side by side. It is part of
 the ThreadSanitizer lane. `--bench` prints what a wave and the loops cost on the
 machine at hand.
 
@@ -164,7 +212,9 @@ machine at hand.
 - `--mode perf` times the front end against another build.
 - `--mode pair` switches between two settings on alternate frames of one run and
   reports the difference between neighbouring frames, which survives the noise
-  of a busy machine much better than two separate runs do.
+  of a busy machine much better than two separate runs do. It prints how far the
+  answer moves from one run to the next. The console buffer holds about 1,000
+  frames of it (`--frames`).
 
 An AddressSanitizer build also reports any use of slab memory that does not
 belong to an allocation of the current frame.

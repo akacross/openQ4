@@ -227,19 +227,22 @@ covers both collision and tactical navigation generation.
 
 ## Parallel renderer front end with measured limits (REN-31), 29 December 2026
 
+- **Large fights cost the processor less.** Worker threads now fill the vertex data of
+  animated monsters and build their stencil shadows (`r_parallelFrontEndStages`, default
+  `3`). With 64 monsters on `airdefense1` the renderer's front end takes about a third
+  less time on OpenGL and Vulkan, its slowest frames included. Smaller scenes run as
+  before. Players need to do nothing.
 - **Small effects no longer wake worker threads that cost more than they save.**
   The parallel front end (`r_parallelFrontEnd`, default `1`) starts only where a
   scene has enough work: 600 µs by estimate (`r_parallelFrontEndMinCost`), 300 µs
   for effects (`bse_parallelMinCost`). Players need to do nothing.
 - Light interactions, deforms, decals and small effects can now be prepared on
   worker threads too. The picture is the same with and without them on OpenGL and
-  Vulkan. The light-interaction stage is off by default, because it was slower or
-  equal wherever it was measured.
+  Vulkan.
 - With the Vulkan render thread in mode 2, front-end work that this thread picked
   up could use memory of the wrong frame. That is fixed.
-- Stock scenes run at the speed of the serial front end. The gains on `airdefense1`
-  in the section below came from single runs, and paired timing does not confirm
-  them. How it works: [parallel front end](parallel-front-end.md).
+- The gains on `airdefense1` in the section below came from single runs of an older
+  build, and paired timing does not confirm them. How it works: [parallel front end](parallel-front-end.md).
 
 ## Phase 1 parallel renderer front-end, SIMD/jobified animation & BSE emission, and Vulkan render-thread hardening (REN-31, CORE-15, REN-07), 26 December 2026
 

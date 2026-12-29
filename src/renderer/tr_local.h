@@ -2639,6 +2639,8 @@ bool R_CreateLightingCache( const idRenderEntityLocal *ent, const idRenderLightL
 void R_TouchVertexCache( struct vertCache_s *cache );
 void R_CreatePrivateShadowCache( srfTriangles_t *tri );
 void R_CreateVertexProgramShadowCache( srfTriangles_t *tri );
+// Forgets shadow vertices that were in the temporary memory of an earlier frame.
+void R_DropExpiredShadowCache( srfTriangles_t *tri );
 
 /*
 ============================================================

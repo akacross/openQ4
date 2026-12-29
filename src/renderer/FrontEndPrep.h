@@ -88,6 +88,22 @@ void R_FrontEndPrep_Shutdown( void );
 // and the wave itself. Run returns false, having run nothing, when they are not.
 bool R_FrontEndWave_WorthSharing( int64 nanoseconds );
 bool R_FrontEndWave_Run( const char *name, int numItems, int64 nanoseconds, jobFrameFunction_t func, void *data );
+// The wave for items of unlike cost, in batches of similar cost.
+bool R_FrontEndWave_RunCosts( const char *name, const int *costs, int numItems, jobFrameFunction_t func, void *data );
+
+// Animated models are skinned in such a wave, by R_AddModelSurfaces.
+// rendererFrontEndPrepStatus prints what became of them.
+typedef struct {
+	int		waves;				// 0 = the main thread skinned these
+	int		items;				// surfaces
+	int		undrawn;			// of them, of entities that only cast shadows into the view
+	int		used;				// vertex streams written along with the skinning
+	int		bytes;
+	int		refused;			// reservations the frame's memory had no room for
+	int		verified;
+	int		mismatched;
+} frontEndSkinning_t;
+void R_FrontEndPrep_CountSkinning( const frontEndSkinning_t &counts );
 
 /*
 ===============================================================================
@@ -108,10 +124,16 @@ void R_FinishViewInteractions( void );
 void R_PrepareEntityInteractions( const viewEntity_t *vEntity, int workerSlot );
 void R_FreeInteractionPrepMemory( void );
 
-// Whether an interaction the view can reach will want the face planes of a
-// surface of this entity drawn with shader.
-bool R_EntityHasViewInteractions( const idRenderEntityLocal *def );
-bool R_SurfaceWantsInteractionFacePlanes( const idRenderEntityLocal *def, const idMaterial *shader );
+// What the lights of the view will want of an entity's animated model: anything
+// at all, and stencil volumes. The second is what the last frames show, as the
+// walk settles late which lights draw shadow maps.
+void R_EntityInteractionNeeds( const idRenderEntityLocal *def, bool &lit, bool &volumes );
+// Whether they will want the face planes of a surface drawn with shader.
+bool R_SurfaceWantsInteractionFacePlanes( const idRenderEntityLocal *def, const idMaterial *shader, bool drawn, bool volumes );
+// An entity in the view that is not drawn itself: whether an interaction is
+// certain to ask for its model, and whether that is for a shadow alone.
+bool R_EntityWantsUndrawnModel( const idRenderEntityLocal *def );
+bool R_ViewEntityOnlyCastsShadows( const viewEntity_t *vEntity );
 
 // An infinite shadow volume cast from the vertices of its own surface.
 typedef struct {
