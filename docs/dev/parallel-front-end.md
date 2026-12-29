@@ -203,10 +203,16 @@ machine at hand.
 
 - `--mode toggle` draws a stopped scene serially, in parallel and serially
   again, with every interaction made anew. The captures, the draw lists and the
-  counters must be the same. Making the interactions anew takes the decals off
-  the world, so `--case decals` leaves that out.
+  counters must be the same. Two moments are captured. A monster that stands still
+  is drawn from lasting streams that the main thread made; only the frame that
+  poses it draws the streams of the skinning worker, so a wrong stream shows there
+  and nowhere else. The stages are forced on; with `--shipped` the default limit
+  decides, as it does for players, which also draws views whose shadow casters
+  were tested and then left to the serial walk. Making the interactions anew takes
+  the decals off the world, so `--case decals` leaves that out.
 - `--mode jobs` plays the same fixed-step game with `jobs_enable` 0 and 1 and
-  compares the draw lists and captures at stopped moments.
+  compares the draw lists at stopped moments, and captures of the frame that poses
+  the monsters.
 - `--mode horde` runs a client in a Horde game with every result checked.
 - `--mode soak` goes through several maps, `vid_restart`s and window sizes.
 - `--mode perf` times the front end against another build.
