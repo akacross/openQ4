@@ -237,6 +237,12 @@ CASES = {
            'r_lightGridIntensity':'2' if suffix=='-double' else '0' if suffix=='-zero' else '1',
            'r_lightGridMaxContribution':'0', 'r_lightGridIrradianceGamma':'1'}
        for suffix in ('-clear','','-double','-zero','-off','-restored')},
+    # REN-23: baked light looked up along the bump normal, then along the bent
+    # normal of GTAO over the surface buffer.
+    **{f'lightgrid-surface{suffix}': {**SSAO_SETTINGS, 'r_ssaoMethod': '2', 'r_surfaceBuffer': '1',
+           'r_gtaoBentNormals': '1' if suffix else '0', 'r_pbrIBL': '0', 'r_useLightGrid': '1',
+           'r_lightGridIntensity': '1', 'r_lightGridMaxContribution': '0', 'r_lightGridIrradianceGamma': '1'}
+       for suffix in ('', '-bent')},
     'production-no-scissor': {'r_rendererModernLightingParity':'0','r_useScissor':'0'},
     'production-no-scissor-native': {'r_rendererModernLightingParity':'0','r_useScissor':'0','r_pbrMaterials':'0','r_rendererReflectionProbes':'0'},
     'ownership': {'r_pbrDebug': '7'},
@@ -1417,7 +1423,10 @@ def compare_surface_bent_captures(results: list[dict]) -> None:
         row['failures'].append('the bent normal controls are missing captures')
         return
     owner, on, bent = (images[name] for name in names[:3])
-    owned = [i for i in range(0, len(owner), 3) if owner[i:i + 3] == bytes((0, 255, 0))]
+    # The display mapping can tint the green marker: opaque native PBR is the
+    # bright green, and translucent native PBR a darker one.
+    owned = [i for i in range(0, len(owner), 3)
+             if owner[i + 1] >= 200 and owner[i + 1] > 4 * owner[i] and owner[i + 1] > 4 * owner[i + 2]]
     classic = [i for i in range(0, len(owner), 3)
                if not (owner[i + 1] >= 48 and owner[i + 1] > 2 * owner[i] and owner[i + 1] > 2 * owner[i + 2])]
     moved = sum(1 for i in owned if any(abs(bent[c] - on[c]) > 1 for c in range(i, i + 3)))
@@ -1425,10 +1434,28 @@ def compare_surface_bent_captures(results: list[dict]) -> None:
     direct_changed = sum(1 for a, b in zip(images['surface-direct-on'], images['surface-direct-bent']) if a != b)
     row['bentNormals'] = {'nativePixels': len(owned), 'nativeChanged': moved,
                           'classicChanged': classic_changed, 'directChanged': direct_changed}
+    if len(owned) < 4096:
+        row['failures'].append('the bent normal scene shows too few native PBR pixels')
     if moved < 64:
         row['failures'].append(f'bent normals changed only {moved} native PBR pixels')
     if classic_changed or direct_changed:
         row['failures'].append(f'bent normals changed {classic_changed} classic pixels and {direct_changed} directly lit values')
+
+
+def compare_surface_grid_captures(results: list[dict]) -> None:
+    """Bent normals (REN-23) also turn the baked light grid's lookup, where something occludes."""
+    by_case = {r['case']: r for r in results}
+    if 'lightgrid-surface' not in by_case or 'lightgrid-surface-bent' not in by_case:
+        return
+    row = by_case['lightgrid-surface-bent']
+    flat, bent = (capture_rgb(Path(by_case[name]['screenshot'])) for name in ('lightgrid-surface', 'lightgrid-surface-bent'))
+    if flat is None or bent is None:
+        row['failures'].append('the baked light controls are missing captures')
+        return
+    differences = [max(abs(flat[c] - bent[c]) for c in range(i, i + 3)) for i in range(0, len(flat), 3)]
+    row['bentLightGrid'] = {'changed': sum(1 for d in differences if d > 1), 'largest': max(differences)}
+    if row['bentLightGrid']['changed'] < 64:
+        row['failures'].append(f"bent normals changed only {row['bentLightGrid']['changed']} pixels of baked light")
 
 
 def compare_ssao_half_resolution(by_case: dict, unoccluded: bytes, prefix: str = 'ssao') -> None:
@@ -2890,6 +2917,7 @@ def main() -> int:
     compare_ssao_captures(results, 'gtao')
     compare_ssao_captures(results, 'surface')
     compare_surface_bent_captures(results)
+    compare_surface_grid_captures(results)
     compare_transparency_captures(results)
     compare_post_captures(results)
     compare_msaa_captures(results)
