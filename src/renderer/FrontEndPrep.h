@@ -156,12 +156,21 @@ bool R_DeformCanBuildParallel( const drawSurf_t *drawSurf );
 void R_BuildDeformGeo( const drawSurf_t *drawSurf, deformGeo_t &geo );
 void R_PublishDeformGeo( drawSurf_t *drawSurf, const deformGeo_t &geo );
 
-// Between Begin and End, R_AddDrawSurf and the decals leave the geometry
-// of the surfaces they add pending here. End completes it; Abandon drops it when
-// an error has left the walk.
-void R_PendingSurfaces_Begin( void );
-void R_PendingSurfaces_End( void );
-void R_PendingSurfaces_Abandon( void );
+// While one of these exists, R_AddDrawSurf and the decals leave the geometry of
+// the surfaces they add pending. Finish completes it and ends that; the
+// destructor drops what an error has left. The walk of a view that is drawn from
+// inside another one's, by a GUI on a surface, only sees its own surfaces.
+class idPendingSurfaceScope {
+public:
+							idPendingSurfaceScope( void );
+							~idPendingSurfaceScope( void );
+							idPendingSurfaceScope( const idPendingSurfaceScope & ) = delete;
+	idPendingSurfaceScope &	operator=( const idPendingSurfaceScope & ) = delete;
+	void					Finish( void );
+private:
+	int						first;
+	bool					outerActive;
+};
 bool R_PendingSurfaces_Active( void );
 void R_PendingSurfaces_AddDeform( drawSurf_t *drawSurf );
 void R_PendingSurfaces_AddDecal( drawSurf_t *drawSurf, class idRenderModelDecal *decal, struct decalDrawPayload_s *payload );

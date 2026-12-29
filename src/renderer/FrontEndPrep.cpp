@@ -58,6 +58,7 @@ typedef struct {
 
 static frontEndPrepStats_t frontEndPrepStats[FRONTEND_PREP_STAGE_COUNT];
 static std::atomic<int64> frontEndPrepBusy[FRONTEND_PREP_STAGE_COUNT];
+static std::atomic<int64> frontEndPrepOnRenderThread[FRONTEND_PREP_STAGE_COUNT];	// batches
 
 uint64 R_FrontEndPrep_Nanoseconds( void ) {
 	return static_cast<uint64>( std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -91,6 +92,9 @@ static void R_FrontEndPrep_BatchJob( const idFrameJobContext &ctx ) {
 		}
 	}
 	frontEndPrepBusy[wave->stage].fetch_add( static_cast<int64>( R_FrontEndPrep_Nanoseconds() - start ), std::memory_order_relaxed );
+	if ( R_RenderThread_OnRenderThread() ) {
+		frontEndPrepOnRenderThread[wave->stage].fetch_add( ctx.rangeEnd - ctx.rangeStart, std::memory_order_relaxed );
+	}
 }
 
 /*
@@ -211,19 +215,21 @@ void R_FrontEndPrepStatus_f( const idCmdArgs &args ) {
 	for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
 		const frontEndPrepStats_t &stats = frontEndPrepStats[i];
 		common->Printf( "frontEndPrep %s: waves=%lld batches=%lld items=%lld used=%lld keptSerial=%lld verified=%lld mismatched=%lld "
-			"estimatedUs=%lld busyUs=%lld wallUs=%lld serialUs=%lld\n",
+			"estimatedUs=%lld busyUs=%lld wallUs=%lld serialUs=%lld onRenderThread=%lld\n",
 			frontEndPrepStageNames[i],
 			static_cast<long long>( stats.waves ), static_cast<long long>( stats.batches ),
 			static_cast<long long>( stats.items ), static_cast<long long>( stats.used ),
 			static_cast<long long>( stats.keptSerial ), static_cast<long long>( stats.verified ),
 			static_cast<long long>( stats.mismatched ), static_cast<long long>( stats.estimated / 1000 ),
 			static_cast<long long>( frontEndPrepBusy[i].load( std::memory_order_relaxed ) / 1000 ),
-			static_cast<long long>( stats.wall / 1000 ), static_cast<long long>( stats.serial / 1000 ) );
+			static_cast<long long>( stats.wall / 1000 ), static_cast<long long>( stats.serial / 1000 ),
+			static_cast<long long>( frontEndPrepOnRenderThread[i].load( std::memory_order_relaxed ) ) );
 	}
 	if ( args.Argc() > 1 && idStr::Icmp( args.Argv( 1 ), "reset" ) == 0 ) {
 		memset( frontEndPrepStats, 0, sizeof( frontEndPrepStats ) );
 		for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
 			frontEndPrepBusy[i].store( 0, std::memory_order_relaxed );
+			frontEndPrepOnRenderThread[i].store( 0, std::memory_order_relaxed );
 		}
 	}
 }
@@ -244,22 +250,19 @@ typedef struct {
 	deformGeo_t				deform;
 } pendingSurface_t;
 
-static idList<pendingSurface_t>	pendingSurfaces;
-static idList<int>				pendingCosts;
+static idList<pendingSurface_t>	pendingSurfaces( 64 );
+static idList<int>				pendingCosts( 64 );
 static bool						pendingSurfacesActive = false;
 
-void R_PendingSurfaces_Begin( void ) {
-	pendingSurfaces.SetGranularity( 64 );
-	pendingSurfaces.SetNum( 0, false );
-	pendingCosts.SetGranularity( 64 );
-	pendingCosts.SetNum( 0, false );
+idPendingSurfaceScope::idPendingSurfaceScope( void )
+	: first( pendingSurfaces.Num() ), outerActive( pendingSurfacesActive ) {
 	pendingSurfacesActive = true;
 }
 
-void R_PendingSurfaces_Abandon( void ) {
-	pendingSurfacesActive = false;
-	pendingSurfaces.SetNum( 0, false );
-	pendingCosts.SetNum( 0, false );
+idPendingSurfaceScope::~idPendingSurfaceScope( void ) {
+	pendingSurfaces.SetNum( first, false );
+	pendingCosts.SetNum( first, false );
+	pendingSurfacesActive = outerActive;
 }
 
 bool R_PendingSurfaces_Active( void ) {
@@ -315,18 +318,18 @@ static void R_RemoveDrawSurf( const drawSurf_t *drawSurf ) {
 
 /*
 ===============
-R_PendingSurfaces_End
+idPendingSurfaceScope::Finish
 ===============
 */
-void R_PendingSurfaces_End( void ) {
+void idPendingSurfaceScope::Finish( void ) {
 	pendingSurfacesActive = false;
-	const int numPending = pendingSurfaces.Num();
-	if ( numPending == 0 ) {
+	const int numPending = pendingSurfaces.Num() - first;
+	if ( numPending <= 0 ) {
 		return;
 	}
 
-	const bool built = R_FrontEndPrep_Run( FRONTEND_PREP_SURFACES, pendingCosts.Ptr(), numPending,
-		R_PendingSurfaces_Build, pendingSurfaces.Ptr() );
+	const bool built = R_FrontEndPrep_Run( FRONTEND_PREP_SURFACES, pendingCosts.Ptr() + first, numPending,
+		R_PendingSurfaces_Build, pendingSurfaces.Ptr() + first );
 	if ( built ) {
 		R_FlushParallelTangentIndexCount();
 		R_FrontEndPrep_CountUsed( FRONTEND_PREP_SURFACES, numPending );
@@ -335,7 +338,7 @@ void R_PendingSurfaces_End( void ) {
 	// In the order the surfaces were added, which is the order the vertex
 	// cache would have seen them in.
 	for ( int i = 0; i < numPending; ++i ) {
-		pendingSurface_t &pending = pendingSurfaces[i];
+		pendingSurface_t &pending = pendingSurfaces[first + i];
 		drawSurf_t *drawSurf = pending.drawSurf;
 
 		if ( pending.decal != NULL ) {
@@ -360,8 +363,6 @@ void R_PendingSurfaces_End( void ) {
 			drawSurf->previousPositionCache = R_TemporalPresentation_PreviousPositionCache( drawSurf );
 		}
 	}
-	pendingSurfaces.SetNum( 0, false );
-	pendingCosts.SetNum( 0, false );
 }
 
 /*
@@ -548,7 +549,6 @@ R_FrontEndPrep_Shutdown
 ===============
 */
 void R_FrontEndPrep_Shutdown( void ) {
-	R_PendingSurfaces_Abandon();
 	pendingSurfaces.Clear();
 	pendingCosts.Clear();
 	R_FreeInteractionPrepMemory();

@@ -5718,8 +5718,9 @@ void R_AddModelSurfaces( void ) {
 	const bool prepareInteractions = R_FrontEndPrep_WorthSharing( FRONTEND_PREP_INTERACTIONS, interactionWork );
 	const bool preEvaluateShaders = parallelFrontEnd && numViewEntities >= 2 && r_useRedundantStateFiltering.GetBool()
 		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( static_cast<int64>( numViewEntities ) * ENTITY_SHADERS_SHARE ) );
-	// Interactions are prepared for animated models that are ready.
-	const bool prewarmModels = parallelFrontEnd && numViewEntities >= 2
+	// Interactions are prepared for animated models that are ready. A view that is
+	// drawn from inside another one's walk leaves these lists to that walk.
+	const bool prewarmModels = parallelFrontEnd && numViewEntities >= 2 && tr.guiRecursionLevel == 0
 		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( R_ExpectedSkinningWork( sortedEntities, static_cast<int>( numViewEntities ) ) ) );
 
 	// Pass 1 (REN-31): parallel entity scissor projection & coverage LOD.
@@ -5761,8 +5762,6 @@ void R_AddModelSurfaces( void ) {
 			R_BeginViewInteractions();
 		}
 		~surfaceWalkScope_t() {
-			// an error may have left the walk
-			R_PendingSurfaces_Abandon();
 			R_FinishViewInteractions();
 		}
 	} surfaceWalkScope;
@@ -5810,7 +5809,7 @@ void R_AddModelSurfaces( void ) {
 		}
 	}
 
-	R_PendingSurfaces_Begin();
+	idPendingSurfaceScope pendingSurfaceScope;
 
 	for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
 		viewEntity_t *vEntity = sortedEntities[i];
@@ -5881,7 +5880,7 @@ void R_AddModelSurfaces( void ) {
 		}
 	}
 
-	R_PendingSurfaces_End();
+	pendingSurfaceScope.Finish();
 }
 
 /*

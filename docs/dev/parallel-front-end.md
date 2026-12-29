@@ -16,7 +16,11 @@ small effects) and how the result is checked.
 - A worker writes to its own frame slab (`idScopedFrameAllocWorker`,
   `src/renderer/FrameMemoryArena.h`). The slabs are emptied with the rest of the
   frame memory, so nothing built by a worker outlives its frame; what must live
-  longer is copied by the main thread when it publishes the result.
+  longer is copied by the main thread when it publishes the result. The Vulkan
+  render thread takes jobs of a wave while it waits for its own
+  (`r_vkRenderThread` 2). A set worker slot therefore always means the slabs of
+  the frame being built, also on that thread, which otherwise allocates from the
+  frame it draws.
 - The main thread publishes in the serial order. Draw surface order, vertex
   cache order and every performance counter are the same with and without
   workers.
@@ -101,7 +105,8 @@ with its geometry pending. After the walk, workers build the pending geometry
 publishes it in the order the surfaces were added (`R_PublishDeformGeo`,
 `PublishDrawPayload`). The serial front end runs the same two steps on one
 thread. A decal that turns out to have nothing to draw is taken back out of the
-list.
+list. A view that a GUI draws from inside another view's walk finishes its own
+pending surfaces and leaves the outer ones alone (`idPendingSurfaceScope`).
 
 Deforms that need the main thread report `DEFORM_SERIAL` from the build step and
 are built there.
@@ -134,7 +139,8 @@ on the costs, never on timing.
 
 `rendererFrontEndPrepStatus [reset]` prints, for each stage, the waves, batches
 and items run, the results used, the waves kept serial, the results checked and
-found different, and the estimated, worker and wall time. With
+found different, the estimated, worker and wall time, and how many batches the
+Vulkan render thread took (`onRenderThread`). With
 `r_parallelFrontEndVerify` it also prints what the main thread needed for the
 same results (`serialUs`), which is what the estimates should be near.
 
@@ -149,11 +155,12 @@ machine at hand.
 
 - `--mode toggle` draws a stopped scene serially, in parallel and serially
   again, with every interaction made anew. The captures, the draw lists and the
-  counters must be the same.
+  counters must be the same. Making the interactions anew takes the decals off
+  the world, so `--case decals` leaves that out.
 - `--mode jobs` plays the same fixed-step game with `jobs_enable` 0 and 1 and
   compares the draw lists and captures at stopped moments.
 - `--mode horde` runs a client in a Horde game with every result checked.
-- `--mode soak` goes through several maps and `vid_restart`s.
+- `--mode soak` goes through several maps, `vid_restart`s and window sizes.
 - `--mode perf` times the front end against another build.
 - `--mode pair` switches between two settings on alternate frames of one run and
   reports the difference between neighbouring frames, which survives the noise

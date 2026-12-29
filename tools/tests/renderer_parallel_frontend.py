@@ -7,7 +7,8 @@ writable files under .tmp/, and checks in each mode:
   toggle  One process with game time stopped. The view is drawn serially, with
           every parallel stage forced on (no minimum cost) and serially again,
           and every interaction is made anew for each. The three captures must
-          have one SHA-256, and so must the draw lists (r_showFrontEndDigest).
+          have one SHA-256, and the draw lists and counters of the front end
+          (r_showFrontEndDigest) must agree.
   jobs    Two processes, jobs_enable 0 and jobs_enable 1 with every stage
           forced on, play the same fixed-step game and stop its time at the
           same moments, where every interaction is made anew. The draw lists of
@@ -21,8 +22,9 @@ writable files under .tmp/, and checks in each mode:
   horde   A dedicated Horde server (mp_horde_smoke.py) and one client. Network
           play cannot be stopped, so the client works out every shared result
           again on the main thread and compares it.
-  soak    Several maps and vid_restarts in one process, with the stages forced
-          on and checked, for the lifetime of the workers' frame memory.
+  soak    Several maps, vid_restarts and window sizes in one process, with the
+          stages forced on and checked, for the lifetime of the workers' frame
+          memory.
   perf    Times the front end (UpdateScreen with r_skipBackEnd 1) over a
           turning view of the scene, taking turns between --baseline, this
           build, and this build with the stages off. Run it on a quiet machine.
@@ -48,6 +50,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 
@@ -93,6 +96,18 @@ def subview_screens() -> list[str]:
     return [f"setviewpos {EYE[0]} {EYE[1]} {EYE[2]} {YAW}", *screen_spawns()]
 
 
+def decals() -> list[str]:
+    # Large splats on uneven ground: many triangles, colors that fade with the
+    # slope, and materials of one and two stages.
+    from performance_suite import AD1_ARENA, AD1_ARENA_VIEW, _ring
+    materials = ("wallbullets1", "dsplat11", "blasterscorch", "dsplat7")
+    places = [place for ring in range(3) for place in _ring((AD1_ARENA[0], AD1_ARENA[1] + 260.0, AD1_ARENA[2]), 60.0 + 90.0 * ring, 8, 15.0 * ring)]
+    return ["killMonsters", "killRagdolls", "killMoveables", "wait 10", AD1_ARENA_VIEW,
+            *[f'spawn func_splat name fe_d{i} origin "{x:.0f} {y:.0f} {z + 24:.0f}" rotation "1 0 0 0 -1 0 0 0 -1" splatSize 160 splatDistance 96 '
+              f'splatAngle {1 + i % 6} splatDelay 0 mtr_splat textures/decals/{materials[i % len(materials)]}' for i, (x, y, z) in enumerate(places)],
+            "wait 5", *[f"trigger fe_d{i}" for i in range(len(places))]]
+
+
 # map, console lines that set the scene, frames to let it play, views to look at
 CASES = {
     "airdefense1": ("game/airdefense1", lambda: ["noclip"], 60,
@@ -105,8 +120,10 @@ CASES = {
              ["setviewpos 3568 -5780 -296 0 0 0", "setviewpos 3568 -5780 -296 0 180 0"]),
     "q4dm1": ("mp/q4dm1", lambda: ["noclip"], 60, []),
     "subviews": ("game/airdefense1", subview_screens, 60, []),
+    "decals": ("game/airdefense1", decals, 30, ["setviewpos 9400 -6700 72 20 90 0", "setviewpos 9400 -6640 72 35 40 0"]),
 }
 SUBVIEW_CASE = "subviews"
+DECAL_CASE = "decals"
 
 
 def write_subview_fixtures(game: Path) -> None:
@@ -194,6 +211,11 @@ def digests(text: str) -> list[dict[str, str]]:
     return [fields(line) for line in DIGEST.findall(text)]
 
 
+def drawn(row: dict[str, str]) -> str:
+    # Heap calls are not compared: the job service has its own.
+    return " ".join(f"{key}={value}" for key, value in row.items() if key not in ("alloc", "free"))
+
+
 def last_status(text: str) -> dict[str, dict[str, int]]:
     return {stage: {k: int(v) for k, v in fields(line).items()} for stage, line in STATUS.findall(text)}
 
@@ -235,6 +257,24 @@ def scene_script(options: argparse.Namespace) -> tuple[str, list[str], list[str]
     return map_name, script, views or [""]
 
 
+def regenerate(options: argparse.Namespace) -> list[str]:
+    # Interactions are worked out again after this. It also takes the decals off the
+    # world, which are built for every frame anyway.
+    return [] if options.case == DECAL_CASE else ["regenerateWorld"]
+
+
+def needed_stages(options: argparse.Namespace) -> tuple[str, ...]:
+    if options.case == DECAL_CASE:
+        return ("surfaces",)
+    return ("interactions", "surfaces") if options.need_surfaces else ("interactions",)
+
+
+def check_decals(options: argparse.Namespace, name: str, rows: list[dict[str, str]]) -> list[str]:
+    if options.case == DECAL_CASE and not any(int(row.get("decals", 0)) > 0 for row in rows):
+        return [f"{name}: the scene has no decals"]
+    return []
+
+
 def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
     map_name, script, views = scene_script(options)
     # A shadow map draws a caster that moved within the last quarter second from its
@@ -245,13 +285,12 @@ def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
         script += [view] if view else []
         script += ["wait 5"]
         for label, settings in passes:
-            script += [*settings, "regenerateWorld", "wait 4", "regenerateWorld",
+            script += [*settings, *regenerate(options), "wait 4", *regenerate(options),
                        f"echo FRONTEND_PASS {index} {label}", f"r_showFrontEndDigest {options.digest}", "wait 1", "r_showFrontEndDigest 0",
                        f"screenshot screenshots/fe_{index}_{label}.tga", "wait 2"]
     script += ["rendererFrontEndPrepStatus"]
     game, text, failures = run_client(options, options.binary, f"toggle-{tag(options)}", map_name, script)
-    need = ("interactions", "surfaces") if options.need_surfaces else ("interactions",)
-    status, more = (last_status(text), []) if options.control else check_status("toggle", text, need)
+    status, more = (last_status(text), []) if options.control else check_status("toggle", text, needed_stages(options))
     failures += more
     report: dict = {"control": options.control, "status": status, "views": []}
     for index in range(len(views)):
@@ -265,7 +304,8 @@ def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
         for label, _ in passes:
             section = re.search(rf"FRONTEND_PASS {index} {label}\s*\n(.*?)(?=FRONTEND_PASS|\Z)", text, re.S)
             sections[label] = digests(section.group(1)) if section else []
-        first = {label: [{k: row[k] for k in ("subview", "view", "ambient", "lights", "lit", "shadows")} for row in rows] for label, rows in sections.items()}
+            failures += check_decals(options, f"view {index} {label}", sections[label])
+        first = {label: [drawn(row) for row in rows] for label, rows in sections.items()}
         view = {"captures": hashes, "digest": {label: rows[-1] if rows else None for label, rows in sections.items()}}
         report["views"].append(view)
         if hashes["serial"] != hashes["serial2"]:
@@ -288,17 +328,13 @@ def jobs_script(options: argparse.Namespace, settings: tuple[str, ...]) -> tuple
     for view in views:
         script += [view] if view else []
         for _ in range(options.shots):
-            script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", "regenerateWorld", f"r_showFrontEndDigest {options.digest}", "wait 2",
+            script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", *regenerate(options), f"r_showFrontEndDigest {options.digest}", "wait 2",
                        "r_showFrontEndDigest 0", f"screenshot screenshots/fe_{shots}.tga", "g_stopTime 0"]
             shots += 1
     return map_name, script + ["wait 1", "rendererFrontEndPrepStatus"], shots
 
 
 def mode_jobs(options: argparse.Namespace) -> tuple[dict, list[str]]:
-    # Heap calls are not compared: the job service has its own.
-    def drawn(row: dict[str, str]) -> str:
-        return " ".join(f"{key}={value}" for key, value in row.items() if key not in ("alloc", "free"))
-
     failures: list[str] = []
     status: dict = {}
     seen: dict[int, list[tuple[Path, list[str], list[str]]]] = {0: [], 1: []}
@@ -312,11 +348,12 @@ def mode_jobs(options: argparse.Namespace) -> tuple[dict, list[str]]:
                                       {"jobs_enable": enable, "r_stableViewOrder": 1, **SAME_GAME})
         failures += more
         if enable:
-            status, more = check_status(name, text, ("interactions", "surfaces") if options.need_surfaces else ("interactions",))
+            status, more = check_status(name, text, needed_stages(options))
             failures += more
         captures = [game / f"screenshots/fe_{index}.tga" for index in range(shots)]
         missing = [path.name for path in captures if not path.is_file()]
         rows = [drawn(row) for row in digests(text)]
+        failures += check_decals(options, name, digests(text))
         if missing or not rows:
             failures.append(f"{name}: {len(rows)} views and no {missing}")
             break
@@ -345,15 +382,22 @@ def mode_jobs(options: argparse.Namespace) -> tuple[dict, list[str]]:
     return report, failures
 
 
+def window_size(width: int, height: int) -> list[str]:
+    return [f"r_customWidth {width}", f"r_customHeight {height}", f"r_windowWidth {width}", f"r_windowHeight {height}", "vid_restart partial"]
+
+
 def mode_soak(options: argparse.Namespace) -> tuple[dict, list[str]]:
     maps = ("game/airdefense1", "game/hub2", "mp/q4dm1")
+    other = (options.width - 160, options.height + 60)
     script = [*FORCED, "wait 30"]
     for lap in range(options.laps):
         for name in maps:
             if lap or name != maps[0]:
                 script += [f"map {name}", "wait 40"]
             script += ["god", "notarget", *(combat_wave() if name == maps[0] else []), "wait 60",
-                       "vid_restart", "wait 40", "regenerateWorld", "wait 20", f"echo FRONTEND_LAP {lap} {name}",
+                       "vid_restart", "wait 40", "regenerateWorld", "wait 20",
+                       *window_size(*other), "wait 20", f"screenshot screenshots/fe_{lap}_{maps.index(name)}.tga", "wait 2",
+                       *window_size(options.width, options.height), "wait 20", f"echo FRONTEND_LAP {lap} {name}",
                        "rendererFrontEndPrepStatus"]
     game, text, failures = run_client(options, options.binary, f"soak-{tag(options)}", maps[0], script)
     status, more = check_status("soak", text)
@@ -361,6 +405,10 @@ def mode_soak(options: argparse.Namespace) -> tuple[dict, list[str]]:
     laps = text.count("FRONTEND_LAP ")
     if laps < options.laps * len(maps):
         failures.append(f"only {laps} of {options.laps * len(maps)} map visits finished")
+    shots = [game / f"screenshots/fe_{lap}_{index}.tga" for lap in range(options.laps) for index in range(len(maps))]
+    sizes = [struct.unpack("<HH", path.read_bytes()[12:16]) if path.is_file() else None for path in shots]
+    if set(sizes) != {other}:
+        failures.append(f"the captures of the resized window measure {sizes}, not {other}")
     return {"status": status, "visits": laps}, failures
 
 
