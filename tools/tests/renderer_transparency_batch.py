@@ -63,9 +63,9 @@ FIRES = ("effects/fire/column_128.fx", "effects/smoke/slowsmoke_256.fx", "effect
 # a scene is set up depends on the load of the machine. So a scene that brings its
 # own effects starts with all others silent. Combat then keeps the blasts and
 # leaves out the weapons, whose lightning takes its random numbers from the clock.
-# On dirt the barrels play effects/openq4_terrain_barrel_explosion_dirt. A few
-# tumbling chips still differ between two runs of one build. Give that build as
-# both --binary and --baseline to see by how much.
+# On dirt the barrels play effects/openq4_terrain_barrel_explosion_dirt. Its
+# pictures still differ a little between two runs of one build. Give that build
+# as both --binary and --baseline to see by how much.
 def repeatable(scene: str) -> dict[str, object]:
     return {"bse_singleEffect": "e/" if scene == "ordinary" else "none/", "bse_skipCulledLoopService": 0}
 
