@@ -5425,9 +5425,11 @@ static void R_ParallelMd5SkinJob( const idFrameJobContext &ctx ) {
 R_ExpectedSkinningWork
 
 Nanoseconds, by estimate, of animating the view's models that are not ready yet.
+Finding out which entities outside the view cast into it takes a view test of
+their shadows; without testCasters all of them count.
 ===============
 */
-static int64 R_ExpectedSkinningWork( viewEntity_t **sortedEntities, int numViewEntities ) {
+static int64 R_ExpectedSkinningWork( viewEntity_t **sortedEntities, int numViewEntities, bool testCasters ) {
 	int64 work = 0;
 	for ( int i = 0; i < numViewEntities; ++i ) {
 		const idRenderEntityLocal *def = sortedEntities[i]->entityDef;
@@ -5440,7 +5442,7 @@ static int64 R_ExpectedSkinningWork( viewEntity_t **sortedEntities, int numViewE
 			continue;
 		}
 		const bool drawn = !sortedEntities[i]->scissorRect.IsEmpty() && !sortedEntities[i]->occluded;
-		if ( !drawn && !R_EntityWantsUndrawnModel( def ) ) {
+		if ( !drawn && testCasters && !R_EntityWantsUndrawnModel( def ) ) {
 			continue;
 		}
 		work += MD5_JOINTS_NANOSECONDS + static_cast<int64>( md5Model->NumMeshVerts() )
@@ -6033,7 +6035,9 @@ void R_AddModelSurfaces( void ) {
 	// Interactions are prepared for animated models that are ready. A view that is
 	// drawn from inside another one's walk leaves these lists to that walk.
 	const bool prewarmModels = parallelFrontEnd && numViewEntities >= 2 && tr.guiRecursionLevel == 0
-		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( R_ExpectedSkinningWork( sortedEntities, static_cast<int>( numViewEntities ) ) ) );
+		&& ( prepareInteractions
+			|| ( R_FrontEndWave_WorthSharing( R_ExpectedSkinningWork( sortedEntities, static_cast<int>( numViewEntities ), false ) )
+				&& R_FrontEndWave_WorthSharing( R_ExpectedSkinningWork( sortedEntities, static_cast<int>( numViewEntities ), true ) ) ) );
 
 	// Pass 1 (REN-31): parallel entity scissor projection & coverage LOD.
 	entityScissorBatch_t scissorBatch;
