@@ -61,8 +61,11 @@ FIRES = ("effects/fire/column_128.fx", "effects/smoke/slowsmoke_256.fx", "effect
 #
 # Every effect takes from the same random numbers, and how many frames pass before
 # a scene is set up depends on the load of the machine. So a scene that brings its
-# own effects starts with all others silent. Combat then runs with every effect:
-# its explosions are made of many, and its runs repeat less often.
+# own effects starts with all others silent. Combat then keeps the blasts and
+# leaves out the weapons, whose lightning takes its random numbers from the clock.
+# On dirt the barrels play effects/openq4_terrain_barrel_explosion_dirt. A few
+# tumbling chips still differ between two runs of one build. Give that build as
+# both --binary and --baseline to see by how much.
 def repeatable(scene: str) -> dict[str, object]:
     return {"bse_singleEffect": "e/" if scene == "ordinary" else "none/", "bse_skipCulledLoopService": 0}
 
@@ -71,7 +74,7 @@ def repeatable_lines(scene: str) -> list[str]:
     lines = scene_lines(scene)
     if scene != "ordinary":
         first = next(i for i, line in enumerate(lines) if line.startswith("spawn "))
-        lines.insert(first, 'bse_singleEffect ""' if scene == "combat" else "bse_singleEffect e/")
+        lines.insert(first, "bse_singleEffect barrel" if scene == "combat" else "bse_singleEffect e/")
     return lines
 
 

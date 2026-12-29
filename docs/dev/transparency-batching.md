@@ -43,7 +43,7 @@ under the save path.
    and visited front to back. Every stream keeps one bit per tile for "full" and
    a bit-sliced counter per tile, so a whole row of tiles is updated with a few
    integer operations. A primitive whose tiles are all full is rejected before
-   its edges are computed, except while the cap fades.
+   its edges are computed, except while the cap fades with batching.
 5. **Emit.** Only survivors are written, straight into frame memory.
 
 Tile coverage, the separating-axis test and corner evaluation have scalar,
