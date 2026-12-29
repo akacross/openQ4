@@ -103,6 +103,8 @@ def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, objec
         "com_performancePreset": opts.preset,
         "r_rendererFroxelVolumetrics": int(opts.haze > 0), "r_volumetricMaxLights": opts.haze,
         "g_autoExecAfterMapLoadDelayMs": 0, "g_autoExecAfterMapLoad": "ren16.cfg",
+        # An earthquake moves the view also while the clock stands still.
+        "g_screenShake": 0,
     }
     if scene.startswith("m0"):
         settings["fs_game"] = "q4xbase"
@@ -425,13 +427,13 @@ def case_lifetime(opts, scene: str) -> list[str]:
     pair("vid_restart")
     lines += ["r_customWidth 800", "r_customHeight 600", "r_windowWidth 800", "r_windowHeight 600", "vid_restart", "wait 30"]
     pair("resized")
-    lines += ["g_autoExecAfterMapLoad ren16b.cfg", f"map {SCENES[other][0]}"]
-    second, first = lines, lines[:]
-    lines = prepare(opts) + [f"setviewpos {SCENES[other][1][0]}"]
+    # Not by g_autoExecAfterMapLoad: the old map can still draw a frame after it
+    # is set, and the script would run there.
+    lines += ['g_autoExecAfterMapLoad ""', "g_stopTime 0", f"map {SCENES[other][0]}"] + prepare(opts) + [f"setviewpos {SCENES[other][1][0]}"]
     pair("map")
-    second = lines + ["quit"]
-    first[-1:] = [first[-1], "wait 100000"]
-    game_dir, log, failures = launch(opts, f"lifetime-{opts.api}-{scene}", scene, first, checks(opts), configs={"ren16b.cfg": second})
+    game_dir, log, failures = launch(opts, f"lifetime-{opts.api}-{scene}", scene, lines, checks(opts))
+    if f"maps/{SCENES[other][0]}" not in log.split("OCC_STATUS resized")[-1]:
+        failures.append(f"lifetime-{opts.api}-{scene}: the second map was not loaded")
     for line in statuses(log):
         print("    " + line)
     return failures + [d for d in (compare(game_dir, a, b) for a, b in pairs) if d]
