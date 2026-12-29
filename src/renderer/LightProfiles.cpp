@@ -161,14 +161,6 @@ static void R_LightProfiles_ReadFile( lightProfileFileEntry_t &entry ) {
 	entry.profile = std::move( profile );
 }
 
-/*
-================
-R_LightProfiles_DropTables
-
-Keeps the candela tables within their limit after a file was read. That file's
-own stays, since its image is made next.
-================
-*/
 static int R_LightProfiles_HeldValues( void ) {
 	int values = 0;
 	for ( size_t i = 0; i < files.size(); i++ ) {
@@ -177,6 +169,14 @@ static int R_LightProfiles_HeldValues( void ) {
 	return values;
 }
 
+/*
+================
+R_LightProfiles_DropTables
+
+Keeps the candela tables within their limit after a file was read. That file's
+own stays, since its image is made next.
+================
+*/
 static void R_LightProfiles_DropTables( const lightProfileFileEntry_t &keep ) {
 	int values = R_LightProfiles_HeldValues();
 	for ( size_t i = 0; i < files.size() && values > LIGHT_PROFILE_TABLE_VALUES; i++ ) {

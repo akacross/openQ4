@@ -118,7 +118,9 @@ ROOMS = (
     Room("mirror", (Lamp("point", "asymmetric", POINT, "asymmetric"),), mirror=True),
     # Lamps that are turned themselves, and a wall whose own axes are not the world's.
     Room("point-tilted", (Lamp("point", "quadrant", POINT, "quadrant", radii=(250, 180, 220), axes=axes(35, 50, 20)),)),
-    Room("spot-tilted", (Lamp("spot", "asymmetric", SPOT, "asymmetric", axes=axes(20, 25, 65)),)),
+    # Its white falloff image does not end it at its target, so that lies beyond the room.
+    Room("spot-tilted", (Lamp("spot", "asymmetric", SPOT, "asymmetric", target=(0, 480, 0), right=(400, 0, 0), up=(0, 0, 400),
+                              axes=axes(20, 25, 65)),)),
     Room("point-turned-wall", (Lamp("point", "asymmetric_turned", POINT, "asymmetric", rotate=70.0),), turned=True),
     Room("spot-turned-wall", (Lamp("spot", "asymmetric_turned", SPOT, "asymmetric", rotate=70.0,
                                    target=(78, 299, -52), right=(260, 0, 0), up=(0, 0, 260)),), turned=True),
@@ -905,7 +907,7 @@ def run_reuse(args, name: str) -> dict:
             for passed in range(3, SLOTS):
                 commands += [view_of(passed), "wait 4"]
         commands += [view_of(i), f"wait {mode.settle}", f'screenshot "screenshots/{step}-{i}.tga"', "wait 3"]
-    commands += ["listLightProfiles"]
+    commands += ["listLightProfiles", "gfxInfo"]
     code, text, seconds = client(args, save, mode.cvars, commands, map_name=CROWD[5:])
     problems = ([f"exit {code}"] if code else []) + diagnostics(text) + backend_problems(text, mode.cvars["r_renderApi"] == "vulkan")
     problems += [f"not in the log: {token}" for token in mode.tokens if not re.search(token, text)]
