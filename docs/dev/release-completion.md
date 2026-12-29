@@ -35,7 +35,13 @@ On Vulkan, PBR materials near doorways no longer lose their baked light.
 ## Unreleased — Modern OpenGL path
 
 The optional modern OpenGL path no longer raises an OpenGL error every frame on
-maps whose sky or reflections use a cube map.
+maps whose sky or reflections use a cube map. Shadow-mapped lights no longer
+stay dark after that path has been switched off in the same session.
+
+## Unreleased — Vulkan render thread
+
+Changing maps with `r_vkRenderThread` on and `developer 1` no longer freezes the
+game. The render thread stays off by default.
 
 ## Unreleased — Campground Clash (#320)
 
