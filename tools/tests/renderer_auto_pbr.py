@@ -54,6 +54,8 @@ except ImportError:
     np = None
     Image = None
 
+MULTIPLE = "win_allowMultipleInstances" if os.name == "nt" else "sys_allowMultipleInstances"
+
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ("off", "scenes", "modern", "sidecars", "reload", "rules", "pure")
 CLASSIFY = "r_pbrInferFromLegacyMaterials"
@@ -119,6 +121,8 @@ def rgb(path: Path):
 
 
 def difference(a: Path, b: Path) -> dict:
+    if not (a.is_file() and b.is_file()):  # a run that did not finish; its exit code is reported by itself
+        return {"changed": 1.0, "mean": 255.0, "max": 255, "p99": 255.0, "missing": True}
     left, right = rgb(a), rgb(b)
     if left.shape != right.shape:
         return {"changed": 1.0, "mean": 255.0, "max": 255, "p99": 255.0}
@@ -140,7 +144,7 @@ def write(path: Path, data: bytes | str) -> None:
 
 def client_cvars(save: Path, api: str, args: argparse.Namespace) -> dict[str, object]:
     cvars: dict[str, object] = {
-        "fs_savepath": save, "fs_devpath": save, "win_allowMultipleInstances": 1, "r_renderApi": api,
+        "fs_savepath": save, "fs_devpath": save, MULTIPLE: 1, "r_renderApi": api,
         "r_hiddenWindow": 1, "r_fullscreen": 0, "r_fullscreenDesktop": 0, "r_borderless": 0,
         "r_mode": -1, "r_customWidth": args.width, "r_customHeight": args.height,
         "r_windowWidth": args.width, "r_windowHeight": args.height,
@@ -526,7 +530,7 @@ def compile_fixture(args: argparse.Namespace, out: Path, failures: Failures) -> 
     write(game / f"{FIXTURE_MAP}.map", fixture_map())
     (game / "logs").mkdir(parents=True, exist_ok=True)
     dedicated = dedicated_binary(args)
-    values = {"fs_savepath": save, "fs_devpath": save, "win_allowMultipleInstances": 1, "logFile": 2,
+    values = {"fs_savepath": save, "fs_devpath": save, MULTIPLE: 1, "logFile": 2,
               "logFileName": "logs/openq4.log", "s_noSound": 1, "net_serverDedicated": 1,
               "com_compilerOutput": "fs_savepath"}  # by default the .proc lands beside the executable
     if args.basepath:
@@ -917,7 +921,7 @@ def case_pure(args: argparse.Namespace, out: Path, failures: Failures, report: d
                   "net_clientDownload": 0, "g_stopTime": 0}
         command = [str(dedicated)]
         for key, value in {**common, "fs_savepath": server, "fs_devpath": server, "fs_basepath": args.basepath, "logFile": 2,
-                           "logFileName": "logs/openq4.log", "s_noSound": 1, "win_allowMultipleInstances": 1,
+                           "logFileName": "logs/openq4.log", "s_noSound": 1, MULTIPLE: 1,
                            "net_port": args.port, "net_serverDedicated": 1, "si_pure": pure, "si_name": "REN-28",
                            "g_autoExecAfterMapLoad": "pure_server.cfg", "g_autoExecAfterMapLoadDelayMs": 0}.items():
             command += ["+set", key, str(value)]

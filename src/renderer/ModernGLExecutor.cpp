@@ -940,6 +940,7 @@ enum modernClassicFwdVariant_t {
 	MODERN_CLASSIC_FWD_VARIANT_COUNT = 7
 };
 static modernClassicFwdProgram_t rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_VARIANT_COUNT];
+static bool rg_modernClassicScaledTried = false;
 
 static bool R_ModernGLExecutor_IsLeanClassicShadowProgram( GLuint program ) {
 	if ( program == 0 ) { return false; }
@@ -9513,6 +9514,25 @@ static bool R_ModernGLExecutor_CompileClassicForwardProgram( bool shadowed, bool
 	return true;
 }
 
+/*
+==================
+R_ModernGLExecutor_CompileClassicScaledPrograms
+
+Only views this path draws need them, so a renderer start with the path off
+does not wait for three more programs.
+==================
+*/
+static void R_ModernGLExecutor_CompileClassicScaledPrograms( void ) {
+	if ( rg_modernClassicScaledTried
+			|| ( !R_ModernGLExecutor_ModernVisibleRequested() && !r_rendererForwardPlus.GetBool() ) ) {
+		return;
+	}
+	rg_modernClassicScaledTried = true;
+	R_ModernGLExecutor_CompileClassicForwardProgram( true, false, false, true, "Modern classic fwd opaque scaled", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_OPAQUE_SCALED] );
+	R_ModernGLExecutor_CompileClassicForwardProgram( true, true, false, true, "Modern classic fwd alphaTest scaled", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_ALPHA_TEST_SCALED] );
+	R_ModernGLExecutor_CompileClassicForwardProgram( true, false, true, true, "Modern classic fwd transparent scaled", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_TRANSPARENT_SCALED] );
+}
+
 static void R_ModernGLExecutor_CompileClassicFastPrograms( void ) {
 	R_ModernGLExecutor_DeleteClassicFastPrograms();
 	rg_modernClassicDepthOpaqueProgram = R_ModernGLExecutor_CompileClassicDepthOpaqueProgram();
@@ -9520,12 +9540,11 @@ static void R_ModernGLExecutor_CompileClassicFastPrograms( void ) {
 	R_ModernGLExecutor_CompileClassicForwardProgram( true, false, false, false, "Modern classic fwd opaque shadowed", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_OPAQUE_SHADOWED] );
 	R_ModernGLExecutor_CompileClassicForwardProgram( true, true, false, false, "Modern classic fwd alphaTest", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_ALPHA_TEST] );
 	R_ModernGLExecutor_CompileClassicForwardProgram( true, false, true, false, "Modern classic fwd transparent", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_TRANSPARENT] );
-	R_ModernGLExecutor_CompileClassicForwardProgram( true, false, false, true, "Modern classic fwd opaque scaled", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_OPAQUE_SCALED] );
-	R_ModernGLExecutor_CompileClassicForwardProgram( true, true, false, true, "Modern classic fwd alphaTest scaled", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_ALPHA_TEST_SCALED] );
-	R_ModernGLExecutor_CompileClassicForwardProgram( true, false, true, true, "Modern classic fwd transparent scaled", rg_modernClassicFwdPrograms[MODERN_CLASSIC_FWD_TRANSPARENT_SCALED] );
+	R_ModernGLExecutor_CompileClassicScaledPrograms();
 }
 
 static void R_ModernGLExecutor_DeleteClassicFastPrograms( void ) {
+	rg_modernClassicScaledTried = false;
 	R_ModernGLExecutor_DeleteHelperProgram( rg_modernClassicDepthOpaqueProgram );
 	rg_modernClassicDepthOpaqueMVP = rg_modernClassicDepthOpaqueMV = rg_modernClassicDepthOpaqueProj = -1;
 	for ( int i = 0; i < MODERN_CLASSIC_FWD_VARIANT_COUNT; ++i ) {
@@ -13640,6 +13659,9 @@ void R_ModernGLExecutor_PrepareFrame( const idScenePacketFrame &packetFrame, con
 		gpuDrivenValidationRequested ||
 		r_rendererClusterDebug.GetInteger() > 0;
 	const bool enabled = r_rendererModernExecutor.GetBool() || modernVisibleRequested || explicitSidecarRequested;
+	if ( rg_modernGLExecutorAvailable ) {
+		R_ModernGLExecutor_CompileClassicScaledPrograms();
+	}
 	R_ModernGLExecutor_AnalyzeFrame(
 		packetFrame,
 		graph,
