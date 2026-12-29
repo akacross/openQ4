@@ -3097,12 +3097,14 @@ static void R_ParallelPrepLightSurfacesJob( const idFrameJobContext &ctx ) {
 
 // What preparing one takes on one thread, for R_FrontEndWave_Run: a view's
 // light, an animated entity's joints, a vertex to skin, an entity's scissor,
-// the registers of its materials.
+// and the registers of one whose materials change. Few entities have such
+// materials: an entity of the view needs ENTITY_SHADERS_SHARE on average.
 static const int LIGHT_SURFACE_PREP_NANOSECONDS = 300;
-static const int MD5_JOINTS_NANOSECONDS = 500;
-static const int MD5_SKIN_VERTEX_NANOSECONDS = 6;
-static const int ENTITY_SCISSOR_NANOSECONDS = 50;
-static const int ENTITY_SHADERS_NANOSECONDS = 1250;
+static const int MD5_JOINTS_NANOSECONDS = 600;
+static const int MD5_SKIN_VERTEX_NANOSECONDS = 8;
+static const int ENTITY_SCISSOR_NANOSECONDS = 60;
+static const int ENTITY_SHADERS_NANOSECONDS = 2500;
+static const int ENTITY_SHADERS_SHARE = 100;
 
 void R_AddLightSurfaces( void ) {
 	viewLight_t		*vLight;
@@ -5714,7 +5716,7 @@ void R_AddModelSurfaces( void ) {
 	}
 	const bool prepareInteractions = R_FrontEndPrep_WorthSharing( FRONTEND_PREP_INTERACTIONS, interactionWork );
 	const bool preEvaluateShaders = parallelFrontEnd && numViewEntities >= 2 && r_useRedundantStateFiltering.GetBool()
-		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( static_cast<int64>( numViewEntities ) * ENTITY_SHADERS_NANOSECONDS ) );
+		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( static_cast<int64>( numViewEntities ) * ENTITY_SHADERS_SHARE ) );
 	// Interactions are prepared for animated models that are ready.
 	const bool prewarmModels = parallelFrontEnd && numViewEntities >= 2
 		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( R_ExpectedSkinningWork( sortedEntities, static_cast<int>( numViewEntities ) ) ) );

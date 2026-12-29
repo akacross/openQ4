@@ -24,9 +24,9 @@ version.
 #include <atomic>
 #include <chrono>
 
-idCVar r_parallelFrontEndStages( "r_parallelFrontEndStages", "3", CVAR_RENDERER | CVAR_INTEGER,
+idCVar r_parallelFrontEndStages( "r_parallelFrontEndStages", "2", CVAR_RENDERER | CVAR_INTEGER,
 	"front-end geometry prepared on foreground jobs while r_parallelFrontEnd is on: 1 = light interactions, 2 = material deforms and decals (bits add up)", 0, 3, idCmdSystem::ArgCompletion_Integer<0,3> );
-idCVar r_parallelFrontEndMinCost( "r_parallelFrontEndMinCost", "120", CVAR_RENDERER | CVAR_INTEGER,
+idCVar r_parallelFrontEndMinCost( "r_parallelFrontEndMinCost", "200", CVAR_RENDERER | CVAR_INTEGER,
 	"estimated microseconds of front-end geometry work below which one thread does it; 0 = always share it", 0, 100000 );
 idCVar r_parallelFrontEndVerify( "r_parallelFrontEndVerify", "0", CVAR_RENDERER | CVAR_BOOL,
 	"work out every shared light-interaction result again on the main thread and count differences (rendererFrontEndPrepStatus)" );
@@ -276,12 +276,12 @@ static pendingSurface_t &R_PendingSurfaces_Alloc( drawSurf_t *drawSurf, int cost
 }
 
 void R_PendingSurfaces_AddDeform( drawSurf_t *drawSurf ) {
-	R_PendingSurfaces_Alloc( drawSurf, 1200 + drawSurf->geo->numVerts * 12 );
+	R_PendingSurfaces_Alloc( drawSurf, 300 + drawSurf->geo->numVerts * 3 );
 }
 
 void R_PendingSurfaces_AddDecal( drawSurf_t *drawSurf, idRenderModelDecal *decal, decalDrawPayload_t *payload ) {
 	pendingSurface_t &pending = R_PendingSurfaces_Alloc( drawSurf,
-		1200 + payload->tri->numVerts * ( 10 + 20 * payload->numStages ) );
+		300 + payload->tri->numVerts * ( 2 + 5 * payload->numStages ) );
 	pending.decal = decal;
 	pending.payload = payload;
 }

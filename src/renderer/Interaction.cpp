@@ -1529,12 +1529,13 @@ typedef struct surfacePrep_s {
 static int r_interactionPrepUsed;
 
 // Nanoseconds, by estimate, of the work the walk has had for the interactions
-// of the entity it is at, whoever did it. From r_parallelFrontEndMinCost 0 runs
-// on the stock maps.
+// of the entity it is at, whoever did it. Measured on the stock maps, where most
+// surfaces near a light are found out of its reach by their bounds alone.
 static int r_interactionWork;
 static const int INTERACTION_WORK_VIEW_TEST = 600;
-static const int INTERACTION_WORK_LIGHT_INDEX = 2;
-static const int INTERACTION_WORK_VOLUME_INDEX = 4;
+static const int INTERACTION_WORK_LIGHT = 100;			// a surface, and an index of one that is lit
+static const int INTERACTION_WORK_LIGHT_INDEX = 1;
+static const int INTERACTION_WORK_VOLUME_INDEX = 3;
 // An interaction nobody has built yet: a model of 1000 indexes, lit once.
 static const int INTERACTION_WORK_NEW = 2000;
 // An entity expected to need less is left to the walk.
@@ -1628,7 +1629,7 @@ static void R_UseMainInteractionScratch( surfaceInteraction_t *sint ) {
 static void R_CreateInteractionLightTris( const idRenderEntityLocal *ent,
 		const idRenderLightLocal *light, surfaceInteraction_t *sint, const surfacePrep_t *prep ) {
 	const bool needsPBR = R_SurfaceNeedsPBRLightTris( ent, light, sint->shader );
-	r_interactionWork += sint->ambientTris->numIndexes * INTERACTION_WORK_LIGHT_INDEX;
+	r_interactionWork += INTERACTION_WORK_LIGHT;
 	if ( prep != NULL && ( !prep->hasLight || prep->hasPBR != needsPBR ) ) {
 		prep = NULL;
 	}
@@ -1642,6 +1643,9 @@ static void R_CreateInteractionLightTris( const idRenderEntityLocal *ent,
 	}
 	sint->lightTris = R_CreateLightTris( ent, sint->ambientTris, light,
 		sint->shader, sint->cullInfo, false, needsPBR, prep != NULL ? &prep->light : NULL );
+	if ( sint->lightTris != NULL ) {
+		r_interactionWork += sint->ambientTris->numIndexes * INTERACTION_WORK_LIGHT_INDEX;
+	}
 	if ( needsPBR && sint->lightTris != NULL
 			&& sint->lightTris->numIndexes != sint->ambientTris->numIndexes ) {
 		sint->pbrLightTris = R_CreateLightTris( ent, sint->ambientTris, light,
