@@ -59,6 +59,8 @@ REPORT = re.compile(
     r"staticCopies=(\d+) declined=(\S+) faceRefreshes=(\d+) facesRendered=(\d+) facesKept=(\d+)")
 MODERN = {name: 1 for name in ("r_rendererModernExecutor", "r_rendererModernSubmit", "r_rendererModernOpaque",
                               "r_rendererModernDeferred", "r_rendererForwardPlus", "r_rendererModernVisible")}
+# It leaves the view to ARB2 while the map's baked light needs a stage it cannot sample.
+MODERN["r_useLightGrid"] = 0
 MODERN_MAPPED = re.compile(r"Modern classic lighting: ready=1 executed=1 .* shadowMapped=[1-9]")
 # --basepath and --timeout, for a machine without an installed game or a GPU
 HOST: dict = {"basepath": None, "timeout": 0}

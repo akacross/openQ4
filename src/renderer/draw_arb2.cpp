@@ -19816,6 +19816,9 @@ void RB_ARB2_EndModernClassicShadowMappedBatch( void ) {
 		RB_ShadowMapSwapCorridorPrograms();
 		b.corridorPrograms = false;
 	}
+	// Counts since the view's first light: a view with several batches prints
+	// a line for each, and the last one is the whole of it.
+	RB_ShadowMapStatsReport();
 	glStencilFunc( GL_ALWAYS, 128, 255 );
 	glMatrixMode( GL_MODELVIEW );
 	glPopMatrix();
