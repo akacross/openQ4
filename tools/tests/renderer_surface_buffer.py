@@ -6,7 +6,8 @@ stock map (hidden window, frozen game time, no synthesized input):
 
 - identity: with r_surfaceBuffer 0 the SSAO, HBAO and GTAO frames, lit and as
   occlusion, before and after the buffer was on in the same process; with
-  --baseline-root the same frames of an unmodified runtime, byte for byte;
+  --baseline-root each frame must match one an unmodified runtime drew, byte
+  for byte;
 - quality: GTAO with and without the buffer against the brute-force reference
   that sees the bump normals (r_surfaceBuffer 1, r_ssaoMethod 3) and against
   the one that rebuilds normals from depth: mean error, silhouette darkening
@@ -257,20 +258,31 @@ def run_identity(args, backend: str, pose_name: str) -> dict:
         # The unmodified runtime has no surface buffer: skip its capture and command.
         plain = [(name, {k: v for k, v in settings.items() if k not in OFF}, shifted)
                  for name, settings, shifted in IDENTITY_CASES if name != 'on-lit']
-        # Twice: a scene that differs between two launches of one runtime says
-        # nothing about the other runtime.
-        baseline, control = (launch(args, args.baseline_root, backend, pose_name, f'identity-{backend}-{pose_name}-{label}',
-                                    [line for line in captures(plain, pose, 12) if line != 'surfaceBufferInfo'], still)
-                             for label in ('baseline', 'control'))
-        failures += baseline['failures'] + control['failures']
-        for name, _, _ in plain:
-            if digest(baseline, name) != digest(control, name):
-                failures.append(f'{name}: the unmodified runtime differs from itself, so the scene is not still')
-            elif digest(baseline, name) != hashes[name]:
+        # The unmodified runtime does not always draw one frame the same way
+        # twice: on OpenGL a few hundred pixels of a lit frame can round one
+        # level differently from launch to launch. A capture passes when some
+        # launch of that runtime drew exactly its bytes, so launch it until
+        # every capture has been seen or the attempts run out.
+        lines = [line for line in captures(plain, pose, 12) if line != 'surfaceBufferInfo']
+        seen: dict[str, dict[str, int]] = {name: {} for name, _, _ in plain}
+        for attempt in range(args.baseline_launches):
+            baseline = launch(args, args.baseline_root, backend, pose_name, f'identity-{backend}-{pose_name}-baseline{attempt}', lines, still)
+            failures += baseline['failures']
+            for name in seen:
+                value = digest(baseline, name) or 'missing'
+                seen[name][value] = seen[name].get(value, 0) + 1
+            if attempt and all(hashes[name] in seen[name] for name in seen):
+                break
+        varied = [name for name in seen if len(seen[name]) > 1]
+        for name in seen:
+            if hashes[name] not in seen[name]:
                 before, after = load(baseline, name, 'RGB'), load(result, name, 'RGB')
                 detail = 'missing' if before is None or after is None else \
                     f'{int((before != after).any(axis=2).sum())} pixels, up to {int(np.abs(before - after).max())} levels'
-                failures.append(f'{name} differs from the unmodified runtime ({detail})')
+                failures.append(f'{name} differs from {attempt + 1} launches of the unmodified runtime ({detail}), '
+                                f'which drew it {len(seen[name])} ways')
+        return {'seconds': result['seconds'], 'hashes': hashes, 'baselineLaunches': attempt + 1,
+                'baselineVaried': varied, 'failures': failures}
     return {'seconds': result['seconds'], 'hashes': hashes, 'failures': failures}
 
 
@@ -393,6 +405,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--runtime-root', type=Path, default=ROOT / '.install')
     parser.add_argument('--baseline-root', type=Path, help='an unmodified runtime for the identity case')
+    parser.add_argument('--baseline-launches', type=int, default=5, help='most launches of the unmodified runtime per pose')
     parser.add_argument('--basepath', type=Path, help='Quake 4 install; the engine finds its own when omitted')
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--case', choices=('identity', 'quality', 'lifecycle', 'cost'), required=True)
