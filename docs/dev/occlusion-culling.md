@@ -74,7 +74,10 @@ part in the picture. These rules keep it:
   stencil volume do not scatter unless `r_volumetricStencilLights` is on.
 - *Shadow maps* share an atlas, a cube pool and an update budget. The stage
   leaves a view alone unless its lights all fit at the size each would have by
-  itself (`R_ShadowMapViewHasRoom`). On Vulkan an entity that can hold a light to
+  itself (`R_ShadowMapViewHasRoom`). It also leaves it alone while shadow detail
+  adapts to the view or to the frame time, and on Vulkan while split point
+  shadows use smaller cubes (`r_shadowMapPointSplitTier`), because those cubes
+  share a budget in bytes. On Vulkan an entity that can hold a light to
   stencil shadows stays (`R_ShadowMapReceiverIsPlain`).
 - *Polygon offset.* A mark is drawn a little nearer than it is: at 2000 units,
   the usual offset shows it through a wall up to 47 units in front of it. The

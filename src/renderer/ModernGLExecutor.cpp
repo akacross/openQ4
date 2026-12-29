@@ -2869,6 +2869,14 @@ static bool R_ModernGLExecutor_ScissorContractSatisfied( void ) {
 	return r_useScissor.GetBool() || tr.tiledCaptureScissorSuppressed;
 }
 
+// A surface whose PBR material was derived for it (AutoPBR.h). Its record here
+// is the classic one, so the modern path would draw its classic look.
+static bool R_ModernGLExecutor_AutomaticPBRSurface( const drawSurf_t *surf ) {
+	return R_AutoPBR_Active() && surf != NULL && surf->material != NULL
+		&& surf->material->HasPBR() && !surf->material->HasAuthoredPBR()
+		&& R_PBRNative_AutomaticSurfaceAllowed( surf );
+}
+
 static bool R_ModernGLExecutor_MaterialLightingProven( const idScenePacketFrame &packetFrame ) {
 	if ( rg_modernMaterialProofMemoFrame == tr.frameCount
 			&& rg_modernMaterialProofMemoClassicView == rg_modernClassicView
@@ -2909,6 +2917,13 @@ static bool R_ModernGLExecutor_MaterialLightingProven( const idScenePacketFrame 
 				|| R_ModernGLExecutor_DrawPacketUsesLegacySidecarView( draw )
 				|| draw.viewDef == NULL || draw.viewDef->viewEntitys == NULL ) {
 			continue;
+		}
+		// The forward pass draws a plain diffuse receiver without the corridor,
+		// so the corridor's own refusal does not keep the classic look out.
+		if ( R_ModernGLExecutor_AutomaticPBRSurface( draw.legacyDrawSurf ) ) {
+			idStr::snPrintf( rg_modernMaterialProofRefusal, sizeof( rg_modernMaterialProofRefusal ), "automatic-pbr(%s)",
+				draw.legacyDrawSurf->material->GetName() );
+			return memoize( false );
 		}
 		if ( draw.passCategory == RENDER_PASS_AMBIENT
 				&& ( R_ModernGLExecutor_IsClassicAmbientHandoffSurface( draw.viewDef, draw.legacyDrawSurf )
@@ -9950,8 +9965,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 	if ( R_AutoPBR_Active() ) {
 		for ( int i = 0; i < root->numDrawSurfs; ++i ) {
 			const drawSurf_t *surf = root->drawSurfs[i];
-			if ( surf != NULL && surf->material != NULL && surf->material->HasPBR() && !surf->material->HasAuthoredPBR()
-					&& R_PBRNative_AutomaticSurfaceAllowed( surf ) ) {
+			if ( R_ModernGLExecutor_AutomaticPBRSurface( surf ) ) {
 				R_ModernGLExecutor_ClassicDecline( "automatic-pbr", surf->material->GetName() );
 				R_ModernGLExecutor_ResetClassicCorridorState( false );
 				return;

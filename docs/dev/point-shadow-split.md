@@ -152,7 +152,7 @@ translucent moments, name the movers cube.
 | Harness | Covers |
 |---|---|
 | `tools/tests/native/PointShadowSplitCoreTest.cpp` | Movers size and bias, the cones against sampled points of every box in many orders, face keys under added, moved, reordered and removed casters. |
-| `tools/tests/renderer_point_shadow_split.py` | Doors, a character, a projectile and a `noSelfShadow` crate through one lamp, split against fresh renders, with classic and native PBR receivers; every filter kernel, volumetrics and each named fallback; that the split moves the two backends no further apart; per-face refreshes against six-face renders; resize, `vid_restart`, a map change and back, and the Vulkan render threads, with every option switched each frame while casters come and go; defaults against another runtime; GPU cost with the shadow presets' cubes and filters. |
+| `tools/tests/renderer_point_shadow_split.py` | Doors, a character, a projectile and a `noSelfShadow` crate through one lamp, split against fresh renders, with classic and native PBR receivers, and with automatic PBR switched on live; every filter kernel, volumetrics and each named fallback; that the split moves the two backends no further apart; per-face refreshes against six-face renders; resize, `vid_restart`, a map change and back, and the Vulkan render threads, with every option switched each frame while casters come and go; defaults against another runtime; GPU cost with the shadow presets' cubes and filters. |
 | `tools/tests/renderer_shadow_motion_qualification.py --cases split` | The outdoor motion tour with both options on: warm frames against fresh ones at every pose. |
 
 ```text

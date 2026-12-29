@@ -144,7 +144,7 @@ of clipped pixels stays within 0.12 points.
 | --- | --- |
 | OpenGL ES, OpenGL without GLSL 1.30 (macOS OpenGL 2.1) | No native PBR owner exists. The switches are refused by name, once, and `gfxInfo` repeats the reason; no material changes. |
 | Vulkan clustered lighting (`r_vkClusteredForwardPlus`) | The clustered shader has no automatic branch. Automatic surfaces go to the per-light pass, as two-layer blends do. |
-| Modern OpenGL corridor (`r_rendererModernVisible`) | Leaves a view with an automatic surface to ARB2, whose PBR owners draw it (`gfxInfo`: `decline=automatic-pbr`) |
+| Modern OpenGL path (`r_rendererModernVisible`) | Leaves a view with an automatic surface to ARB2, whose PBR owners draw it. `gfxInfo` names the material, for the corridor in `decline=automatic-pbr:<material>` and for the forward pass in `Modern material proof:` |
 | Shared classic domains | Off while either switch is on, so the native owners draw the surfaces |
 | Ray-traced reflections, global illumination and path tracing | See the classic material description |
 

@@ -2305,6 +2305,7 @@ typedef struct {
 	int						attemptKernel;
 	int						attemptGeneration;
 	bool					attemptParallax;
+	bool					attemptAutomatic;
 } pointShadowSplitProgram_t;
 static pointShadowSplitProgram_t	g_pointShadowSplitPrograms[POINT_SPLIT_PROGRAM_COUNT];
 // Set while one of them is built: hardware compare works, the ordinary
@@ -13586,10 +13587,12 @@ static bool RB_ShadowMapLoadPBRVariant( bool point ) {
 static bool RB_PointShadowMapLoadSplitVariant( const bool pbr ) {
 	pointShadowSplitProgram_t &split = RB_PointShadowSplitProgram( pbr );
 	const bool parallax = pbr && RB_GLPBR_ParallaxCompiled();
+	const bool automatic = pbr && RB_GLPBR_AutomaticCompiled();
 	const int kernel = PointShadowSplit_FilterKernel( r_shadowMapPointFilterMode.GetInteger(),
 		r_shadowMapPointFilterTaps.GetInteger(), r_shadowMapPointFilterRadius.GetFloat() );
 	if ( split.attempted && split.attemptGeneration == tr.videoRestartCount
-			&& split.attemptParallax == parallax && split.attemptKernel == kernel ) {
+			&& split.attemptParallax == parallax && split.attemptAutomatic == automatic
+			&& split.attemptKernel == kernel ) {
 		return split.program.programValid;
 	}
 	idStr defines = va( "#define OPENQ4_POINT_SHADOW_SPLIT 1\n#define OPENQ4_POINT_SHADOW_KERNEL %d\n", kernel );
@@ -13615,6 +13618,7 @@ static bool RB_PointShadowMapLoadSplitVariant( const bool pbr ) {
 	split.attempted = true;
 	split.attemptGeneration = tr.videoRestartCount;
 	split.attemptParallax = parallax;
+	split.attemptAutomatic = automatic;
 	split.attemptKernel = kernel;
 	if ( !split.program.programValid ) {
 		common->Warning( "The split point shadow receiver%s is unavailable; moving casters are composed over a copy of the static cube", pbr ? " for native PBR" : "" );

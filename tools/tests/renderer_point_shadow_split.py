@@ -220,6 +220,7 @@ def mover_scene(script: Script) -> None:
 
 SPLIT = "r_shadowMapPointSplit"
 TIER = "r_shadowMapPointSplitTier"
+AUTOMATIC = "r_pbrInferFromLegacyMaterials"
 # Every kernel of the point filter: mode and taps. The split receiver on OpenGL
 # is a program of its own for each.
 FILTERS = (("single", 0, 1), ("fixed", 0, 5), ("grid", 0, 9), ("poisson", 1, 9), ("thirteen", 1, 13), ("vogel", 2, 9))
@@ -268,6 +269,11 @@ def split_script(vulkan: bool, modern: bool = False) -> Script:
         script.capture(f"{name}_adaptive", "r_shadowMapPointLayered 1", "r_shadowMapAdaptiveResolution 1", settle=30)
         script.capture(f"{name}_adaptive_compose", f"{SPLIT} 0")
         script.add("r_shadowMapAdaptiveResolution 0", "wait 20")
+        # The split PBR receiver exists by now, built without the automatic
+        # material's code: the switch has to have it built again.
+        script.capture(f"{name}_automatic", f"{AUTOMATIC} 1", f"{SPLIT} 1", settle=40)
+        script.capture(f"{name}_automatic_compose", f"{SPLIT} 0")
+        script.add(f"{AUTOMATIC} 0", "wait 40")
         for label, on, off, _ in FALLBACKS:
             script.capture(f"{name}_{label}_compose", on, f"{SPLIT} 0", settle=20)
             script.capture(f"{name}_{label}_split", f"{SPLIT} 1")
@@ -356,6 +362,12 @@ def case_split(binary: Path, api: str, out: Path, modern: bool = False) -> dict:
                image(save, "closed_adaptive_compose"), 0.02, 0.0005)
     if last("closed_adaptive").get("splitPasses", 0) < 1:
         problems.append("adaptive resolution stopped the split")
+    judge_pair(problems, metrics, "automatic PBR: split/compose", image(save, "closed_automatic"),
+               image(save, "closed_automatic_compose"), 0.02, 0.0005)
+    if difference(image(save, "closed_automatic_compose"), image(save, "closed_adaptive_compose"))["changed"] < 0.01:
+        problems.append("no automatic PBR receiver was drawn")
+    if last("closed_automatic").get("splitPasses", 0) < 1:
+        problems.append("automatic PBR stopped the split")
     base = image(save, "closed_volumetric_compose")
     if difference(base, image(save, "closed_volumetric_unshadowed"))["mae"] < 0.02:
         problems.append("volumetric: no shadow shows in the scattering")

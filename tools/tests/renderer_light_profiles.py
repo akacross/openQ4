@@ -170,6 +170,8 @@ class Mode:
     # The walls' specular image. With another one than _black they leave the
     # plain diffuse class, which the modern OpenGL path draws by itself.
     specular: str = "_black"
+    # Their diffuse image. Automatic PBR passes over a built-in one.
+    diffuse: str = "_white"
     # How many levels a pixel may change by when its light's image is made again.
     remade: int = 0
 
@@ -197,6 +199,11 @@ MODES = {
     # another cell of the light image atlas, where filtering rounds otherwise.
     "gl-modern": Mode({**GL, **MODERN, "r_shadows": "0"}, tokens=(r"Modern visible frame:.*exec=1",),
                       rooms=tuple(name for name in ROOM if name != "mirror"), remade=1),
+    # With automatic PBR on, the same plain diffuse walls have a PBR material.
+    # The modern path knows only their classic one and has to leave the view.
+    "gl-modern-automatic": Mode({**GL, **MODERN, "r_shadows": "0", "r_pbrInferFromLegacyMaterials": "1"}, limits=None,
+                                rooms=CLASSIC_ROOMS, diffuse=f"{PREFIX}/plain", room_tokens={
+        name: r"Modern visible frame:.* exec=0 " for name in CLASSIC_ROOMS}),
     # The other two ways it draws a classic surface: a single pass over the
     # lights that are looked up by their planes, and the accumulator.
     "gl-modern-pass": Mode({**GL, **MODERN, "r_shadows": "0"}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black", room_tokens={
@@ -561,7 +568,7 @@ def check_prediction(room: Room, rgb: bytes, shadows: bool) -> dict:
 
 # ---------------------------------------------------------------- captures
 
-def new_save(work: Path, name: str, specular: str = "_black") -> Path:
+def new_save(work: Path, name: str, specular: str = "_black", diffuse: str = "_white") -> Path:
     save = work / "runs" / name
     shutil.rmtree(save, ignore_errors=True)
     (save / "baseoq4").mkdir(parents=True)
@@ -569,8 +576,9 @@ def new_save(work: Path, name: str, specular: str = "_black") -> Path:
         for name in source.namelist():
             data = source.read(name)
             if name == MATERIALS:
-                assert data.count(b"specularmap _black") == 2
+                assert data.count(b"specularmap _black") == data.count(b"diffusemap _white") == 2
                 data = data.replace(b"specularmap _black", f"specularmap {specular}".encode())
+                data = data.replace(b"diffusemap _white", f"diffusemap {diffuse}".encode())
             copy.writestr(name, data)
     return save
 
@@ -636,7 +644,7 @@ def prediction_problems(room: Room, row: dict, mode: Mode) -> list[str]:
 
 def run_mode(args, name: str) -> dict:
     mode = MODES[name]
-    save = new_save(args.work, name, mode.specular)
+    save = new_save(args.work, name, mode.specular, mode.diffuse)
     rooms = [r for r in mode.rooms if not args.room or r in args.room]
     commands = []
     for room in rooms:

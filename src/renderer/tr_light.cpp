@@ -2726,10 +2726,17 @@ bool R_ShadowMapViewHasRoom( const viewDef_t *viewDef ) {
 	if ( !r_shadows.GetBool() || !r_useShadowMap.GetBool() ) {
 		return true;
 	}
-	if ( r_shadowMapMaxUpdatesPerView.GetInteger() > 0 || r_shadowMapAdaptiveResolution.GetBool()
+	if ( r_shadowMapMaxUpdatesPerView.GetInteger() > 0 || R_ShadowMapAdaptiveActive()
 			|| !RB_ShadowMapPointPoolHasRoom() ) {
 		return false;
 	}
+#ifdef OPENQ4_RENDERER_VK_MODULE
+	// Cubes of two sizes share a budget in bytes, which the pool's count of
+	// cubes says nothing about.
+	if ( r_shadowMapPointSplit.GetBool() && r_shadowMapPointSplitTier.GetInteger() > 0 ) {
+		return false;
+	}
+#endif
 	const int atlasSize = R_ShadowMapAtlasSizeValue();
 	shadowMapAtlasRequest_t requests[SHADOWMAP_ATLAS_MAX_REQUESTS];
 	int alone[SHADOWMAP_ATLAS_MAX_REQUESTS];
