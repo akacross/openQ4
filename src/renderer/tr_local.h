@@ -537,6 +537,7 @@ typedef struct viewDef_s {
 	idFrustum			viewFrustum;
 
 	int					areaNum;				// -1 = not in a valid area
+	idImage *			roomCube;				// what the area looks like from its middle, NULL without a bake (SurfaceBuffer.h)
 
 	bool *				connectedAreas;
 	// An array in frame temporary memory that lists if an area can be reached without

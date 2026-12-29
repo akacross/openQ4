@@ -16237,7 +16237,9 @@ static void VK_TemporalPresentation_FillResolveBlock(
 	memcpy( block.previousViewAxis2,
 		viewDef->temporalPreviousViewAxis[2].ToFloatPtr(), 3 * sizeof( float ) );
 	float screenEffects[8];
-	AdvancedScreenSpaceCore_Pack( command.advancedScreenSpace, screenEffects );
+	AdvancedScreenSpaceCore_Pack( VK_SurfaceBuffer_DrewReflections( command.viewDef )
+		? AdvancedScreenSpaceCore_WithoutReflections( command.advancedScreenSpace )
+		: command.advancedScreenSpace, screenEffects );
 	block.currentViewOrigin[3] = screenEffects[0];
 	block.currentViewAxis0[3] = screenEffects[1];
 	block.currentViewAxis1[3] = screenEffects[2];
@@ -20129,7 +20131,8 @@ static void VK_Exec_DrawAmbientStages( const viewDef_t *viewDef, const drawSurf_
 		} else {
 			// PBR color storage performs sRGB decode before filtering. The
 			// conventional glow stage is replaced, never replayed per light.
-			stageImage = nativePBREmission != NULL ? nativePBREmission : pStage->texture.image;
+			stageImage = nativePBREmission != NULL ? nativePBREmission
+				: R_SurfaceBuffer_StageCube( viewDef, &pStage->texture, pStage->texture.image );
 		}
 		if ( stageImage == NULL ) {
 			continue;
@@ -24524,6 +24527,22 @@ void VK_GuiExecutor_Draw3DView( const viewDef_t *viewDef ) {
 				weaponDepthRange = false;
 				viewport.maxDepth = 1.0f;
 				vkCmdSetViewport( cmd, 0, 1, &viewport );
+			}
+			// The opaque scene's reflections from the surface buffer, under
+			// everything that hangs in the air before it.
+			{
+				vkDebugLabelScope reflectionLabel( cmd, "SurfaceReflections", 0.35f, 0.60f, 0.85f, 1.0f );
+				bool stateChanged = false;
+				if ( VK_SurfaceBuffer_DrawReflections( viewDef, stateChanged ) ) {
+					backEnd.currentRenderCopied = false;
+				}
+				if ( stateChanged ) {
+					currentSpace = NULL;
+					weaponDepthRange = false;
+					viewport.maxDepth = 1.0f;
+					VK_Exec_InvalidateStateCache();
+					VK_Exec_CmdSetViewport( cmd, viewport );
+				}
 			}
 			// REN-09: the scattered light and the medium over the opaque
 			// scene, before fog, blend lights and translucent surfaces.

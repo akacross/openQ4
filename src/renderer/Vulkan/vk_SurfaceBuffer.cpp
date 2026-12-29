@@ -8,8 +8,9 @@
 // over the scene's own depth or, for a multisampled scene, over a depth of
 // their own. A compute pass builds the depth pyramid, and GTAO with its bent
 // normals comes out as the occlusion field VK_PostProcess_PrepareSSAOField
-// would have drawn, so everything after it stays as it is. A view this owner
-// declines is drawn exactly as without it.
+// would have drawn, so everything after it stays as it is. Once the opaque
+// scene is lit, its reflections are traced through the same buffer and laid over
+// it. A view this owner declines is drawn exactly as without it.
 
 #ifdef OPENQ4_RENDERER_VK_MODULE
 
@@ -47,6 +48,10 @@ enum vkSurfaceModule_t {
 	VK_SURFACE_MODULE_FILTER,
 	VK_SURFACE_MODULE_FIELD,
 	VK_SURFACE_MODULE_DEBUG,
+	VK_SURFACE_MODULE_TRACE,
+	VK_SURFACE_MODULE_REFLECTION_TEMPORAL,
+	VK_SURFACE_MODULE_REFLECTION_FILTER,
+	VK_SURFACE_MODULE_REFLECTION_COMPOSITE,
 	VK_SURFACE_MODULE_COUNT
 };
 
@@ -63,7 +68,11 @@ static const struct {
 	{ vk_surface_ao_temporal_frag_spv, &vk_surface_ao_temporal_frag_spv_size, "surface occlusion history" },
 	{ vk_surface_ao_filter_frag_spv, &vk_surface_ao_filter_frag_spv_size, "surface occlusion filter" },
 	{ vk_surface_ao_field_frag_spv, &vk_surface_ao_field_frag_spv_size, "surface occlusion field" },
-	{ vk_surface_ao_debug_frag_spv, &vk_surface_ao_debug_frag_spv_size, "surface buffer debug" }
+	{ vk_surface_ao_debug_frag_spv, &vk_surface_ao_debug_frag_spv_size, "surface buffer debug" },
+	{ vk_surface_ssr_trace_frag_spv, &vk_surface_ssr_trace_frag_spv_size, "surface reflection rays" },
+	{ vk_surface_ssr_temporal_frag_spv, &vk_surface_ssr_temporal_frag_spv_size, "surface reflection history" },
+	{ vk_surface_ssr_filter_frag_spv, &vk_surface_ssr_filter_frag_spv_size, "surface reflection filter" },
+	{ vk_surface_ssr_composite_frag_spv, &vk_surface_ssr_composite_frag_spv_size, "surface reflection composite" }
 };
 
 // VK_Exec_ExtraPipeline kinds: this file's modules, one each.
@@ -120,6 +129,9 @@ typedef struct vkSurfaceState_s {
 	bool					linearDepth;
 	vkSurfaceBufferView_t	current;
 	occlusionBlock_t		block;
+	reflectionBlock_t		reflection;
+	const viewDef_t *		reflectionView;		// whose reflections were drawn, in reflectionFrame
+	int						reflectionFrame;
 	surfaceBufferStatus_t	status;
 } vkSurfaceState_t;
 
@@ -552,6 +564,9 @@ static int VK_SurfaceBuffer_ViewConsumers( const viewDef_t *viewDef, int &declin
 	if ( rtMode == 2 || ( rtMode == 1 && VK_RT_FrameSnapshot().ao ) ) {
 		consumers &= ~SURFACE_CONSUMER_OCCLUSION;
 	}
+	if ( rtMode == 2 || ( rtMode == 1 && VK_RT_FrameSnapshot().reflections ) ) {
+		consumers &= ~SURFACE_CONSUMER_REFLECTION;
+	}
 	if ( consumers == 0 ) {
 		decline = SURFACE_DECLINE_RAY_TRACED;
 	} else if ( !VK_GuiExecutor_FrameIsOpen() || !VK_Exec_MainRenderingScopeOpen() || !VK_Exec_ActiveTargetHasDepth()
@@ -773,7 +788,7 @@ static bool VK_SurfaceBuffer_BuildPyramid( idImage *worldDepth ) {
 	push.view[ 0 ] = base.viewWidth;
 	push.view[ 1 ] = base.viewHeight;
 	push.view[ 2 ] = static_cast<int>( VK_SurfaceBuffer_FlippedHeight( worldDepth ) );
-	push.view[ 3 ] = static_cast<int>( vkSurface.block.params[ 3 ] );
+	push.view[ 3 ] = vkSurface.status.depthLevels;
 	push.depthInfo[ 0 ] = vkSurface.block.depthInfo[ 0 ];
 	push.depthInfo[ 1 ] = vkSurface.block.depthInfo[ 1 ];
 	push.depthInfo[ 2 ] = vkSurface.block.params[ 0 ];
@@ -793,11 +808,14 @@ static bool VK_SurfaceBuffer_BuildPyramid( idImage *worldDepth ) {
 }
 
 // One full-screen pass over the active target's rectangle.
-static bool VK_SurfaceBuffer_DrawRect( int module, int x, int y, int width, int height, const VkDescriptorSet sets[ VK_SURFACE_IMAGE_SETS ] ) {
+static bool VK_SurfaceBuffer_DrawRect( int module, int x, int y, int width, int height, const VkDescriptorSet sets[ VK_SURFACE_IMAGE_SETS ],
+		int blend = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO ) {
 	const VkCommandBuffer cmd = VK_Exec_ActiveCmd();
 	const VkPipeline pipeline = VK_Exec_PostPipeline( VK_SURFACE_PIPELINE_KIND + module, VK_PostProcess_FullscreenVertex(),
-		VK_SurfaceBuffer_Module( module ), GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO );
-	const int offset = VK_Exec_InteractionUniformAlloc( &vkSurface.block, sizeof( vkSurface.block ) );
+		VK_SurfaceBuffer_Module( module ), blend );
+	const int offset = module >= VK_SURFACE_MODULE_TRACE
+		? VK_Exec_InteractionUniformAlloc( &vkSurface.reflection, sizeof( vkSurface.reflection ) )
+		: VK_Exec_InteractionUniformAlloc( &vkSurface.block, sizeof( vkSurface.block ) );
 	if ( cmd == VK_NULL_HANDLE || pipeline == VK_NULL_HANDLE || offset < 0 || !VK_Exec_MainRenderingScopeOpen() ) {
 		return false;
 	}
@@ -837,9 +855,12 @@ static bool VK_SurfaceBuffer_DrawRect( int module, int x, int y, int width, int 
 	return true;
 }
 
-// The same into a target of the owner's, whose old contents nobody reads.
-static bool VK_SurfaceBuffer_DrawPass( int module, idRenderTexture *target, int width, int height, const VkDescriptorSet sets[ VK_SURFACE_IMAGE_SETS ] ) {
-	if ( !VK_Exec_SetRenderTarget( target, 0, false, false, false, false, 1.0f, NULL, NULL, true )
+// The same into a target of the owner's, whose old contents nobody reads;
+// clear for a pass that leaves texels out.
+static bool VK_SurfaceBuffer_DrawPass( int module, idRenderTexture *target, int width, int height, const VkDescriptorSet sets[ VK_SURFACE_IMAGE_SETS ],
+		bool clear = false ) {
+	static const float nothing[ 4 ] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	if ( !VK_Exec_SetRenderTarget( target, 0, false, false, clear, false, 1.0f, clear ? nothing : NULL, NULL, !clear )
 			|| !VK_SurfaceBuffer_DrawRect( module, 0, 0, width, height, sets ) ) {
 		return false;
 	}
@@ -876,17 +897,18 @@ static bool VK_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	// History before the raw pass: it chooses this frame's sample patterns.
 	const int slot = idMath::ClampInt( 0, SURFACE_HISTORY_SLOTS - 1, viewDef->temporalHistorySlot );
 	const int frame = backEnd.frameCount;
-	const char *historyDecline = R_SurfaceBuffer_HistoryDecline( viewDef );
+	const char *historyDecline = R_SurfaceBuffer_HistoryDecline( viewDef, SURFACE_HISTORY_OCCLUSION );
+	surfaceHistoryImages_t &histories = images.history[ SURFACE_HISTORY_OCCLUSION ];
 	bool history = historyDecline == NULL;
 	if ( !history ) {
-		R_SurfaceBuffer_FreeHistory( images );
-	} else if ( !R_SurfaceBuffer_EnsureHistory( images, slot, targetWidth, targetHeight ) ) {
+		R_SurfaceBuffer_FreeHistory( images, SURFACE_HISTORY_OCCLUSION );
+	} else if ( !R_SurfaceBuffer_EnsureHistory( images, SURFACE_HISTORY_OCCLUSION, slot, targetWidth, targetHeight ) ) {
 		history = false;
 		historyDecline = "allocation";
 	}
 	status.history = historyDecline;
 	if ( history ) {
-		status.history = R_SurfaceBuffer_BeginHistory( viewDef, frame, images.historyGeneration, block ) ? "on" : "started";
+		status.history = R_SurfaceBuffer_BeginHistory( viewDef, frame, histories.generation, block ) ? "on" : "started";
 	}
 
 	const VkDescriptorSet white = VK_SurfaceBuffer_Descriptor( globalImages->whiteImage );
@@ -899,18 +921,19 @@ static bool VK_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	}
 	idImage *source = images.occlusion.image;
 	if ( history ) {
-		const int write = images.historyWrite[ slot ];
+		const int write = histories.write[ slot ];
+		const surfaceBufferPair_t &last = histories.frames[ slot ][ write ^ 1 ];
 		// History that BeginHistory refused is not read; its image can be new.
 		const bool usable = block.frameInfo[ 1 ] > 0.5f;
 		sets[ 3 ] = VK_SurfaceBuffer_Descriptor( source );
-		sets[ 4 ] = usable ? VK_SurfaceBuffer_Descriptor( images.history[ slot ][ write ^ 1 ][ 0 ] ) : white;
-		sets[ 5 ] = usable ? VK_SurfaceBuffer_Descriptor( images.history[ slot ][ write ^ 1 ][ 1 ] ) : white;
-		if ( !VK_SurfaceBuffer_DrawPass( VK_SURFACE_MODULE_TEMPORAL, images.historyTargets[ slot ][ write ], width, height, sets ) ) {
+		sets[ 4 ] = usable ? VK_SurfaceBuffer_Descriptor( last.images[ 0 ] ) : white;
+		sets[ 5 ] = usable ? VK_SurfaceBuffer_Descriptor( last.images[ 1 ] ) : white;
+		if ( !VK_SurfaceBuffer_DrawPass( VK_SURFACE_MODULE_TEMPORAL, histories.frames[ slot ][ write ].target, width, height, sets ) ) {
 			return false;
 		}
-		source = images.history[ slot ][ write ][ 0 ];
-		images.historyWrite[ slot ] = write ^ 1;
-		R_SurfaceBuffer_EndHistory( viewDef, frame, images.historyGeneration, block );
+		source = histories.frames[ slot ][ write ].images[ 0 ];
+		histories.write[ slot ] = write ^ 1;
+		R_SurfaceBuffer_EndHistory( viewDef, frame, histories.generation, block );
 		sets[ 4 ] = sets[ 5 ] = white;
 	}
 	if ( filtered ) {
@@ -941,6 +964,175 @@ static bool VK_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	status.bent = block.bentInfo[ 0 ] > 0.0f;
 	VK_PostProcess_PublishSurfaceField( viewDef, !sceneLowerOrigin, status.bent );
 	return true;
+}
+
+/*
+===============================================================================
+
+Reflections
+
+===============================================================================
+*/
+
+static VkDescriptorSet VK_SurfaceBuffer_CubeDescriptor( idImage *image ) {
+	const vkImageEntry_t *entry = image != NULL ? VK_Image_GetEntry( image->GetDeviceHandle() ) : NULL;
+	return entry != NULL && entry->isCube ? VK_Exec_ImageDescriptor( image->GetDeviceHandle(), false ) : VK_NULL_HANDLE;
+}
+
+// One ray per texel, its history and its blur: the finished reflections, or
+// NULL when a pass could not draw. Leaves another target bound.
+static idImage *VK_SurfaceBuffer_TraceReflections( const viewDef_t *viewDef, idImage *scene, VkDescriptorSet decals, int width, int height ) {
+	surfaceBufferImages_t &images = vkSurface.images;
+	reflectionBlock_t &block = vkSurface.reflection;
+	surfaceBufferStatus_t &status = vkSurface.status;
+
+	// History before the rays: it chooses this frame's step offsets.
+	const int slot = idMath::ClampInt( 0, SURFACE_HISTORY_SLOTS - 1, viewDef->temporalHistorySlot );
+	const int frame = backEnd.frameCount;
+	const char *historyDecline = R_SurfaceBuffer_HistoryDecline( viewDef, SURFACE_HISTORY_REFLECTION );
+	surfaceHistoryImages_t &histories = images.history[ SURFACE_HISTORY_REFLECTION ];
+	bool history = historyDecline == NULL;
+	if ( !history ) {
+		R_SurfaceBuffer_FreeHistory( images, SURFACE_HISTORY_REFLECTION );
+	} else if ( !R_SurfaceBuffer_EnsureHistory( images, SURFACE_HISTORY_REFLECTION, slot,
+			images.reflection.images[ 0 ]->GetUploadWidth(), images.reflection.images[ 0 ]->GetUploadHeight() ) ) {
+		history = false;
+		historyDecline = "allocation";
+	}
+	status.reflectionHistory = historyDecline;
+	if ( history ) {
+		status.reflectionHistory = R_SurfaceBuffer_BeginHistory( viewDef, frame, histories.generation, block ) ? "on" : "started";
+	}
+
+	const VkDescriptorSet white = VK_SurfaceBuffer_Descriptor( globalImages->whiteImage );
+	VkDescriptorSet cube = VK_SurfaceBuffer_CubeDescriptor( viewDef->roomCube );
+	if ( cube == VK_NULL_HANDLE ) {
+		block.material[ 2 ] = -1.0f;
+		cube = VK_SurfaceBuffer_CubeDescriptor( globalImages->normalCubeMapImage );
+	}
+	VkDescriptorSet sets[ VK_SURFACE_IMAGE_SETS ] = {
+		vkSurface.current.linearDepth, VK_SurfaceBuffer_Descriptor( images.surface.image ),
+		VK_SurfaceBuffer_Descriptor( scene ), cube, white, decals
+	};
+	// A texel that reflects nothing ends early and keeps the cleared value.
+	if ( cube == VK_NULL_HANDLE || !VK_SurfaceBuffer_DrawPass( VK_SURFACE_MODULE_TRACE, images.reflection.target, width, height, sets, true ) ) {
+		return NULL;
+	}
+	idImage *source = images.reflection.images[ 0 ];
+	sets[ 2 ] = white;
+	sets[ 4 ] = VK_SurfaceBuffer_Descriptor( images.reflection.images[ 1 ] );
+	sets[ 5 ] = white;
+	if ( history ) {
+		const int write = histories.write[ slot ];
+		const surfaceBufferPair_t &last = histories.frames[ slot ][ write ^ 1 ];
+		// History that BeginHistory refused is not read; its image can be new.
+		const bool usable = block.frameInfo[ 1 ] > 0.5f;
+		sets[ 2 ] = usable ? VK_SurfaceBuffer_Descriptor( last.images[ 0 ] ) : white;
+		sets[ 3 ] = VK_SurfaceBuffer_Descriptor( source );
+		sets[ 5 ] = usable ? VK_SurfaceBuffer_Descriptor( last.images[ 1 ] ) : white;
+		if ( !VK_SurfaceBuffer_DrawPass( VK_SURFACE_MODULE_REFLECTION_TEMPORAL, histories.frames[ slot ][ write ].target, width, height, sets ) ) {
+			return NULL;
+		}
+		source = histories.frames[ slot ][ write ].images[ 0 ];
+		histories.write[ slot ] = write ^ 1;
+		R_SurfaceBuffer_EndHistory( viewDef, frame, histories.generation, block );
+		sets[ 2 ] = sets[ 5 ] = white;
+	}
+	for ( int axis = 0; axis < 2; axis++ ) {
+		block.passInfo[ 0 ] = axis == 0 ? 1.0f : 0.0f;
+		block.passInfo[ 1 ] = axis == 0 ? 0.0f : 1.0f;
+		sets[ 3 ] = VK_SurfaceBuffer_Descriptor( source );
+		if ( !VK_SurfaceBuffer_DrawPass( VK_SURFACE_MODULE_REFLECTION_FILTER, images.reflectionFilter[ axis ].target, width, height, sets ) ) {
+			return NULL;
+		}
+		source = images.reflectionFilter[ axis ].image;
+	}
+	return source;
+}
+
+/*
+====================
+VK_SurfaceBuffer_DrawReflections
+
+Over the lit opaque scene, before fog, scattered light and translucent
+surfaces.
+====================
+*/
+bool VK_SurfaceBuffer_DrawReflections( const viewDef_t *viewDef, bool &stateChanged ) {
+	surfaceBufferStatus_t &status = vkSurface.status;
+	stateChanged = false;
+	if ( viewDef == NULL || vkSurface.view != viewDef || vkSurface.frame != backEnd.frameCount || !vkSurface.linearDepth
+			|| ( status.consumers & SURFACE_CONSUMER_REFLECTION ) == 0 || !VK_Exec_MainRenderingScopeOpen() ) {
+		return false;
+	}
+	const surfaceBufferView_t &base = vkSurface.current.base;
+	int width, height, targetWidth, targetHeight;
+	R_SurfaceBuffer_ReflectionExtent( base.viewWidth, base.viewHeight, width, height );
+	R_SurfaceBuffer_ReflectionExtent( base.targetWidth, base.targetHeight, targetWidth, targetHeight );
+	stateChanged = true;
+	idRenderTexture *sceneTarget = VK_Exec_ActiveRenderTexture();
+	const int sceneFace = VK_Exec_ActiveCubeFace();
+	idImage *scene = globalImages->currentRenderImage;
+	vkGpuPhaseScope timing( VK_Exec_ActiveCmd(), VK_GPU_PHASE_SURFACE_REFLECTION );
+	bool drawn = false;
+	if ( VK_Exec_CaptureViewColor( viewDef ) && R_SurfaceBuffer_EnsureReflection( vkSurface.images, targetWidth, targetHeight ) ) {
+		idImage *mask = VK_Exec_ActiveDecalSurfaceMask( viewDef );
+		if ( mask != NULL ) {
+			VK_Exec_TransitionImageForSampling( mask );
+		}
+		VK_Exec_TransitionImageForSampling( scene );
+		const VkDescriptorSet decals = VK_SurfaceBuffer_Descriptor( mask != NULL ? mask : globalImages->whiteImage );
+		reflectionBlock_t &block = vkSurface.reflection;
+		R_SurfaceBuffer_ReflectionBlock( viewDef, base.viewWidth, base.viewHeight, block );
+		block.sourceInfo[ 0 ] = static_cast<float>( base.originX );
+		block.sourceInfo[ 1 ] = static_cast<float>( base.originY );
+		block.sourceInfo[ 2 ] = base.topDown ? static_cast<float>( base.targetHeight ) : 0.0f;
+		block.sceneInfo[ 0 ] = 1.0f / static_cast<float>( Max( 1, scene->GetUploadWidth() ) );
+		block.sceneInfo[ 1 ] = 1.0f / static_cast<float>( Max( 1, scene->GetUploadHeight() ) );
+		if ( mask != NULL ) {
+			const float flipped = VK_SurfaceBuffer_FlippedHeight( mask );
+			block.sceneInfo[ 2 ] = flipped > 0.0f ? -flipped : 1.0f;
+			block.sceneInfo[ 3 ] = 1.0f;
+		}
+		block.march[ 2 ] = static_cast<float>( vkSurface.current.depthLevels );
+		block.frameInfo[ 3 ] = status.ownDepth ? 1.0f : 0.0f;
+		idImage *reflections = VK_SurfaceBuffer_TraceReflections( viewDef, scene, decals, width, height );
+		if ( VK_Exec_SetRenderTarget( sceneTarget, sceneFace ) && reflections != NULL ) {
+			const bool lowerOrigin = VK_Exec_ActiveLowerOrigin();
+			const int y = lowerOrigin ? base.originY : VK_Exec_ActiveFramebufferHeight() - base.originY - base.viewHeight;
+			block.passInfo[ 0 ] = static_cast<float>( base.originX );
+			block.passInfo[ 1 ] = static_cast<float>( y );
+			block.passInfo[ 2 ] = lowerOrigin ? 0.0f : 1.0f;
+			block.passInfo[ 3 ] = r_surfaceBufferDebug.GetInteger() == SURFACE_DEBUG_REFLECTION ? 1.0f : 0.0f;
+			const VkDescriptorSet sets[ VK_SURFACE_IMAGE_SETS ] = {
+				vkSurface.current.linearDepth, VK_SurfaceBuffer_Descriptor( vkSurface.images.surface.image ),
+				VK_SurfaceBuffer_Descriptor( scene ), VK_SurfaceBuffer_Descriptor( reflections ),
+				VK_SurfaceBuffer_Descriptor( vkSurface.images.reflection.images[ 1 ] ), decals
+			};
+			drawn = VK_SurfaceBuffer_DrawRect( VK_SURFACE_MODULE_REFLECTION_COMPOSITE, base.originX, y, base.viewWidth, base.viewHeight, sets,
+				GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_ALPHAMASK );
+		}
+	}
+	timing.End();
+	// A pass that failed can have left another target or no scope behind.
+	(void)VK_Exec_SetRenderTarget( sceneTarget, sceneFace );
+	VK_Exec_InvalidateStateCache();
+	if ( drawn ) {
+		VK_Exec_MarkCanonicalWrites();
+		vkSurface.reflectionView = viewDef;
+		vkSurface.reflectionFrame = backEnd.frameCount;
+		status.reflection = true;
+		status.reflectionWidth = width;
+		status.reflectionHeight = height;
+		status.roomCube = vkSurface.reflection.material[ 2 ] >= 0.0f;
+	}
+	R_SurfaceBuffer_CountBytes( vkSurface.images, status );
+	R_SurfaceBuffer_Report( status );
+	return drawn;
+}
+
+bool VK_SurfaceBuffer_DrewReflections( const viewDef_t *viewDef ) {
+	return viewDef != NULL && vkSurface.reflectionView == viewDef && vkSurface.reflectionFrame == backEnd.frameCount;
 }
 
 bool VK_SurfaceBuffer_DrawView( const viewDef_t *viewDef, drawSurf_t **drawSurfs, int numDrawSurfs, bool &stateChanged ) {
@@ -976,6 +1168,7 @@ bool VK_SurfaceBuffer_DrawView( const viewDef_t *viewDef, drawSurf_t **drawSurfs
 		VK_SurfaceBuffer_BeginStatus( viewDef, consumers );
 	}
 	status.merged = merged;
+	R_SurfaceBuffer_FreeUnused( vkSurface.images, consumers );
 	const surfaceBufferView_t &base = vkSurface.current.base;
 	idRenderTexture *sceneTarget = VK_Exec_ActiveRenderTexture();
 	const int sceneFace = VK_Exec_ActiveCubeFace();
@@ -1010,7 +1203,7 @@ bool VK_SurfaceBuffer_DrawView( const viewDef_t *viewDef, drawSurf_t **drawSurfs
 		block.sourceInfo[ 1 ] = static_cast<float>( base.originY );
 		block.frameInfo[ 3 ] = status.ownDepth ? 1.0f : 0.0f;
 		block.filterInfo[ 3 ] = base.topDown ? static_cast<float>( base.targetHeight ) : 0.0f;
-		status.depthLevels = static_cast<int>( block.params[ 3 ] );
+		status.depthLevels = R_SurfaceBuffer_DepthLevels( consumers, block, SURFACE_DEPTH_MIPS );
 		vkSurface.linearDepth = VK_SurfaceBuffer_BuildPyramid( worldDepth );
 		if ( vkSurface.linearDepth && ( consumers & SURFACE_CONSUMER_OCCLUSION ) != 0 ) {
 			vkGpuPhaseScope timing( VK_Exec_ActiveCmd(), VK_GPU_PHASE_SURFACE_OCCLUSION );
@@ -1019,15 +1212,14 @@ bool VK_SurfaceBuffer_DrawView( const viewDef_t *viewDef, drawSurf_t **drawSurfs
 	}
 	const bool restored = VK_Exec_SetRenderTarget( sceneTarget, sceneFace );
 	VK_Exec_InvalidateStateCache();
-	status.bytes = MemoryEstimate( base.targetWidth, base.targetHeight, base.targetWidth, base.targetHeight,
-		status.ownDepth, R_SSAOHalfResolution(), vkSurface.images.history[ 0 ][ 0 ][ 0 ] != NULL );
+	R_SurfaceBuffer_CountBytes( vkSurface.images, status );
 	R_SurfaceBuffer_Report( status );
 	return field && restored;
 }
 
 bool VK_SurfaceBuffer_DrawDebug( const viewDef_t *viewDef ) {
 	const int show = r_surfaceBufferDebug.GetInteger();
-	if ( show == 0 || vkSurface.view != viewDef || vkSurface.frame != backEnd.frameCount || !vkSurface.linearDepth ) {
+	if ( show == 0 || show == SURFACE_DEBUG_REFLECTION || vkSurface.view != viewDef || vkSurface.frame != backEnd.frameCount || !vkSurface.linearDepth ) {
 		return false;
 	}
 	const surfaceBufferView_t &base = vkSurface.current.base;

@@ -240,10 +240,40 @@ static void TestReport() {
 		}
 	}
 	CHECK( std::strcmp( DeclineName( -1 ), "unknown" ) == 0, "a bad reason does not read past the table" );
-	const size_t plain = MemoryEstimate( 1920, 1080, 1920, 1080, false, true, false );
+	surfaceUse_t use = {};
+	use.occlusion = use.halfOcclusion = true;
+	const size_t plain = MemoryEstimate( 1920, 1080, use );
 	// The surface image, five depth levels of 1920x1088 down, two half-size occlusion images.
 	CHECK( plain == (size_t)16588800 + 11130240 + 8294400, "1080p with half-size occlusion is 36 MB" );
-	CHECK( MemoryEstimate( 1920, 1080, 1920, 1080, true, false, true ) > plain, "options add to the estimate" );
+	use.reflection = use.halfReflection = true;
+	const size_t reflecting = MemoryEstimate( 1920, 1080, use );
+	CHECK( reflecting - plain == (size_t)4 * 960 * 540 * 8, "half-size reflections add four images" );
+	use.reflectionHistory = true;
+	CHECK( MemoryEstimate( 1920, 1080, use ) - reflecting == (size_t)4 * 960 * 540 * 8, "their history adds four more" );
+	use.occlusion = use.reflection = false;
+	CHECK( MemoryEstimate( 1920, 1080, use ) == (size_t)16588800 + 11130240, "without a consumer only the buffer is left" );
+}
+
+static void TestReflection() {
+	CHECK( std::fabs( FresnelReflectance( 0.0f, 0.2f, 1.0f ) - 0.04f ) < 1.0e-6f, "a dielectric reflects 4% head on" );
+	CHECK( std::fabs( FresnelReflectance( 1.0f, 0.2f, 1.0f ) - 0.96f ) < 1.0e-6f, "a metal reflects nearly all of it" );
+	CHECK( std::fabs( FresnelReflectance( 0.0f, 0.2f, 0.0f ) - 0.8f ) < 1.0e-6f, "roughness lowers the grazing reflection" );
+	CHECK( FresnelReflectance( 1.0f, 1.0f, 0.0f ) >= FresnelReflectance( 1.0f, 1.0f, 1.0f ) - 1.0e-6f, "a rough metal does not darken at its rim" );
+	float last = 2.0f;
+	for ( int i = 0; i <= 20; i++ ) {
+		const float value = FresnelReflectance( 0.0f, 0.3f, (float)i / 20.0f );
+		CHECK( value <= last && value >= 0.04f - 1.0e-6f, "Fresnel falls from the rim to the centre" );
+		last = value;
+	}
+	CHECK( GlossWeight( 0.1f, 0.6f ) == 1.0f && GlossWeight( 0.6f, 0.6f ) == 0.0f && GlossWeight( 0.9f, 0.6f ) == 0.0f,
+		"a surface past the roughest reflecting one shows nothing" );
+	CHECK( GlossWeight( 0.45f, 0.6f ) > 0.0f && GlossWeight( 0.45f, 0.6f ) < 1.0f, "and it fades to that" );
+	CHECK( ReflectionSpread( 0.0f, 100.0f, 100.0f, 500.0f ) == 0.0f, "a mirror stays sharp" );
+	CHECK( ReflectionSpread( 0.5f, 0.0f, 100.0f, 500.0f ) == 0.0f, "contact stays sharp" );
+	CHECK( ReflectionSpread( 0.5f, 200.0f, 100.0f, 500.0f ) > ReflectionSpread( 0.5f, 50.0f, 100.0f, 500.0f ), "a farther object blurs more" );
+	CHECK( ReflectionSpread( 0.5f, 100.0f, 100.0f, 500.0f ) > ReflectionSpread( 0.3f, 100.0f, 100.0f, 500.0f ), "a rougher surface blurs more" );
+	CHECK( ScaledExtent( 1080, true ) == 540 && ScaledExtent( 1081, true ) == 541 && ScaledExtent( 1081, false ) == 1081, "half size rounds up" );
+	CHECK( sizeof( reflectionBlock_t ) == 15 * 16, "the reflection block is fifteen rows" );
 }
 
 int main() {
@@ -253,6 +283,7 @@ int main() {
 	TestArcs();
 	TestHistory();
 	TestReport();
+	TestReflection();
 	if ( g_failures != 0 ) {
 		std::fprintf( stderr, "%d surface buffer core checks failed\n", g_failures );
 		return 1;

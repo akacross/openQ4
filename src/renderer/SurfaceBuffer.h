@@ -15,6 +15,10 @@ extern idCVar r_surfaceBufferDebug;		// show one of its inputs
 extern idCVar r_gtaoDepthMips;			// march the prefiltered depth levels
 extern idCVar r_gtaoBentNormals;		// how far ambient lookups follow the bent normal, 0 off
 extern idCVar r_gtaoTemporal;			// accumulate GTAO over frames
+extern idCVar r_screenReflectionResolution;		// 1 full, 2 half size rays
+extern idCVar r_screenReflectionMaxRoughness;	// from here on nothing reflects
+extern idCVar r_screenReflectionTemporal;		// accumulate reflections over frames
+extern idCVar r_screenReflectionRoomCubes;		// rays that find nothing read the room's baked cube
 
 // The surfaceConsumer_t bits that ask for the buffer in this view. A new
 // consumer adds its test here and nowhere else.
@@ -64,19 +68,46 @@ void		R_SurfaceBuffer_BeginView( const viewDef_t *viewDef, int frame );
 // own images (sourceInfo.xyz) and per pass (filterInfo).
 void		R_SurfaceBuffer_OcclusionBlock( const viewDef_t *viewDef, int viewWidth, int viewHeight,
 				openq4::surface_buffer::occlusionBlock_t &block );
+// Levels of the depth pyramid the view's consumers march, at most available.
+int			R_SurfaceBuffer_DepthLevels( int consumers, const openq4::surface_buffer::occlusionBlock_t &block, int available );
 // Size of the occlusion target.
 void		R_SurfaceBuffer_OcclusionExtent( int viewWidth, int viewHeight, int &width, int &height );
 
-// The camera half of the occlusion history. Begin fills frameInfo.yz,
-// reproject and previousProjection and tells whether last frame's textures
-// (generation: a number the owner changes when it creates them) may be read;
-// End records this frame.
-static const int SURFACE_HISTORY_SLOTS = 2;	// viewDef_t::temporalHistorySlot
-const char *R_SurfaceBuffer_HistoryDecline( const viewDef_t *viewDef );	// NULL when the view keeps one
+// The same for the reflection passes: an owner fills sourceInfo.xyz, sceneInfo,
+// march[2], frameInfo[3] and passInfo.
+void		R_SurfaceBuffer_ReflectionBlock( const viewDef_t *viewDef, int viewWidth, int viewHeight,
+				openq4::surface_buffer::reflectionBlock_t &block );
+void		R_SurfaceBuffer_ReflectionExtent( int viewWidth, int viewHeight, int &width, int &height );
+
+// The baked cube of the room a main view stands in, for rays that leave the
+// screen and for glass. The front end selects it (viewDef_t::roomCube): it can
+// load an image. bakeRoomCubes writes them.
+void		R_SurfaceBuffer_SelectRoomCube( viewDef_t *viewDef );
+void		R_SurfaceBuffer_RoomCubeName( const idRenderWorldLocal *world, int area, idStr &name );
+// Forgets which rooms have a cube: after a bake, and at a map change.
+void		R_SurfaceBuffer_ForgetRoomCubes( void );
+// The cube a reflecting stage of the view draws with: its own, or the room's.
+idImage *	R_SurfaceBuffer_StageCube( const viewDef_t *viewDef, const textureStage_t *texture, idImage *image );
+
+// The histories a view keeps, one of each per viewDef_t::temporalHistorySlot.
+// Begin fills frameInfo.yz, reproject and previousProjection of the block and
+// tells whether last frame's textures (generation: a number the owner changes
+// when it creates them) may be read; End records this frame.
+static const int SURFACE_HISTORY_SLOTS = 2;
+enum surfaceHistory_t {
+	SURFACE_HISTORY_OCCLUSION,
+	SURFACE_HISTORY_REFLECTION,
+	SURFACE_HISTORY_COUNT
+};
+const char *R_SurfaceBuffer_HistoryDecline( const viewDef_t *viewDef, int history );	// NULL when the view keeps one
 bool		R_SurfaceBuffer_BeginHistory( const viewDef_t *viewDef, int frame, int generation,
 				openq4::surface_buffer::occlusionBlock_t &block );
+bool		R_SurfaceBuffer_BeginHistory( const viewDef_t *viewDef, int frame, int generation,
+				openq4::surface_buffer::reflectionBlock_t &block );
 void		R_SurfaceBuffer_EndHistory( const viewDef_t *viewDef, int frame, int generation,
 				const openq4::surface_buffer::occlusionBlock_t &block );
+void		R_SurfaceBuffer_EndHistory( const viewDef_t *viewDef, int frame, int generation,
+				const openq4::surface_buffer::reflectionBlock_t &block );
 void		R_SurfaceBuffer_ResetHistory( void );
 
 // The images both owners draw into. They exist only while the buffer is used.
@@ -85,16 +116,28 @@ typedef struct surfaceBufferTarget_s {
 	idRenderTexture *	target;
 } surfaceBufferTarget_t;
 
+// A target of two images: what a pass found, and what the next one needs to
+// know about it.
+typedef struct surfaceBufferPair_s {
+	idImage *			images[2];
+	idRenderTexture *	target;
+} surfaceBufferPair_t;
+
+typedef struct surfaceHistoryImages_s {
+	surfaceBufferPair_t	frames[SURFACE_HISTORY_SLOTS][2];	// ping-pong
+	int					write[SURFACE_HISTORY_SLOTS];
+	int					generation;			// changes whenever an image is made anew
+} surfaceHistoryImages_t;
+
 typedef struct surfaceBufferImages_s {
 	surfaceBufferTarget_t surface;				// its target is made for one depth image
 	idImage *			ownDepth;
 	const idImage *		boundDepth;
 	surfaceBufferTarget_t occlusion;
 	surfaceBufferTarget_t filter;
-	idImage *			history[SURFACE_HISTORY_SLOTS][2][2];	// ping-pong of { value, info }
-	idRenderTexture *	historyTargets[SURFACE_HISTORY_SLOTS][2];
-	int					historyWrite[SURFACE_HISTORY_SLOTS];
-	int					historyGeneration;		// changes whenever a history image is made anew
+	surfaceBufferPair_t	reflection;				// color, and hit distance with its surface
+	surfaceBufferTarget_t reflectionFilter[2];
+	surfaceHistoryImages_t history[SURFACE_HISTORY_COUNT];
 	bool				allocated;
 } surfaceBufferImages_t;
 
@@ -104,8 +147,12 @@ bool		R_SurfaceBuffer_EnsureSurface( surfaceBufferImages_t &images, idImage *sce
 // The surface image alone, for an owner that binds it beside attachments no
 // render texture describes.
 bool		R_SurfaceBuffer_EnsureSurfaceImage( surfaceBufferImages_t &images, int width, int height );
-bool		R_SurfaceBuffer_EnsureHistory( surfaceBufferImages_t &images, int slot, int width, int height );
-void		R_SurfaceBuffer_FreeHistory( surfaceBufferImages_t &images );
+bool		R_SurfaceBuffer_EnsureHistory( surfaceBufferImages_t &images, int history, int slot, int width, int height );
+void		R_SurfaceBuffer_FreeHistory( surfaceBufferImages_t &images, int history );
+bool		R_SurfaceBuffer_EnsureReflection( surfaceBufferImages_t &images, int width, int height );
+void		R_SurfaceBuffer_FreeReflection( surfaceBufferImages_t &images );
+// What none of these surfaceConsumer_t draws with.
+void		R_SurfaceBuffer_FreeUnused( surfaceBufferImages_t &images, int consumers );
 void		R_SurfaceBuffer_FreeImages( surfaceBufferImages_t &images );
 // The same once the image manager may have deleted the images.
 void		R_SurfaceBuffer_ForgetImages( surfaceBufferImages_t &images );
@@ -127,10 +174,16 @@ typedef struct surfaceBufferStatus_s {
 	int			occlusionWidth, occlusionHeight;
 	int			depthLevels;
 	const char *history;			// "on", "started", "off" or why not
+	bool		reflection;			// drawn over the lit view
+	int			reflectionWidth, reflectionHeight;
+	const char *reflectionHistory;
+	bool		roomCube;
 	size_t		bytes;
 } surfaceBufferStatus_t;
 
 void		R_SurfaceBuffer_Report( const surfaceBufferStatus_t &status );
+// Fills status.bytes for the images the view's passes keep.
+void		R_SurfaceBuffer_CountBytes( const surfaceBufferImages_t &images, surfaceBufferStatus_t &status );
 void		R_SurfaceBuffer_Info_f( const idCmdArgs &args );
 
 // What a pass outside the owner reads. The view starts at originX, originY,
@@ -147,6 +200,10 @@ typedef struct surfaceBufferView_s {
 
 bool		RB_SurfaceBuffer_Get( const viewDef_t *viewDef, surfaceBufferView_t &out );
 unsigned int RB_SurfaceBuffer_LinearDepth( const viewDef_t *viewDef, int &levels );	// R32F view depth, -1 for none; 0 when not built
+// The view's reflections over its lit opaque scene; false leaves them to the
+// presentation tail (r_rendererSSR without the buffer).
+bool		RB_SurfaceBuffer_DrawReflections( void );
+bool		RB_SurfaceBuffer_DrewReflections( const viewDef_t *viewDef );
 void		RB_SurfaceBuffer_Shutdown( void );
 
 #endif

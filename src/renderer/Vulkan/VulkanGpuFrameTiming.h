@@ -53,6 +53,7 @@ enum vkGpuPhase_t {
 	VK_GPU_PHASE_SURFACE_FILL,			// its own pass; the merged one is part of the world depth
 	VK_GPU_PHASE_SURFACE_DEPTH,			// linear depth and its levels
 	VK_GPU_PHASE_SURFACE_OCCLUSION,		// occlusion, history, filter and field
+	VK_GPU_PHASE_SURFACE_REFLECTION,	// scene copy, rays, history, filter and composite
 	VK_GPU_PHASE_COUNT
 };
 bool VK_GpuPhaseTiming_Begin( VkCommandBuffer commandBuffer, vkGpuPhase_t phase );

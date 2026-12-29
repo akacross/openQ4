@@ -40,6 +40,11 @@ void			VK_SurfaceBuffer_EndPrepass( void );
 // buffer; false leaves it to VK_PostProcess_PrepareSSAOField. The caller
 // re-establishes its draw state when stateChanged.
 bool			VK_SurfaceBuffer_DrawView( const viewDef_t *viewDef, drawSurf_t **drawSurfs, int numDrawSurfs, bool &stateChanged );
+// The view's reflections over its lit opaque scene; true when they are in it.
+// The caller re-establishes its draw state when stateChanged. False leaves them
+// to the presentation tail (r_rendererSSR without the buffer).
+bool			VK_SurfaceBuffer_DrawReflections( const viewDef_t *viewDef, bool &stateChanged );
+bool			VK_SurfaceBuffer_DrewReflections( const viewDef_t *viewDef );
 // r_surfaceBufferDebug over the lit view; true when it drew.
 bool			VK_SurfaceBuffer_DrawDebug( const viewDef_t *viewDef );
 

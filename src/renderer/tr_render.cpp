@@ -32,6 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "tr_local.h"
 #include "draw_pbr.h"
 #include "PBRNativeContract.h"
+#include "SurfaceBuffer.h"
 
 /*
 
@@ -597,7 +598,7 @@ void RB_BindVariableStageImage( const textureStage_t *texture, const float *shad
 	} else {
 		//FIXME: see why image is invalid
 		if (texture->image) {
-			texture->image->Bind();
+			R_SurfaceBuffer_StageCube( backEnd.viewDef, texture, texture->image )->Bind();
 		}
 	}
 }

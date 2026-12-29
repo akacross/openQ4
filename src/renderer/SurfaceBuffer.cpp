@@ -1,8 +1,9 @@
 // Copyright (C) 2026 DarkMatter Productions
 //
 // The surface buffer (REN-23): what both backends decide alike. Which views
-// have it, which surfaces it holds, what their materials put into it, and the
-// camera history of the occlusion it feeds.
+// have it, which surfaces it holds, what their materials put into it, the
+// camera histories of the occlusion and the reflections it feeds, and the baked
+// room cubes behind the reflections.
 
 #include "tr_local.h"
 #include "PBRNativeContract.h"
@@ -13,19 +14,34 @@
 
 using namespace openq4::surface_buffer;
 
+// TemporalPresentation.cpp: they set the presentation tail's reflections too.
+extern idCVar r_screenReflectionIntensity;
+extern idCVar r_screenReflectionMaxDistance;
+extern idCVar r_screenReflectionSteps;
+
 idCVar r_surfaceBuffer( "r_surfaceBuffer", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
 	"draw the bump normals, roughness and metalness of the main view into a surface buffer while an effect uses it: with r_ssao, r_ssaoMethod 2 (GTAO) and 3 (its reference) then follow real surface detail instead of normals rebuilt from depth" );
 idCVar r_surfaceBufferMerge( "r_surfaceBufferMerge", "1", CVAR_RENDERER | CVAR_BOOL,
 	"Vulkan: fill the surface buffer inside the depth prepass where the view allows it; 0 always draws it in a pass of its own" );
 idCVar r_surfaceBufferDebug( "r_surfaceBufferDebug", "0", CVAR_RENDERER | CVAR_INTEGER,
-	"show the surface buffer: 1 normals, 2 roughness, 3 metalness, 4 surface kind (green still, blue moving, red view weapon), 5 bent normals, 6 occlusion, 7 to 11 the depth levels GTAO marches",
-	0, 11, idCmdSystem::ArgCompletion_Integer<0,11> );
+	"show the surface buffer: 1 normals, 2 roughness, 3 metalness, 4 surface kind (green still, blue moving, red view weapon), 5 bent normals, 6 occlusion, 7 to 11 the depth levels GTAO marches, 12 the reflections alone",
+	0, 12, idCmdSystem::ArgCompletion_Integer<0,12> );
 idCVar r_gtaoDepthMips( "r_gtaoDepthMips", "1", CVAR_RENDERER | CVAR_BOOL,
 	"with r_surfaceBuffer: distant GTAO samples read prefiltered depth levels; 0 reads full-size depth for every sample" );
 idCVar r_gtaoBentNormals( "r_gtaoBentNormals", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
 	"with r_surfaceBuffer: how far baked and environment ambient light is looked up along the unoccluded direction GTAO finds instead of the surface normal; 0 leaves ambient lookups alone", 0.0f, 1.0f );
 idCVar r_gtaoTemporal( "r_gtaoTemporal", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
 	"with r_surfaceBuffer: accumulate GTAO over the last frames, which steadies it and averages more sample directions" );
+
+idCVar r_screenReflectionResolution( "r_screenReflectionResolution", "2", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER,
+	"with r_surfaceBuffer and r_rendererSSR: 1 traces one reflection ray per pixel, 2 one per 2x2 pixels",
+	1, 2, idCmdSystem::ArgCompletion_Integer<1,2> );
+idCVar r_screenReflectionMaxRoughness( "r_screenReflectionMaxRoughness", "0.6", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT,
+	"with r_surfaceBuffer and r_rendererSSR: surfaces this rough or rougher reflect nothing; reflections fade out from three fifths of it", 0.1f, 1.0f );
+idCVar r_screenReflectionTemporal( "r_screenReflectionTemporal", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+	"with r_surfaceBuffer and r_rendererSSR: accumulate reflections over the last frames" );
+idCVar r_screenReflectionRoomCubes( "r_screenReflectionRoomCubes", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
+	"with r_surfaceBuffer and r_rendererSSR: where a map has cube maps from bakeRoomCubes, reflections show the room's cube wherever the screen does not hold what they need, and so does glass; authored reflection probes come first" );
 
 static const float SURFACE_HISTORY_FRAMES = 8.0f;
 // A sample reads level floor( log2( its distance in pixels ) - this ): texels a
@@ -47,6 +63,9 @@ int R_SurfaceBuffer_Consumers( const viewDef_t *viewDef ) {
 	if ( r_ssao.GetBool() && ( method == SSAO_METHOD_GTAO || method == SSAO_METHOD_REFERENCE )
 			&& r_ssaoRadius.GetFloat() > 0.0f && r_ssaoIntensity.GetFloat() > 0.0f ) {
 		consumers |= SURFACE_CONSUMER_OCCLUSION;
+	}
+	if ( r_rendererModernQuality.GetBool() && r_rendererSSR.GetBool() && r_screenReflectionIntensity.GetFloat() > 0.0f ) {
+		consumers |= SURFACE_CONSUMER_REFLECTION;
 	}
 	if ( r_surfaceBufferDebug.GetInteger() != 0 ) {
 		consumers |= SURFACE_CONSUMER_DEBUG;
@@ -445,24 +464,48 @@ bool R_SurfaceBuffer_PolygonOffset( const drawSurf_t *surf, int stage, float &un
 /*
 ===============================================================================
 
-Occlusion uniforms and history
+Uniforms and histories
 
 ===============================================================================
 */
 
 void R_SurfaceBuffer_OcclusionExtent( int viewWidth, int viewHeight, int &width, int &height ) {
-	const bool half = R_SSAOHalfResolution();
-	width = half ? ( viewWidth + 1 ) / 2 : viewWidth;
-	height = half ? ( viewHeight + 1 ) / 2 : viewHeight;
+	width = ScaledExtent( viewWidth, R_SSAOHalfResolution() );
+	height = ScaledExtent( viewHeight, R_SSAOHalfResolution() );
+}
+
+static bool R_SurfaceBuffer_HalfReflection( void ) {
+	return r_screenReflectionResolution.GetInteger() != 1;
+}
+
+void R_SurfaceBuffer_ReflectionExtent( int viewWidth, int viewHeight, int &width, int &height ) {
+	width = ScaledExtent( viewWidth, R_SurfaceBuffer_HalfReflection() );
+	height = ScaledExtent( viewHeight, R_SurfaceBuffer_HalfReflection() );
+}
+
+static void R_SurfaceBuffer_ProjectionBlock( const viewDef_t *viewDef, float projection[4] ) {
+	projection[0] = 1.0f / viewDef->projectionMatrix[0];
+	projection[1] = 1.0f / viewDef->projectionMatrix[5];
+	projection[2] = viewDef->projectionMatrix[8];
+	projection[3] = viewDef->projectionMatrix[9];
+}
+
+// The world space's model-view matrix is a rotation and a translation, so its
+// rows are the columns of the way back.
+static void R_SurfaceBuffer_ViewToWorld( const viewDef_t *viewDef, float viewToWorld[3][4] ) {
+	const float *modelView = viewDef->worldSpace.modelViewMatrix;
+	for ( int row = 0; row < 3; row++ ) {
+		viewToWorld[row][0] = modelView[row * 4 + 0];
+		viewToWorld[row][1] = modelView[row * 4 + 1];
+		viewToWorld[row][2] = modelView[row * 4 + 2];
+		viewToWorld[row][3] = viewDef->renderView.vieworg[row];
+	}
 }
 
 void R_SurfaceBuffer_OcclusionBlock( const viewDef_t *viewDef, int viewWidth, int viewHeight, occlusionBlock_t &block ) {
 	memset( &block, 0, sizeof( block ) );
 	const float *projection = viewDef->projectionMatrix;
-	block.projection[0] = 1.0f / projection[0];
-	block.projection[1] = 1.0f / projection[5];
-	block.projection[2] = projection[8];
-	block.projection[3] = projection[9];
+	R_SurfaceBuffer_ProjectionBlock( viewDef, block.projection );
 	block.depthInfo[0] = 0.5f * ( projection[10] - 1.0f );
 	block.depthInfo[1] = -0.5f * projection[14];
 	block.depthInfo[2] = r_ssaoMaxDistance.GetFloat();
@@ -488,16 +531,33 @@ void R_SurfaceBuffer_OcclusionBlock( const viewDef_t *viewDef, int viewWidth, in
 	block.bentInfo[3] = SURFACE_LEVEL_BIAS;
 	block.frameInfo[0] = method[1];
 	block.frameInfo[2] = SURFACE_HISTORY_FRAMES;
+	R_SurfaceBuffer_ViewToWorld( viewDef, block.viewToWorld );
+}
 
-	// The world space's model-view matrix is a rotation and a translation, so
-	// its rows are the columns of the way back.
-	const float *modelView = viewDef->worldSpace.modelViewMatrix;
-	for ( int row = 0; row < 3; row++ ) {
-		block.viewToWorld[row][0] = modelView[row * 4 + 0];
-		block.viewToWorld[row][1] = modelView[row * 4 + 1];
-		block.viewToWorld[row][2] = modelView[row * 4 + 2];
-		block.viewToWorld[row][3] = viewDef->renderView.vieworg[row];
-	}
+int R_SurfaceBuffer_DepthLevels( int consumers, const occlusionBlock_t &block, int available ) {
+	const int occlusion = static_cast<int>( block.params[3] );
+	const int levels = ( consumers & SURFACE_CONSUMER_REFLECTION ) != 0 ? SURFACE_DEPTH_MIPS : occlusion;
+	return Min( levels, available );
+}
+
+void R_SurfaceBuffer_ReflectionBlock( const viewDef_t *viewDef, int viewWidth, int viewHeight, reflectionBlock_t &block ) {
+	memset( &block, 0, sizeof( block ) );
+	R_SurfaceBuffer_ProjectionBlock( viewDef, block.projection );
+	int width, height;
+	R_SurfaceBuffer_ReflectionExtent( viewWidth, viewHeight, width, height );
+	block.viewInfo[0] = static_cast<float>( viewWidth );
+	block.viewInfo[1] = static_cast<float>( viewHeight );
+	block.viewInfo[2] = static_cast<float>( width );
+	block.viewInfo[3] = static_cast<float>( height );
+	block.sourceInfo[3] = R_SurfaceBuffer_HalfReflection() ? 2.0f : 1.0f;
+	block.march[0] = r_screenReflectionMaxDistance.GetFloat();
+	block.march[1] = static_cast<float>( SURFACE_REFLECTION_STEP_SCALE * r_screenReflectionSteps.GetInteger() );
+	block.march[3] = 0.5f * static_cast<float>( viewHeight ) * idMath::Fabs( viewDef->projectionMatrix[5] );
+	block.material[0] = r_screenReflectionIntensity.GetFloat() / SURFACE_REFLECTION_UNIT_INTENSITY;
+	block.material[1] = r_screenReflectionMaxRoughness.GetFloat();
+	block.material[2] = viewDef->roomCube != NULL ? static_cast<float>( Max( 1, viewDef->roomCube->GetOpts().numLevels ) - 1 ) : -1.0f;
+	block.frameInfo[2] = SURFACE_HISTORY_FRAMES;
+	R_SurfaceBuffer_ViewToWorld( viewDef, block.viewToWorld );
 }
 
 typedef struct surfaceCameraHistory_s {
@@ -511,13 +571,13 @@ typedef struct surfaceCameraHistory_s {
 	float						viewInfo[4];
 } surfaceCameraHistory_t;
 
-static surfaceCameraHistory_t surfaceCameras[SURFACE_HISTORY_SLOTS];
+static surfaceCameraHistory_t surfaceCameras[SURFACE_HISTORY_COUNT][SURFACE_HISTORY_SLOTS];
 
-const char *R_SurfaceBuffer_HistoryDecline( const viewDef_t *viewDef ) {
-	if ( !r_gtaoTemporal.GetBool() ) {
+const char *R_SurfaceBuffer_HistoryDecline( const viewDef_t *viewDef, int history ) {
+	if ( !( history == SURFACE_HISTORY_REFLECTION ? r_screenReflectionTemporal : r_gtaoTemporal ).GetBool() ) {
 		return "off";
 	}
-	if ( R_SSAOMethod() == SSAO_METHOD_REFERENCE ) {
+	if ( history == SURFACE_HISTORY_OCCLUSION && R_SSAOMethod() == SSAO_METHOD_REFERENCE ) {
 		return "reference";
 	}
 	if ( viewDef->splitscreenActive ) {
@@ -532,8 +592,9 @@ const char *R_SurfaceBuffer_HistoryDecline( const viewDef_t *viewDef ) {
 	return NULL;
 }
 
-bool R_SurfaceBuffer_BeginHistory( const viewDef_t *viewDef, int frame, int generation, occlusionBlock_t &block ) {
-	const surfaceCameraHistory_t &history = surfaceCameras[R_SurfaceBuffer_Slot( viewDef )];
+template<typename block_t>
+static bool R_SurfaceBuffer_BeginCamera( int which, const viewDef_t *viewDef, int frame, int generation, block_t &block ) {
+	const surfaceCameraHistory_t &history = surfaceCameras[which][R_SurfaceBuffer_Slot( viewDef )];
 	// The filter averages the sixteen patterns of one frame. A golden fraction
 	// of all sixteen per frame gives each texel slices far apart over the
 	// frames it keeps.
@@ -572,8 +633,9 @@ bool R_SurfaceBuffer_BeginHistory( const viewDef_t *viewDef, int frame, int gene
 	return true;
 }
 
-void R_SurfaceBuffer_EndHistory( const viewDef_t *viewDef, int frame, int generation, const occlusionBlock_t &block ) {
-	surfaceCameraHistory_t &history = surfaceCameras[R_SurfaceBuffer_Slot( viewDef )];
+template<typename block_t>
+static void R_SurfaceBuffer_EndCamera( int which, const viewDef_t *viewDef, int frame, int generation, const block_t &block ) {
+	surfaceCameraHistory_t &history = surfaceCameras[which][R_SurfaceBuffer_Slot( viewDef )];
 	history.valid = true;
 	history.frame = frame;
 	history.generation = generation;
@@ -584,12 +646,133 @@ void R_SurfaceBuffer_EndHistory( const viewDef_t *viewDef, int frame, int genera
 	memcpy( history.viewInfo, block.viewInfo, sizeof( history.viewInfo ) );
 }
 
+bool R_SurfaceBuffer_BeginHistory( const viewDef_t *viewDef, int frame, int generation, occlusionBlock_t &block ) {
+	return R_SurfaceBuffer_BeginCamera( SURFACE_HISTORY_OCCLUSION, viewDef, frame, generation, block );
+}
+
+bool R_SurfaceBuffer_BeginHistory( const viewDef_t *viewDef, int frame, int generation, reflectionBlock_t &block ) {
+	const bool usable = R_SurfaceBuffer_BeginCamera( SURFACE_HISTORY_REFLECTION, viewDef, frame, generation, block );
+	// The reflection pass turns its step offsets by a fraction of one step.
+	block.frameInfo[0] /= 16.0f;
+	return usable;
+}
+
+void R_SurfaceBuffer_EndHistory( const viewDef_t *viewDef, int frame, int generation, const occlusionBlock_t &block ) {
+	R_SurfaceBuffer_EndCamera( SURFACE_HISTORY_OCCLUSION, viewDef, frame, generation, block );
+}
+
+void R_SurfaceBuffer_EndHistory( const viewDef_t *viewDef, int frame, int generation, const reflectionBlock_t &block ) {
+	R_SurfaceBuffer_EndCamera( SURFACE_HISTORY_REFLECTION, viewDef, frame, generation, block );
+}
+
 void R_SurfaceBuffer_ResetHistory( void ) {
 	for ( int i = 0; i < SURFACE_HISTORY_SLOTS; i++ ) {
-		surfaceCameras[i].valid = false;
+		for ( int which = 0; which < SURFACE_HISTORY_COUNT; which++ ) {
+			surfaceCameras[which][i].valid = false;
+		}
 		surfacePoses[i].frame = -1;
 		surfacePoses[i].world = NULL;
 	}
+}
+
+/*
+===============================================================================
+
+Room cubes
+
+===============================================================================
+*/
+
+enum surfaceRoomState_t {
+	SURFACE_ROOM_UNKNOWN,
+	SURFACE_ROOM_BARE,
+	SURFACE_ROOM_BAKED
+};
+
+typedef struct surfaceRooms_s {
+	const idRenderWorldLocal *	world;
+	idStr						map;
+	idList<byte>				states;		// surfaceRoomState_t per portal area
+	int							area;		// of the image
+	idImage *					image;
+} surfaceRooms_t;
+
+static surfaceRooms_t surfaceRooms;
+
+void R_SurfaceBuffer_ForgetRoomCubes( void ) {
+	surfaceRooms.world = NULL;
+	surfaceRooms.map.Clear();
+	surfaceRooms.states.Clear();
+	surfaceRooms.area = -1;
+	surfaceRooms.image = NULL;
+}
+
+void R_SurfaceBuffer_RoomCubeName( const idRenderWorldLocal *world, int area, idStr &name ) {
+	idStr map = world->mapName;
+	map.BackSlashesToSlashes();
+	map.StripFileExtension();
+	map.StripLeadingOnce( "maps/" );
+	name = va( "env/rooms/%s/area%i", map.c_str(), area );
+}
+
+static bool R_SurfaceBuffer_ViewHasProbe( const viewDef_t *viewDef ) {
+	if ( !r_rendererReflectionProbes.GetBool() ) {
+		return false;
+	}
+	for ( const viewLight_t *light = viewDef->viewLights; light != NULL; light = light->next ) {
+		if ( light->lightShader != NULL && light->lightShader->HasSpecularProbe() ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void R_SurfaceBuffer_SelectRoomCube( viewDef_t *viewDef ) {
+	viewDef->roomCube = NULL;
+	if ( !r_screenReflectionRoomCubes.GetBool() || ( R_SurfaceBuffer_Consumers( viewDef ) & SURFACE_CONSUMER_REFLECTION ) == 0
+			|| R_SurfaceBuffer_Decline( viewDef ) != SURFACE_DECLINE_NONE ) {
+		return;
+	}
+	const idRenderWorldLocal *world = viewDef->renderWorld;
+	const int area = viewDef->areaNum;
+	if ( world == NULL || area < 0 || area >= world->numPortalAreas || R_SurfaceBuffer_ViewHasProbe( viewDef ) ) {
+		return;
+	}
+	if ( surfaceRooms.world != world || surfaceRooms.map != world->mapName || surfaceRooms.states.Num() != world->numPortalAreas ) {
+		R_SurfaceBuffer_ForgetRoomCubes();
+		surfaceRooms.world = world;
+		surfaceRooms.map = world->mapName;
+		surfaceRooms.states.SetNum( world->numPortalAreas );
+		memset( surfaceRooms.states.Ptr(), SURFACE_ROOM_UNKNOWN, surfaceRooms.states.Num() );
+	}
+	byte &state = surfaceRooms.states[area];
+	if ( state == SURFACE_ROOM_BARE ) {
+		return;
+	}
+	if ( surfaceRooms.area != area || surfaceRooms.image == NULL || !surfaceRooms.image->IsLoaded() ) {
+		idStr name;
+		R_SurfaceBuffer_RoomCubeName( world, area, name );
+		if ( state == SURFACE_ROOM_UNKNOWN ) {
+			state = fileSystem->ReadFile( va( "%s_px.tga", name.c_str() ), NULL, NULL ) > 0 ? SURFACE_ROOM_BAKED : SURFACE_ROOM_BARE;
+		}
+		if ( state == SURFACE_ROOM_BARE ) {
+			return;
+		}
+		surfaceRooms.image = globalImages->ImageFromFile( name.c_str(), TF_LINEAR, TR_CLAMP, TD_HIGH_QUALITY, CF_NATIVE, false );
+		surfaceRooms.area = area;
+	}
+	if ( surfaceRooms.image == NULL || !surfaceRooms.image->IsLoaded() || surfaceRooms.image->IsDefaulted()
+			|| surfaceRooms.image->GetOpts().textureType != TT_CUBIC ) {
+		state = SURFACE_ROOM_BARE;
+		surfaceRooms.image = NULL;
+		return;
+	}
+	viewDef->roomCube = surfaceRooms.image;
+}
+
+idImage *R_SurfaceBuffer_StageCube( const viewDef_t *viewDef, const textureStage_t *texture, idImage *image ) {
+	return viewDef != NULL && viewDef->roomCube != NULL && texture->texgen == TG_REFLECT_CUBE
+		&& texture->cinematic == NULL && texture->dynamic == DI_STATIC ? viewDef->roomCube : image;
 }
 
 /*
@@ -679,43 +862,82 @@ bool R_SurfaceBuffer_EnsureSurface( surfaceBufferImages_t &images, idImage *scen
 	return images.surface.target != NULL && images.surface.target->EnsureDeviceHandle();
 }
 
-bool R_SurfaceBuffer_EnsureHistory( surfaceBufferImages_t &images, int slot, int width, int height ) {
-	static const char *const names[SURFACE_HISTORY_SLOTS][2][2] = {
-		{ { "_surfaceHistoryA", "_surfaceHistoryInfoA" }, { "_surfaceHistoryB", "_surfaceHistoryInfoB" } },
-		{ { "_surfaceHistoryA1", "_surfaceHistoryInfoA1" }, { "_surfaceHistoryB1", "_surfaceHistoryInfoB1" } }
-	};
+// Two RGBA16F images under one target; true through remade when either is new.
+static bool R_SurfaceBuffer_EnsurePair( surfaceBufferImages_t &images, surfaceBufferPair_t &pair, const char *const names[2],
+		int width, int height, bool &remade ) {
 	for ( int i = 0; i < 2; i++ ) {
-		idRenderTexture *&target = images.historyTargets[slot][i];
-		for ( int j = 0; j < 2; j++ ) {
-			idImage *&held = images.history[slot][i][j];
-			const uint64_t storage = held != NULL ? held->GetStorageGeneration() : 0;
-			idImage *image = R_SurfaceBuffer_ScratchImage( images, names[slot][i][j], FMT_RGBA16F, width, height );
-			if ( image == NULL ) {
-				return false;
-			}
-			if ( held != image || image->GetStorageGeneration() != storage ) {
-				images.historyGeneration++;
-				held = image;
-				R_SurfaceBuffer_FreeRenderTexture( target );
-			}
-		}
-		if ( target == NULL ) {
-			target = tr.CreateRenderTexture( images.history[slot][i][0], NULL, images.history[slot][i][1] );
-		}
-		if ( target == NULL || !target->EnsureDeviceHandle() ) {
+		const uint64_t storage = pair.images[i] != NULL ? pair.images[i]->GetStorageGeneration() : 0;
+		idImage *image = R_SurfaceBuffer_ScratchImage( images, names[i], FMT_RGBA16F, width, height );
+		if ( image == NULL ) {
 			return false;
 		}
+		if ( pair.images[i] != image || image->GetStorageGeneration() != storage ) {
+			remade = true;
+			pair.images[i] = image;
+			R_SurfaceBuffer_FreeRenderTexture( pair.target );
+		}
 	}
-	return true;
+	if ( pair.target == NULL ) {
+		pair.target = tr.CreateRenderTexture( pair.images[0], NULL, pair.images[1] );
+	}
+	return pair.target != NULL && pair.target->EnsureDeviceHandle();
 }
 
-void R_SurfaceBuffer_FreeHistory( surfaceBufferImages_t &images ) {
+static void R_SurfaceBuffer_FreePair( surfaceBufferPair_t &pair ) {
+	R_SurfaceBuffer_FreeRenderTexture( pair.target );
+	R_SurfaceBuffer_FreeImage( pair.images[0] );
+	R_SurfaceBuffer_FreeImage( pair.images[1] );
+}
+
+bool R_SurfaceBuffer_EnsureHistory( surfaceBufferImages_t &images, int history, int slot, int width, int height ) {
+	static const char *const names[SURFACE_HISTORY_COUNT][SURFACE_HISTORY_SLOTS][2][2] = {
+		{ { { "_surfaceHistoryA", "_surfaceHistoryInfoA" }, { "_surfaceHistoryB", "_surfaceHistoryInfoB" } },
+			{ { "_surfaceHistoryA1", "_surfaceHistoryInfoA1" }, { "_surfaceHistoryB1", "_surfaceHistoryInfoB1" } } },
+		{ { { "_surfaceReflectionHistoryA", "_surfaceReflectionHistoryInfoA" }, { "_surfaceReflectionHistoryB", "_surfaceReflectionHistoryInfoB" } },
+			{ { "_surfaceReflectionHistoryA1", "_surfaceReflectionHistoryInfoA1" }, { "_surfaceReflectionHistoryB1", "_surfaceReflectionHistoryInfoB1" } } }
+	};
+	surfaceHistoryImages_t &held = images.history[history];
+	bool remade = false;
+	const bool ready = R_SurfaceBuffer_EnsurePair( images, held.frames[slot][0], names[history][slot][0], width, height, remade )
+		&& R_SurfaceBuffer_EnsurePair( images, held.frames[slot][1], names[history][slot][1], width, height, remade );
+	held.generation += remade ? 1 : 0;
+	return ready;
+}
+
+void R_SurfaceBuffer_FreeHistory( surfaceBufferImages_t &images, int history ) {
 	for ( int slot = 0; slot < SURFACE_HISTORY_SLOTS; slot++ ) {
-		for ( int i = 0; i < 2; i++ ) {
-			R_SurfaceBuffer_FreeRenderTexture( images.historyTargets[slot][i] );
-			R_SurfaceBuffer_FreeImage( images.history[slot][i][0] );
-			R_SurfaceBuffer_FreeImage( images.history[slot][i][1] );
-		}
+		R_SurfaceBuffer_FreePair( images.history[history].frames[slot][0] );
+		R_SurfaceBuffer_FreePair( images.history[history].frames[slot][1] );
+	}
+}
+
+bool R_SurfaceBuffer_EnsureReflection( surfaceBufferImages_t &images, int width, int height ) {
+	static const char *const names[2] = { "_surfaceReflection", "_surfaceReflectionInfo" };
+	bool remade = false;
+	return R_SurfaceBuffer_EnsurePair( images, images.reflection, names, width, height, remade )
+		&& R_SurfaceBuffer_EnsureTarget( images, images.reflectionFilter[0], "_surfaceReflectionFilterA", width, height )
+		&& R_SurfaceBuffer_EnsureTarget( images, images.reflectionFilter[1], "_surfaceReflectionFilterB", width, height );
+}
+
+void R_SurfaceBuffer_FreeReflection( surfaceBufferImages_t &images ) {
+	R_SurfaceBuffer_FreePair( images.reflection );
+	for ( int i = 0; i < 2; i++ ) {
+		R_SurfaceBuffer_FreeRenderTexture( images.reflectionFilter[i].target );
+		R_SurfaceBuffer_FreeImage( images.reflectionFilter[i].image );
+	}
+	R_SurfaceBuffer_FreeHistory( images, SURFACE_HISTORY_REFLECTION );
+}
+
+void R_SurfaceBuffer_FreeUnused( surfaceBufferImages_t &images, int consumers ) {
+	if ( ( consumers & SURFACE_CONSUMER_OCCLUSION ) == 0 ) {
+		R_SurfaceBuffer_FreeRenderTexture( images.occlusion.target );
+		R_SurfaceBuffer_FreeImage( images.occlusion.image );
+		R_SurfaceBuffer_FreeRenderTexture( images.filter.target );
+		R_SurfaceBuffer_FreeImage( images.filter.image );
+		R_SurfaceBuffer_FreeHistory( images, SURFACE_HISTORY_OCCLUSION );
+	}
+	if ( ( consumers & SURFACE_CONSUMER_REFLECTION ) == 0 ) {
+		R_SurfaceBuffer_FreeReflection( images );
 	}
 }
 
@@ -724,11 +946,7 @@ void R_SurfaceBuffer_FreeImages( surfaceBufferImages_t &images ) {
 	R_SurfaceBuffer_FreeImage( images.surface.image );
 	R_SurfaceBuffer_FreeImage( images.ownDepth );
 	images.boundDepth = NULL;
-	R_SurfaceBuffer_FreeRenderTexture( images.occlusion.target );
-	R_SurfaceBuffer_FreeImage( images.occlusion.image );
-	R_SurfaceBuffer_FreeRenderTexture( images.filter.target );
-	R_SurfaceBuffer_FreeImage( images.filter.image );
-	R_SurfaceBuffer_FreeHistory( images );
+	R_SurfaceBuffer_FreeUnused( images, 0 );
 	images.allocated = false;
 }
 
@@ -736,9 +954,14 @@ void R_SurfaceBuffer_ForgetImages( surfaceBufferImages_t &images ) {
 	delete images.surface.target;
 	delete images.occlusion.target;
 	delete images.filter.target;
-	for ( int slot = 0; slot < SURFACE_HISTORY_SLOTS; slot++ ) {
-		delete images.historyTargets[slot][0];
-		delete images.historyTargets[slot][1];
+	delete images.reflection.target;
+	delete images.reflectionFilter[0].target;
+	delete images.reflectionFilter[1].target;
+	for ( int history = 0; history < SURFACE_HISTORY_COUNT; history++ ) {
+		for ( int slot = 0; slot < SURFACE_HISTORY_SLOTS; slot++ ) {
+			delete images.history[history].frames[slot][0].target;
+			delete images.history[history].frames[slot][1].target;
+		}
 	}
 	memset( &images, 0, sizeof( images ) );
 }
@@ -757,6 +980,18 @@ static bool surfaceStatusSet = false;
 void R_SurfaceBuffer_Report( const surfaceBufferStatus_t &status ) {
 	surfaceStatus = status;
 	surfaceStatusSet = true;
+}
+
+void R_SurfaceBuffer_CountBytes( const surfaceBufferImages_t &images, surfaceBufferStatus_t &status ) {
+	surfaceUse_t use;
+	use.ownDepth = status.ownDepth;
+	use.occlusion = images.occlusion.image != NULL;
+	use.halfOcclusion = R_SSAOHalfResolution();
+	use.occlusionHistory = images.history[SURFACE_HISTORY_OCCLUSION].frames[0][0].images[0] != NULL;
+	use.reflection = images.reflection.images[0] != NULL;
+	use.halfReflection = R_SurfaceBuffer_HalfReflection();
+	use.reflectionHistory = images.history[SURFACE_HISTORY_REFLECTION].frames[0][0].images[0] != NULL;
+	status.bytes = MemoryEstimate( status.targetWidth, status.targetHeight, use );
 }
 
 void R_SurfaceBuffer_Info_f( const idCmdArgs &args ) {
@@ -779,4 +1014,6 @@ void R_SurfaceBuffer_Info_f( const idCmdArgs &args ) {
 		( s.consumers & SURFACE_CONSUMER_DEBUG ) != 0 ? " debug" : "" );
 	common->Printf( "  occlusion %s %dx%d, depth levels %d, bent normals %s, history %s\n", s.occlusion ? "drawn" : "not drawn",
 		s.occlusionWidth, s.occlusionHeight, s.depthLevels, s.bent ? "on" : "off", s.history != NULL ? s.history : "off" );
+	common->Printf( "  reflection %s %dx%d, history %s, room cube %s\n", s.reflection ? "drawn" : "not drawn",
+		s.reflectionWidth, s.reflectionHeight, s.reflectionHistory != NULL ? s.reflectionHistory : "off", s.roomCube ? "yes" : "none" );
 }

@@ -17,8 +17,9 @@
 // too wherever surfaceBufferView_t::topDown is false. The normal's axes never
 // change with them. This header holds what the OpenGL and Vulkan owners and their
 // shaders share: the encoding, the depth pyramid, the bent-normal integral,
-// the history test and the uniform block. The GLSL in glprogs/surface_ao.fs
-// and Vulkan/shaders/surface_ao.glsl mirrors the functions here.
+// the history test, how strongly a surface reflects and the uniform blocks. The
+// GLSL in glprogs/surface_ao.fs and surface_ssr.fs, and in Vulkan/shaders
+// surface_ao.glsl and surface_ssr.glsl, mirrors the functions here.
 namespace openq4 {
 namespace surface_buffer {
 
@@ -36,6 +37,9 @@ enum surfaceConsumer_t {
 	SURFACE_CONSUMER_REFLECTION = 2,	// screen-space reflections
 	SURFACE_CONSUMER_DEBUG = 4
 };
+
+// The r_surfaceBufferDebug value the reflection pass answers itself.
+static const int SURFACE_DEBUG_REFLECTION = 12;
 
 // Why a view draws without the buffer. SURFACE_DECLINE_NONE means it has one.
 enum surfaceDecline_t {
@@ -273,6 +277,42 @@ inline float CurrentFrameWeight( float length, float maxFrames ) {
 	return 1.0f / ( frames > 1.0f ? frames : 1.0f );
 }
 
+// ---- reflections
+
+// r_screenReflectionIntensity at which a reflection is as strong as its
+// surface's Fresnel term says.
+static const float	SURFACE_REFLECTION_UNIT_INTENSITY = 0.35f;
+// March steps per r_screenReflectionSteps; the shader's loop ends at 64.
+static const int	SURFACE_REFLECTION_STEP_SCALE = 4;
+static const float	SURFACE_REFLECTION_MAX_BLUR = 12.0f;	// texels either way
+static const int	SURFACE_REFLECTION_BLUR_TAPS = 6;		// either way
+
+inline float SmoothStep( float low, float high, float value ) {
+	const float t = Clamp( ( value - low ) / ( high > low ? high - low : 1.0e-6f ), 0.0f, 1.0f );
+	return t * t * ( 3.0f - 2.0f * t );
+}
+
+// Schlick's approximation; a rough surface gains less at grazing angles.
+inline float FresnelReflectance( float metalness, float roughness, float cosine ) {
+	const float facing = 0.04f + 0.92f * Clamp( metalness, 0.0f, 1.0f );
+	const float grazing = 1.0f - roughness > facing ? 1.0f - roughness : facing;
+	const float away = 1.0f - Clamp( cosine, 0.0f, 1.0f );
+	return facing + ( grazing - facing ) * away * away * away * away * away;
+}
+
+// 1 on a glossy surface, 0 from maxRoughness on: those trace no ray.
+inline float GlossWeight( float roughness, float maxRoughness ) {
+	return 1.0f - SmoothStep( maxRoughness * 0.6f, maxRoughness, roughness );
+}
+
+// How far the reflection of something hitDistance behind its surface spreads
+// on screen, in view pixels: the width of the surface's lobe there, seen from
+// viewDepth + hitDistance away.
+inline float ReflectionSpread( float roughness, float hitDistance, float viewDepth, float pixelsPerUnit ) {
+	const float total = viewDepth + hitDistance;
+	return 1.4f * roughness * roughness * hitDistance * pixelsPerUnit / ( total > 1.0f ? total : 1.0f );
+}
+
 // ---- uniforms, std140: the Vulkan block and the OpenGL uniforms share names
 
 struct occlusionBlock_t {
@@ -289,6 +329,21 @@ struct occlusionBlock_t {
 	float	previousProjection[4];	// as projection, last frame
 };
 static_assert( sizeof( occlusionBlock_t ) == 240, "the occlusion block must fit one 256-byte uniform slice" );
+
+struct reflectionBlock_t {
+	float	projection[4];			// 1/P0, 1/P5, P8, P9
+	float	viewInfo[4];			// view size, reflection target size
+	float	sourceInfo[4];			// view origin in the framebuffer, surface buffer height when its rows run down, view pixels per texel
+	float	sceneInfo[4];			// 1 / size of the scene copy; decal mask: 0 none, 1 rows run up, else minus its height; 1 when it covers the target, not the view
+	float	march[4];				// farthest hit, steps, depth pyramid levels, pixels per unit at depth 1
+	float	material[4];			// strength, roughness from which nothing reflects, room cube levels above the first (negative: no cube), 0
+	float	frameInfo[4];			// pattern turn, history usable, most history frames, surface depth may disagree
+	float	passInfo[4];			// filter axis, or where the view starts in the scene target; 1 when that target's rows run down; 1 shows the reflections alone
+	float	viewToWorld[3][4];		// rows
+	float	reproject[3][4];		// rows: this view to the last one
+	float	previousProjection[4];
+};
+static_assert( sizeof( reflectionBlock_t ) == 240, "the reflection block must fit one 256-byte uniform slice" );
 
 struct surfaceBlock_t {
 	float	bumpMatrix[2][4];		// first normal map: s, t rows
@@ -311,11 +366,25 @@ static const int SURFACE_DATA_LAYER_PACKED = 8;		// the second layer has a packe
 
 // ---- memory
 
-// Bytes of every image one view's surface path owns.
-inline size_t MemoryEstimate( int targetWidth, int targetHeight, int viewWidth, int viewHeight,
-		bool ownDepth, bool halfOcclusion, bool history ) {
+inline int ScaledExtent( int extent, bool half ) {
+	return half ? ( extent + 1 ) / 2 : extent;
+}
+
+// The passes one view keeps images for.
+struct surfaceUse_t {
+	bool	ownDepth;
+	bool	occlusion;
+	bool	halfOcclusion;
+	bool	occlusionHistory;
+	bool	reflection;
+	bool	halfReflection;
+	bool	reflectionHistory;
+};
+
+// Bytes of every image the surface path owns for targets of this size.
+inline size_t MemoryEstimate( int targetWidth, int targetHeight, const surfaceUse_t &use ) {
 	size_t bytes = (size_t)targetWidth * targetHeight * 8;	// surface buffer
-	if ( ownDepth ) {
+	if ( use.ownDepth ) {
 		bytes += (size_t)targetWidth * targetHeight * 4;
 	}
 	const int width = PyramidExtent( targetWidth );
@@ -323,9 +392,16 @@ inline size_t MemoryEstimate( int targetWidth, int targetHeight, int viewWidth, 
 	for ( int level = 0; level <= SURFACE_DEPTH_MIPS; level++ ) {
 		bytes += (size_t)( width >> level ) * ( height >> level ) * 4;
 	}
-	const int occlusionWidth = halfOcclusion ? ( viewWidth + 1 ) / 2 : viewWidth;
-	const int occlusionHeight = halfOcclusion ? ( viewHeight + 1 ) / 2 : viewHeight;
-	bytes += (size_t)occlusionWidth * occlusionHeight * 8 * ( history ? 6 : 2 );
+	// Occlusion draws through two images, reflections through four; a history
+	// is four more.
+	if ( use.occlusion ) {
+		bytes += (size_t)ScaledExtent( targetWidth, use.halfOcclusion ) * ScaledExtent( targetHeight, use.halfOcclusion )
+			* 8 * ( use.occlusionHistory ? 6 : 2 );
+	}
+	if ( use.reflection ) {
+		bytes += (size_t)ScaledExtent( targetWidth, use.halfReflection ) * ScaledExtent( targetHeight, use.halfReflection )
+			* 8 * ( use.reflectionHistory ? 8 : 4 );
+	}
 	return bytes;
 }
 

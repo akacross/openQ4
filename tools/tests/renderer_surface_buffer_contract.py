@@ -45,7 +45,7 @@ def require(text: str, token: str, label: str) -> None:
 
 
 def validate_shared_shader_text() -> None:
-    for name, mark in (("surface_buffer", "surface-buffer-body"), ("surface_ao", "surface-ao-body")):
+    for name, mark in (("surface_buffer", "surface-buffer-body"), ("surface_ao", "surface-ao-body"), ("surface_ssr", "surface-ssr-body")):
         vulkan = body(read(SHADERS / f"{name}.glsl"), mark, f"{name}.glsl")
         opengl = body(read(PROGRAMS / f"{name}.fs"), mark, f"{name}.fs")
         assert vulkan == opengl, f"{name}.glsl and {name}.fs differ between their marks"
@@ -55,6 +55,12 @@ def validate_shared_shader_text() -> None:
         assert function(occlusion, signature, "surface_ao.glsl") \
             == function(compute, signature, "surface_depth.comp").replace("pc.depthInfo", "depthInfo"), \
             f"surface_depth.comp: {signature} differs from surface_ao.glsl"
+    # The passes read one buffer: its texels and the pyramid mean one thing.
+    reflection = read(SHADERS / "surface_ssr.glsl")
+    for signature in ("vec2 EncodeOctahedral( vec3 n )", "vec3 DecodeOctahedral( vec2 e )", "float SurfaceKind( vec4 surface )",
+                      "float AxisSlope( float centre, float before, float after )", "vec2 DepthSlope( ivec2 pixel, float viewDepth )"):
+        assert function(occlusion, signature, "surface_ao.glsl") == function(reflection, signature, "surface_ssr.glsl"), \
+            f"surface_ssr.glsl: {signature} differs from surface_ao.glsl"
     # The light grid decodes the bent normal alike; only the texture fetch differs.
     signature = "vec3 BentNormal( vec3 normal )"
     decoders = [re.sub(r"vec4 field = [^;]+;", "", function(read(path), signature, path.name))
@@ -80,6 +86,19 @@ def validate_agreed_numbers() -> None:
         "vk_ExecutorHooks.h: pipeline kinds of two owners overlap"
 
 
+def validate_reflection_numbers() -> None:
+    """The reflection shader and SurfaceBufferCore.h hold the same constants."""
+    core, shader = read(RENDERER / "SurfaceBufferCore.h"), read(SHADERS / "surface_ssr.glsl")
+    taps = int(re.search(r"SURFACE_REFLECTION_BLUR_TAPS = (\d+)", core).group(1))
+    blur = float(re.search(r"SURFACE_REFLECTION_MAX_BLUR = ([0-9.]+)f", core).group(1))
+    require(shader, f"spread = min( spread, {blur:.1f} ) / {taps:.1f};", "surface_ssr.glsl")
+    require(shader, f"for ( int i = 0; i < {2 * taps}; ++i ) {{\n\t\tint step = i < {taps} ? i - {taps} : i - {taps - 1};", "surface_ssr.glsl")
+    require(shader, "float facing = 0.04 + 0.92 * metalness;", "surface_ssr.glsl")
+    require(core, "0.04f + 0.92f * Clamp( metalness, 0.0f, 1.0f )", "SurfaceBufferCore.h")
+    owners = [read(RENDERER / name) for name in ("draw_surfacebuffer.cpp", "Vulkan/vk_SurfaceBuffer.cpp")]
+    assert all("R_SurfaceBuffer_ReflectionBlock( viewDef, " in owner for owner in owners), "both owners fill the shared reflection block"
+
+
 def validate_opt_in() -> None:
     shared = read(RENDERER / "SurfaceBuffer.cpp")
     for name, default in (("r_surfaceBuffer", "0"), ("r_surfaceBufferDebug", "0"), ("r_gtaoTemporal", "0")):
@@ -95,6 +114,9 @@ def validate_opt_in() -> None:
     require(vk, "bool ssaoFieldPrepared = VK_SurfaceBuffer_DrawView( viewDef, drawSurfs, numDrawSurfs, surfaceStateChanged );",
             "vk_GuiExecutor.cpp")
     require(vk, "if ( !ssaoFieldPrepared && worldDepthCaptures != 0 && VK_PostProcess_PrepareSSAOField( viewDef ) ) {", "vk_GuiExecutor.cpp")
+    # The presentation tail keeps its own reflections unless the passes drew the view's.
+    require(gl, "AdvancedScreenSpaceCore_Pack( RB_SurfaceBuffer_DrewReflections( command.viewDef )", "draw_common.cpp")
+    require(vk, "AdvancedScreenSpaceCore_Pack( VK_SurfaceBuffer_DrewReflections( command.viewDef )", "vk_GuiExecutor.cpp")
     sources = read(ROOT / "tools" / "build" / "meson_sources.py")
     assert sources.count('"src/renderer/draw_surfacebuffer.cpp"') == 2, \
         "meson_sources.py: the OpenGL owner stays out of the Vulkan and OpenGL ES modules"
@@ -134,6 +156,7 @@ def main() -> int:
     try:
         validate_shared_shader_text()
         validate_agreed_numbers()
+        validate_reflection_numbers()
         validate_opt_in()
         validate_embedded_pbr_calls()
     except AssertionError as error:

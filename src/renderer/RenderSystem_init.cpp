@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "OcclusionCulling.h"
 #include "MaterialLightingHelpers.h"
 #include "RasterSmoke.h"
+#include "SurfaceBuffer.h"
 #include "TransparencyBatch.h"
 #include "VolumetricLighting.h"
 #if !defined( OPENQ4_RENDERER_VK_MODULE ) && !defined( OPENQ4_RENDERER_GLES_MODULE )
@@ -5197,6 +5198,45 @@ static bool R_SavedFileLoads( const char *relativePath ) {
 	return same;
 }
 
+// Settings a baked cube is captured with: the scene alone, without display
+// filters, view weapons, subviews or reflections.
+class cubeCaptureScope_t {
+public:
+					cubeCaptureScope_t( void );
+					~cubeCaptureScope_t( void );
+private:
+	static const int NUM_SETTINGS = 12;
+	idCVar *		cvars[NUM_SETTINGS];
+	idStr			saved[NUM_SETTINGS];
+	bool			oldSuppressViewModels;
+};
+
+cubeCaptureScope_t::cubeCaptureScope_t( void ) {
+	const struct {
+		idCVar *		cvar;
+		const char *	value;
+	} settings[NUM_SETTINGS] = {
+		{ &r_skipPostProcess, "1" }, { &r_skipGlowOverlay, "1" }, { &r_skipSubviews, "1" },
+		{ &r_rendererReflectionProbes, "0" }, { &r_hdrToneMap, "0" }, { &r_hdrAutoExposure, "0" },
+		{ &r_hdrExposure, "1" }, { &r_bloom, "0" }, { &r_motionBlur, "0" }, { &r_crt, "0" },
+		{ &r_gamma, "1" }, { &r_brightness, "1" },
+	};
+	for ( int i = 0; i < NUM_SETTINGS; ++i ) {
+		cvars[i] = settings[i].cvar;
+		saved[i] = cvars[i]->GetString();
+		cvars[i]->SetString( settings[i].value );
+	}
+	oldSuppressViewModels = tr.suppressLevelshotViewModels;
+	tr.suppressLevelshotViewModels = true;
+}
+
+cubeCaptureScope_t::~cubeCaptureScope_t( void ) {
+	tr.suppressLevelshotViewModels = oldSuppressViewModels;
+	for ( int i = 0; i < NUM_SETTINGS; ++i ) {
+		cvars[i]->SetString( saved[i] );
+	}
+}
+
 /*
 ==================
 R_BakeReflectionProbes_f
@@ -5242,23 +5282,7 @@ static void R_BakeReflectionProbes_f( const idCmdArgs &args ) {
 		return;
 	}
 
-	struct captureSetting_t {
-		idCVar *		cvar;
-		const char *	value;
-		idStr			saved;
-	};
-	captureSetting_t settings[] = {
-		{ &r_skipPostProcess, "1" }, { &r_skipGlowOverlay, "1" }, { &r_skipSubviews, "1" },
-		{ &r_rendererReflectionProbes, "0" }, { &r_hdrToneMap, "0" }, { &r_hdrAutoExposure, "0" },
-		{ &r_hdrExposure, "1" }, { &r_bloom, "0" }, { &r_motionBlur, "0" }, { &r_crt, "0" },
-		{ &r_gamma, "1" }, { &r_brightness, "1" },
-	};
-	for ( int i = 0; i < (int)( sizeof( settings ) / sizeof( settings[0] ) ); ++i ) {
-		settings[i].saved = settings[i].cvar->GetString();
-		settings[i].cvar->SetString( settings[i].value );
-	}
-	const bool oldSuppressViewModels = tr.suppressLevelshotViewModels;
-	tr.suppressLevelshotViewModels = true;
+	const cubeCaptureScope_t captureScope;
 
 	// Copy the view before capturing: each capture starts frames that reuse
 	// the memory tr.primaryView points into.
@@ -5327,11 +5351,150 @@ static void R_BakeReflectionProbes_f( const idCmdArgs &args ) {
 		++baked;
 	}
 
-	tr.suppressLevelshotViewModels = oldSuppressViewModels;
-	for ( int i = 0; i < (int)( sizeof( settings ) / sizeof( settings[0] ) ); ++i ) {
-		settings[i].cvar->SetString( settings[i].saved );
-	}
 	common->Printf( "bakeReflectionProbes: baked %i of %i probes at %ix%i\n", baked, probes.Num(), size, size );
+}
+
+/*
+==================
+R_RoomCubePoint
+
+Where an area's cube is captured from: the point of a grid over its bounds that
+stands farthest from everything outside the area, solid included. False when no
+point of the grid lies in the area.
+==================
+*/
+static bool R_RoomCubePoint( const idRenderWorldLocal *world, int area, idVec3 &point ) {
+	const int width = 12;
+	const int height = 6;
+	const idBounds &bounds = world->portalAreas[area].globalBounds;
+	if ( bounds.IsCleared() ) {
+		return false;
+	}
+	const idVec3 size = bounds[1] - bounds[0];
+	idVec3 inside[width * width * height];
+	idVec3 outside[width * width * height];
+	int numInside = 0;
+	int numOutside = 0;
+	for ( int z = 0; z < height; ++z ) {
+		for ( int y = 0; y < width; ++y ) {
+			for ( int x = 0; x < width; ++x ) {
+				const idVec3 at( bounds[0].x + size.x * ( x + 0.5f ) / width, bounds[0].y + size.y * ( y + 0.5f ) / width,
+					bounds[0].z + size.z * ( z + 0.5f ) / height );
+				if ( world->PointInArea( at ) == area ) {
+					inside[numInside++] = at;
+				} else {
+					outside[numOutside++] = at;
+				}
+			}
+		}
+	}
+	const idVec3 middle = bounds.GetCenter();
+	float bestRoom = -1.0f;
+	float bestOffset = 0.0f;
+	for ( int i = 0; i < numInside; ++i ) {
+		// Nothing outside the bounds belongs to the area either.
+		float room = idMath::INFINITY;
+		for ( int axis = 0; axis < 3; ++axis ) {
+			room = Min( room, Min( inside[i][axis] - bounds[0][axis], bounds[1][axis] - inside[i][axis] ) );
+		}
+		room *= room;
+		for ( int j = 0; j < numOutside && room > bestRoom; ++j ) {
+			room = Min( room, ( inside[i] - outside[j] ).LengthSqr() );
+		}
+		const float offset = ( inside[i] - middle ).LengthSqr();
+		if ( room > bestRoom || ( room == bestRoom && offset < bestOffset ) ) {
+			bestRoom = room;
+			bestOffset = offset;
+			point = inside[i];
+		}
+	}
+	return numInside > 0;
+}
+
+/*
+==================
+R_BakeRoomCubes_f
+
+bakeRoomCubes [size] [here]
+
+Captures a cube map from the middle of each portal area of the current map and
+writes its faces (env/rooms/<map>/area<N>_px.tga .. _nz.tga) under the save path:
+what reflections show where the screen does not hold it, on maps without
+authored reflection probes. "here" bakes only the area the view is in.
+==================
+*/
+static void R_BakeRoomCubes_f( const idCmdArgs &args ) {
+	static const char *suffixes[6] = { "_px.tga", "_nx.tga", "_py.tga", "_ny.tga", "_pz.tga", "_nz.tga" };
+	int size = 64;
+	bool here = false;
+	for ( int i = 1; i < args.Argc(); ++i ) {
+		if ( idStr::Icmp( args.Argv( i ), "here" ) == 0 ) {
+			here = true;
+		} else {
+			size = atoi( args.Argv( i ) );
+		}
+	}
+	if ( size < 16 || size > 256 || ( size & ( size - 1 ) ) != 0 ) {
+		common->Printf( "usage: bakeRoomCubes [size] [here]: size is a power of two from 16 to 256, 64 by default\n" );
+		return;
+	}
+	if ( tr.primaryWorld == NULL || tr.primaryView == NULL ) {
+		common->Printf( "bakeRoomCubes: no map is being rendered\n" );
+		return;
+	}
+	const idRenderWorldLocal *world = tr.primaryWorld;
+	// Each capture starts frames that reuse the memory tr.primaryView points into.
+	const renderView_t primary = tr.primaryView->renderView;
+	const int viewArea = world->PointInArea( primary.vieworg );
+	idMat3 faceAxes[6];
+	R_SetNativeCubeAxes( faceAxes );
+	int baked = 0;
+	int asked = 0;
+	bool shadowed = false;
+	{
+		const cubeCaptureScope_t captureScope;
+		for ( int area = here ? viewArea : 0; area >= 0 && area < world->numPortalAreas; ++area ) {
+			if ( here && area != viewArea ) {
+				break;
+			}
+			renderView_t ref = primary;
+			if ( !R_RoomCubePoint( world, area, ref.vieworg ) ) {
+				continue;
+			}
+			++asked;
+			ref.x = ref.y = 0;
+			ref.fov_x = ref.fov_y = 90;
+			ref.width = SCREEN_WIDTH;
+			ref.height = SCREEN_HEIGHT;
+			idStr name;
+			R_SurfaceBuffer_RoomCubeName( world, area, name );
+			bool captured = true;
+			for ( int face = 0; face < 6 && captured; ++face ) {
+				ref.viewaxis = faceAxes[face];
+				tr.TakeScreenshot( size, size, va( "%s%s", name.c_str(), suffixes[face] ), 1, &ref );
+				// As in bakeReflectionProbes: release what the face allocated.
+				R_ToggleSmpFrame();
+				vertexCache.EndFrame();
+				R_RendererUpload_EndFrame();
+				captured = !r_screenshotCaptureFailed;
+			}
+			if ( !captured ) {
+				common->Warning( "bakeRoomCubes: the capture of area %i is incomplete", area );
+				continue;
+			}
+			shadowed |= !R_SavedFileLoads( va( "%s%s", name.c_str(), suffixes[0] ) );
+			idImage *image = globalImages->GetImage( name );
+			if ( image != NULL ) {
+				image->Reload( true );
+			}
+			++baked;
+		}
+	}
+	R_SurfaceBuffer_ForgetRoomCubes();
+	if ( shadowed ) {
+		common->Warning( "bakeRoomCubes: another copy of a cube loads before the one just written" );
+	}
+	common->Printf( "bakeRoomCubes: baked %i of %i rooms at %ix%i\n", baked, asked, size, size );
 }
 
 //============================================================================
@@ -7353,7 +7516,7 @@ void R_InitCommands( void ) {
 	cmdSystem->AddCommand( "makeAmbientMap", R_MakeAmbientMap_f, CMD_FL_RENDERER|CMD_FL_CHEAT, "makes an ambient map" );
 	cmdSystem->AddCommand( "benchmark", R_Benchmark_f, CMD_FL_RENDERER, "benchmark" );
 	cmdSystem->AddCommand( "gfxInfo", GfxInfo_f, CMD_FL_RENDERER, "show graphics info" );
-	extern void R_SurfaceBuffer_Info_f( const idCmdArgs &args );
+	cmdSystem->AddCommand( "bakeRoomCubes", R_BakeRoomCubes_f, CMD_FL_RENDERER | CMD_FL_CHEAT, "captures a cube map from the middle of each room of the map for screen-space reflections to fall back on (r_screenReflectionRoomCubes)" );
 	cmdSystem->AddCommand( "surfaceBufferInfo", R_SurfaceBuffer_Info_f, CMD_FL_RENDERER, "report the surface buffer (r_surfaceBuffer): whether the last view had one or why not, its size, what it holds and what reads it" );
 	cmdSystem->AddCommand( "rendererLowLatencyInfo", R_RendererLowLatencyInfo_f, CMD_FL_RENDERER, "report VRR (r_vrr) and Vulkan low-latency (VK_NV_low_latency2 / VK_AMD_anti_lag) state and timings" );
 	cmdSystem->AddCommand( "rendererTierSelfTest", R_RendererTierSelfTest_f, CMD_FL_RENDERER, "run renderer tier-selection self tests" );

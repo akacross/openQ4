@@ -7,8 +7,9 @@
 // writing where they are the visible surface; GTAO and its bent normals then
 // come out as the occlusion field RB_PrepareSSAOIndirectField would have
 // drawn, so everything after it (the classic factor, native PBR's indirect
-// light) stays as it is. A view this owner declines is drawn exactly as
-// without it.
+// light) stays as it is. Once the opaque scene is lit, its reflections are
+// traced through the same buffer and laid over it. A view this owner declines
+// is drawn exactly as without it.
 
 #include "tr_local.h"
 #include "RendererCaps.h"
@@ -33,6 +34,8 @@ idRenderTexture *RB_SurfaceBufferHost_FieldTarget( int width, int height );
 void	RB_SurfaceBufferHost_PublishField( int width, int height, bool bent );
 idImage *RB_SurfaceBufferHost_FieldImage( void );
 void	RB_SurfaceBufferHost_ReleaseField( void );
+idImage *RB_SurfaceBufferHost_CopyScene( int viewWidth, int viewHeight );
+idImage *RB_ActiveDecalSurfaceMaskImage( const viewDef_t *viewDef );
 
 enum rbSurfaceProgramIndex_t {
 	RB_SURFACE_PROGRAM_FILL,
@@ -43,6 +46,10 @@ enum rbSurfaceProgramIndex_t {
 	RB_SURFACE_PROGRAM_FILTER,
 	RB_SURFACE_PROGRAM_FIELD,
 	RB_SURFACE_PROGRAM_DEBUG,
+	RB_SURFACE_PROGRAM_TRACE,
+	RB_SURFACE_PROGRAM_REFLECTION_TEMPORAL,
+	RB_SURFACE_PROGRAM_REFLECTION_FILTER,
+	RB_SURFACE_PROGRAM_REFLECTION_COMPOSITE,
 	RB_SURFACE_PROGRAM_COUNT
 };
 
@@ -66,8 +73,13 @@ static const char *const rbOcclusionUniformNames[] = {
 	"projection", "depthInfo", "params", "viewInfo", "sourceInfo", "bentInfo", "frameInfo", "filterInfo",
 	"viewToWorld0", "viewToWorld1", "viewToWorld2", "reproject0", "reproject1", "reproject2", "previousProjection"
 };
+static const char *const rbReflectionUniformNames[] = {
+	"projection", "viewInfo", "sourceInfo", "sceneInfo", "march", "material", "frameInfo", "passInfo",
+	"viewToWorld0", "viewToWorld1", "viewToWorld2", "reproject0", "reproject1", "reproject2", "previousProjection"
+};
 static_assert( sizeof( rbSurfaceUniformNames ) / sizeof( rbSurfaceUniformNames[0] ) * 16 == sizeof( surfaceBlock_t ), "one name per row of the surface block" );
 static_assert( sizeof( rbOcclusionUniformNames ) / sizeof( rbOcclusionUniformNames[0] ) * 16 == sizeof( occlusionBlock_t ), "one name per row of the occlusion block" );
+static_assert( sizeof( rbReflectionUniformNames ) / sizeof( rbReflectionUniformNames[0] ) * 16 == sizeof( reflectionBlock_t ), "one name per row of the reflection block" );
 
 // Texture units of surface_ao.fs, by sampler.
 enum rbOcclusionUnit_t {
@@ -88,6 +100,23 @@ static const char *const rbSurfaceSamplers[] = {
 	"BumpMap", "SpecularMap", "AlphaMap", "BlendBumpMap", "BlendSpecularMap", "MetallicMap"
 };
 
+// Texture units of surface_ssr.fs. No pass reads two samplers of one unit.
+enum rbReflectionUnit_t {
+	RB_REFLECTION_UNIT_SCENE = 2,		// or the history
+	RB_REFLECTION_UNIT_COLOR,			// or the room cube
+	RB_REFLECTION_UNIT_INFO,
+	RB_REFLECTION_UNIT_DECALS,			// or the history's info
+	RB_REFLECTION_UNIT_COUNT
+};
+static const struct {
+	const char *	name;
+	int				unit;
+} rbReflectionSamplers[] = {
+	{ "LinearDepth", RB_UNIT_LINEAR_DEPTH }, { "SurfaceMap", RB_UNIT_SURFACE }, { "SceneColor", RB_REFLECTION_UNIT_SCENE },
+	{ "History", RB_REFLECTION_UNIT_SCENE }, { "RoomCube", RB_REFLECTION_UNIT_COLOR }, { "Reflection", RB_REFLECTION_UNIT_COLOR },
+	{ "ReflectionInfo", RB_REFLECTION_UNIT_INFO }, { "DecalMask", RB_REFLECTION_UNIT_DECALS }, { "HistoryInfo", RB_REFLECTION_UNIT_DECALS }
+};
+
 typedef struct rbSurfaceState_s {
 	rbSurfaceProgram_t	programs[RB_SURFACE_PROGRAM_COUNT];
 	surfaceBufferImages_t images;
@@ -104,6 +133,9 @@ typedef struct rbSurfaceState_s {
 	bool				linearDepth;
 	surfaceBufferView_t	current;
 	occlusionBlock_t	block;
+	reflectionBlock_t	reflection;
+	const viewDef_t *	reflectionView;		// whose reflections were drawn, in reflectionFrame
+	int					reflectionFrame;
 	surfaceBufferStatus_t status;
 } rbSurfaceState_t;
 
@@ -167,23 +199,27 @@ static const rbSurfaceProgram_t *RB_SurfaceBuffer_Program( int index ) {
 	memset( &program, 0, sizeof( program ) );
 	program.generation = tr.glContextGeneration;
 	const bool fill = index == RB_SURFACE_PROGRAM_FILL;
-	const char *defines = fill ? NULL : va( "#define SURFACE_AO_MODE %d\n", index - RB_SURFACE_PROGRAM_LINEAR );
-	if ( !RB_SurfaceBufferHost_LinkProgram( fill ? "surface_buffer" : "surface_ao", defines,
+	const bool reflection = index >= RB_SURFACE_PROGRAM_TRACE;
+	const char *defines = fill ? NULL : reflection ? va( "#define SURFACE_SSR_MODE %d\n", index - RB_SURFACE_PROGRAM_TRACE )
+		: va( "#define SURFACE_AO_MODE %d\n", index - RB_SURFACE_PROGRAM_LINEAR );
+	if ( !RB_SurfaceBufferHost_LinkProgram( fill ? "surface_buffer" : reflection ? "surface_ssr" : "surface_ao", defines,
 			program.program, program.vertexShader, program.fragmentShader ) ) {
 		program.failed = true;
 		return NULL;
 	}
 	glUseProgramObjectARB( program.program );
-	const char *const *samplers = fill ? rbSurfaceSamplers : rbOcclusionSamplers;
-	const int samplerCount = fill ? static_cast<int>( sizeof( rbSurfaceSamplers ) / sizeof( rbSurfaceSamplers[0] ) ) : RB_UNIT_COUNT;
-	for ( int unit = 0; unit < samplerCount; unit++ ) {
-		const GLint location = glGetUniformLocationARB( program.program, samplers[unit] );
+	const int samplerCount = static_cast<int>( fill ? sizeof( rbSurfaceSamplers ) / sizeof( rbSurfaceSamplers[0] )
+		: reflection ? sizeof( rbReflectionSamplers ) / sizeof( rbReflectionSamplers[0] ) : RB_UNIT_COUNT );
+	for ( int i = 0; i < samplerCount; i++ ) {
+		const char *sampler = fill ? rbSurfaceSamplers[i] : reflection ? rbReflectionSamplers[i].name : rbOcclusionSamplers[i];
+		const GLint location = glGetUniformLocationARB( program.program, sampler );
 		if ( location >= 0 ) {
-			glUniform1iARB( location, unit );
+			glUniform1iARB( location, reflection ? rbReflectionSamplers[i].unit : i );
 		}
 	}
-	const char *const *names = fill ? rbSurfaceUniformNames : rbOcclusionUniformNames;
+	const char *const *names = fill ? rbSurfaceUniformNames : reflection ? rbReflectionUniformNames : rbOcclusionUniformNames;
 	const int count = static_cast<int>( fill ? sizeof( rbSurfaceUniformNames ) / sizeof( rbSurfaceUniformNames[0] )
+		: reflection ? sizeof( rbReflectionUniformNames ) / sizeof( rbReflectionUniformNames[0] )
 		: sizeof( rbOcclusionUniformNames ) / sizeof( rbOcclusionUniformNames[0] ) );
 	for ( int i = 0; i < count; i++ ) {
 		program.uniforms[i] = glGetUniformLocationARB( program.program, names[i] );
@@ -434,7 +470,11 @@ static bool RB_SurfaceBuffer_DrawPass( int index, idRenderTexture *target, int x
 	glViewport( x, y, width, height );
 	glScissor( x, y, width, height );
 	glUseProgramObjectARB( program->program );
-	RB_SurfaceBuffer_Upload( program, rbSurface.block.projection, sizeof( rbSurface.block ) );
+	if ( index >= RB_SURFACE_PROGRAM_TRACE ) {
+		RB_SurfaceBuffer_Upload( program, rbSurface.reflection.projection, sizeof( rbSurface.reflection ) );
+	} else {
+		RB_SurfaceBuffer_Upload( program, rbSurface.block.projection, sizeof( rbSurface.block ) );
+	}
 	GL_SelectTexture( 0 );
 	RB_SurfaceBufferHost_DrawFullscreen();
 	return true;
@@ -478,17 +518,18 @@ static bool RB_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	// History before the raw pass: it chooses this frame's sample patterns.
 	const int slot = idMath::ClampInt( 0, SURFACE_HISTORY_SLOTS - 1, viewDef->temporalHistorySlot );
 	const int frame = backEnd.frameCount;
-	const char *historyDecline = R_SurfaceBuffer_HistoryDecline( viewDef );
+	const char *historyDecline = R_SurfaceBuffer_HistoryDecline( viewDef, SURFACE_HISTORY_OCCLUSION );
+	surfaceHistoryImages_t &histories = rbSurface.images.history[SURFACE_HISTORY_OCCLUSION];
 	bool history = historyDecline == NULL;
 	if ( !history ) {
-		R_SurfaceBuffer_FreeHistory( rbSurface.images );
-	} else if ( !R_SurfaceBuffer_EnsureHistory( rbSurface.images, slot, targetWidth, targetHeight ) ) {
+		R_SurfaceBuffer_FreeHistory( rbSurface.images, SURFACE_HISTORY_OCCLUSION );
+	} else if ( !R_SurfaceBuffer_EnsureHistory( rbSurface.images, SURFACE_HISTORY_OCCLUSION, slot, targetWidth, targetHeight ) ) {
 		history = false;
 		historyDecline = "allocation";
 	}
 	status.history = historyDecline;
 	if ( history ) {
-		status.history = R_SurfaceBuffer_BeginHistory( viewDef, frame, rbSurface.images.historyGeneration, block ) ? "on" : "started";
+		status.history = R_SurfaceBuffer_BeginHistory( viewDef, frame, histories.generation, block ) ? "on" : "started";
 	}
 
 	if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_OCCLUSION, rbSurface.images.occlusion.target, 0, 0, width, height ) ) {
@@ -496,16 +537,17 @@ static bool RB_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	}
 	idImage *source = rbSurface.images.occlusion.image;
 	if ( history ) {
-		const int write = rbSurface.images.historyWrite[slot];
+		const int write = histories.write[slot];
+		const surfaceBufferPair_t &last = histories.frames[slot][write ^ 1];
 		RB_SurfaceBuffer_BindImage( source, RB_UNIT_OCCLUSION );
-		RB_SurfaceBuffer_BindImage( rbSurface.images.history[slot][write ^ 1][0], RB_UNIT_HISTORY );
-		RB_SurfaceBuffer_BindImage( rbSurface.images.history[slot][write ^ 1][1], RB_UNIT_HISTORY_INFO );
-		if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_TEMPORAL, rbSurface.images.historyTargets[slot][write], 0, 0, width, height ) ) {
+		RB_SurfaceBuffer_BindImage( last.images[0], RB_UNIT_HISTORY );
+		RB_SurfaceBuffer_BindImage( last.images[1], RB_UNIT_HISTORY_INFO );
+		if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_TEMPORAL, histories.frames[slot][write].target, 0, 0, width, height ) ) {
 			return false;
 		}
-		source = rbSurface.images.history[slot][write][0];
-		rbSurface.images.historyWrite[slot] = write ^ 1;
-		R_SurfaceBuffer_EndHistory( viewDef, frame, rbSurface.images.historyGeneration, block );
+		source = histories.frames[slot][write].images[0];
+		histories.write[slot] = write ^ 1;
+		R_SurfaceBuffer_EndHistory( viewDef, frame, histories.generation, block );
 	}
 	if ( filtered ) {
 		for ( int axis = 0; axis < 2; axis++ ) {
@@ -536,6 +578,166 @@ static bool RB_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	status.occlusion = true;
 	status.bent = block.bentInfo[0] > 0.0f;
 	return true;
+}
+
+/*
+===============================================================================
+
+Reflections
+
+===============================================================================
+*/
+
+// One ray per texel, its history and its blur: the finished reflections, or
+// NULL when a pass could not draw.
+static idImage *RB_SurfaceBuffer_TraceReflections( const viewDef_t *viewDef, idImage *scene, idImage *decals, int width, int height ) {
+	surfaceBufferImages_t &images = rbSurface.images;
+	reflectionBlock_t &block = rbSurface.reflection;
+	surfaceBufferStatus_t &status = rbSurface.status;
+
+	// History before the rays: it chooses this frame's step offsets.
+	const int slot = idMath::ClampInt( 0, SURFACE_HISTORY_SLOTS - 1, viewDef->temporalHistorySlot );
+	const int frame = backEnd.frameCount;
+	const char *historyDecline = R_SurfaceBuffer_HistoryDecline( viewDef, SURFACE_HISTORY_REFLECTION );
+	surfaceHistoryImages_t &histories = images.history[SURFACE_HISTORY_REFLECTION];
+	bool history = historyDecline == NULL;
+	if ( !history ) {
+		R_SurfaceBuffer_FreeHistory( images, SURFACE_HISTORY_REFLECTION );
+	} else if ( !R_SurfaceBuffer_EnsureHistory( images, SURFACE_HISTORY_REFLECTION, slot,
+			images.reflection.images[0]->GetUploadWidth(), images.reflection.images[0]->GetUploadHeight() ) ) {
+		history = false;
+		historyDecline = "allocation";
+	}
+	status.reflectionHistory = historyDecline;
+	if ( history ) {
+		status.reflectionHistory = R_SurfaceBuffer_BeginHistory( viewDef, frame, histories.generation, block ) ? "on" : "started";
+	}
+
+	RB_SurfaceBuffer_BindPyramid();
+	RB_SurfaceBuffer_BindImage( images.surface.image, RB_UNIT_SURFACE );
+	RB_SurfaceBuffer_BindImage( scene, RB_REFLECTION_UNIT_SCENE );
+	RB_SurfaceBuffer_BindImage( viewDef->roomCube != NULL ? viewDef->roomCube : globalImages->normalCubeMapImage, RB_REFLECTION_UNIT_COLOR );
+	RB_SurfaceBuffer_BindImage( decals != NULL ? decals : globalImages->blackImage, RB_REFLECTION_UNIT_DECALS );
+	// A texel that reflects nothing is discarded and keeps the cleared value.
+	backEnd.renderTexture = images.reflection.target;
+	if ( !images.reflection.target->MakeCurrent() ) {
+		return NULL;
+	}
+	glScissor( 0, 0, width, height );
+	glClearColor( 0.0f, 0.0f, 0.0f, 0.0f );
+	glClear( GL_COLOR_BUFFER_BIT );
+	if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_TRACE, images.reflection.target, 0, 0, width, height ) ) {
+		return NULL;
+	}
+	GL_SelectTexture( RB_REFLECTION_UNIT_COLOR );
+	globalImages->BindNull();
+
+	idImage *source = images.reflection.images[0];
+	RB_SurfaceBuffer_BindImage( images.reflection.images[1], RB_REFLECTION_UNIT_INFO );
+	if ( history ) {
+		const int write = histories.write[slot];
+		const surfaceBufferPair_t &last = histories.frames[slot][write ^ 1];
+		RB_SurfaceBuffer_BindImage( source, RB_REFLECTION_UNIT_COLOR );
+		RB_SurfaceBuffer_BindImage( last.images[0], RB_REFLECTION_UNIT_SCENE );
+		RB_SurfaceBuffer_BindImage( last.images[1], RB_REFLECTION_UNIT_DECALS );
+		if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_REFLECTION_TEMPORAL, histories.frames[slot][write].target, 0, 0, width, height ) ) {
+			return NULL;
+		}
+		source = histories.frames[slot][write].images[0];
+		histories.write[slot] = write ^ 1;
+		R_SurfaceBuffer_EndHistory( viewDef, frame, histories.generation, block );
+	}
+	for ( int axis = 0; axis < 2; axis++ ) {
+		block.passInfo[0] = axis == 0 ? 1.0f : 0.0f;
+		block.passInfo[1] = axis == 0 ? 0.0f : 1.0f;
+		RB_SurfaceBuffer_BindImage( source, RB_REFLECTION_UNIT_COLOR );
+		if ( !RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_REFLECTION_FILTER, images.reflectionFilter[axis].target, 0, 0, width, height ) ) {
+			return NULL;
+		}
+		source = images.reflectionFilter[axis].image;
+	}
+	return source;
+}
+
+/*
+====================
+RB_SurfaceBuffer_DrawReflections
+
+Over the lit opaque scene, before fog, scattered light and translucent
+surfaces.
+====================
+*/
+bool RB_SurfaceBuffer_DrawReflections( void ) {
+	const viewDef_t *viewDef = backEnd.viewDef;
+	surfaceBufferStatus_t &status = rbSurface.status;
+	if ( viewDef == NULL || rbSurface.view != viewDef || rbSurface.frame != backEnd.frameCount || !rbSurface.linearDepth
+			|| ( status.consumers & SURFACE_CONSUMER_REFLECTION ) == 0 || rbSurface.images.surface.image == NULL ) {
+		return false;
+	}
+	RB_LogComment( "---------- RB_SurfaceBuffer_DrawReflections ----------\n" );
+
+	const surfaceBufferView_t &current = rbSurface.current;
+	idRenderTexture *sceneTarget = backEnd.renderTexture;
+	int width, height, targetWidth, targetHeight;
+	R_SurfaceBuffer_ReflectionExtent( current.viewWidth, current.viewHeight, width, height );
+	R_SurfaceBuffer_ReflectionExtent( current.targetWidth, current.targetHeight, targetWidth, targetHeight );
+	idImage *scene = RB_SurfaceBufferHost_CopyScene( current.viewWidth, current.viewHeight );
+	GLfloat clearColor[4];
+	glGetFloatv( GL_COLOR_CLEAR_VALUE, clearColor );
+	bool drawn = false;
+	if ( scene != NULL && R_SurfaceBuffer_EnsureReflection( rbSurface.images, targetWidth, targetHeight ) ) {
+		idImage *decals = RB_ActiveDecalSurfaceMaskImage( viewDef );
+		reflectionBlock_t &block = rbSurface.reflection;
+		R_SurfaceBuffer_ReflectionBlock( viewDef, current.viewWidth, current.viewHeight, block );
+		block.sourceInfo[0] = static_cast<float>( current.originX );
+		block.sourceInfo[1] = static_cast<float>( current.originY );
+		block.sceneInfo[0] = 1.0f / static_cast<float>( Max( 1, scene->GetUploadWidth() ) );
+		block.sceneInfo[1] = 1.0f / static_cast<float>( Max( 1, scene->GetUploadHeight() ) );
+		block.sceneInfo[2] = decals != NULL ? 1.0f : 0.0f;
+		block.march[2] = static_cast<float>( rbSurface.depthLevels );
+		block.frameInfo[3] = status.ownDepth ? 1.0f : 0.0f;
+
+		RB_SurfaceBufferHost_BeginFullscreen( current.viewWidth, current.viewHeight );
+		idImage *reflections = RB_SurfaceBuffer_TraceReflections( viewDef, scene, decals, width, height );
+		if ( reflections != NULL ) {
+			backEnd.renderTexture = sceneTarget;
+			if ( sceneTarget->MakeCurrent() ) {
+				RB_SurfaceBuffer_BindImage( scene, RB_REFLECTION_UNIT_SCENE );
+				RB_SurfaceBuffer_BindImage( reflections, RB_REFLECTION_UNIT_COLOR );
+				RB_SurfaceBuffer_BindImage( decals != NULL ? decals : globalImages->blackImage, RB_REFLECTION_UNIT_DECALS );
+				block.passInfo[0] = static_cast<float>( RB_TileOffsetX() + current.originX );
+				block.passInfo[1] = static_cast<float>( RB_TileOffsetY() + current.originY );
+				block.passInfo[3] = r_surfaceBufferDebug.GetInteger() == SURFACE_DEBUG_REFLECTION ? 1.0f : 0.0f;
+				GL_State( GLS_DEPTHFUNC_ALWAYS | GLS_DEPTHMASK | GLS_ALPHAMASK | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA );
+				drawn = RB_SurfaceBuffer_DrawPass( RB_SURFACE_PROGRAM_REFLECTION_COMPOSITE, NULL,
+					RB_TileOffsetX() + current.originX, RB_TileOffsetY() + current.originY, current.viewWidth, current.viewHeight );
+			}
+		}
+		glUseProgramObjectARB( 0 );
+		for ( int unit = RB_REFLECTION_UNIT_COUNT - 1; unit >= 0; unit-- ) {
+			GL_SelectTexture( unit );
+			globalImages->BindNull();
+		}
+		RB_SurfaceBufferHost_EndFullscreen();
+	}
+	glClearColor( clearColor[0], clearColor[1], clearColor[2], clearColor[3] );
+	RB_SurfaceBufferHost_RestoreView( sceneTarget );
+	if ( drawn ) {
+		backEnd.currentRenderCopied = false;
+		rbSurface.reflectionView = viewDef;
+		rbSurface.reflectionFrame = backEnd.frameCount;
+		status.reflection = true;
+		status.reflectionWidth = width;
+		status.reflectionHeight = height;
+		status.roomCube = viewDef->roomCube != NULL;
+	}
+	R_SurfaceBuffer_CountBytes( rbSurface.images, status );
+	R_SurfaceBuffer_Report( status );
+	return drawn;
+}
+
+bool RB_SurfaceBuffer_DrewReflections( const viewDef_t *viewDef ) {
+	return viewDef != NULL && rbSurface.reflectionView == viewDef && rbSurface.reflectionFrame == backEnd.frameCount;
 }
 
 /*
@@ -630,6 +832,7 @@ bool RB_SurfaceBuffer_DrawView( drawSurf_t **drawSurfs, int numDrawSurfs, bool d
 	current.targetWidth = sceneTarget->GetWidth();
 	current.targetHeight = sceneTarget->GetHeight();
 	status.consumers = R_SurfaceBuffer_Consumers( viewDef );
+	R_SurfaceBuffer_FreeUnused( rbSurface.images, status.consumers );
 	status.targetWidth = current.targetWidth;
 	status.targetHeight = current.targetHeight;
 	status.viewWidth = current.viewWidth;
@@ -667,7 +870,7 @@ bool RB_SurfaceBuffer_DrawView( drawSurf_t **drawSurfs, int numDrawSurfs, bool d
 			rbSurface.block.sourceInfo[1] = static_cast<float>( current.originY );
 			rbSurface.block.frameInfo[3] = ownDepth ? 1.0f : 0.0f;
 			rbSurface.block.params[3] = Min( rbSurface.block.params[3], static_cast<float>( RB_SurfaceBuffer_AllocatedLevels() ) );
-			rbSurface.depthLevels = static_cast<int>( rbSurface.block.params[3] );
+			rbSurface.depthLevels = R_SurfaceBuffer_DepthLevels( status.consumers, rbSurface.block, RB_SurfaceBuffer_AllocatedLevels() );
 			status.depthLevels = rbSurface.depthLevels;
 
 			RB_SurfaceBufferHost_BeginFullscreen( current.viewWidth, current.viewHeight );
@@ -687,8 +890,7 @@ bool RB_SurfaceBuffer_DrawView( drawSurf_t **drawSurfs, int numDrawSurfs, bool d
 	}
 	glClearColor( clearColor[0], clearColor[1], clearColor[2], clearColor[3] );
 	RB_SurfaceBufferHost_RestoreView( sceneTarget );
-	status.bytes = MemoryEstimate( current.targetWidth, current.targetHeight, current.targetWidth, current.targetHeight,
-		ownDepth, R_SSAOHalfResolution(), rbSurface.images.history[0][0][0] != NULL );
+	R_SurfaceBuffer_CountBytes( rbSurface.images, status );
 	R_SurfaceBuffer_Report( status );
 	return field;
 }
@@ -702,7 +904,7 @@ r_surfaceBufferDebug over the lit view.
 */
 void RB_SurfaceBuffer_DrawDebug( void ) {
 	const int view = r_surfaceBufferDebug.GetInteger();
-	if ( view == 0 || rbSurface.view != backEnd.viewDef || rbSurface.frame != backEnd.frameCount || !rbSurface.linearDepth ) {
+	if ( view == 0 || view == SURFACE_DEBUG_REFLECTION || rbSurface.view != backEnd.viewDef || rbSurface.frame != backEnd.frameCount || !rbSurface.linearDepth ) {
 		return;
 	}
 	idRenderTexture *sceneTarget = backEnd.renderTexture;

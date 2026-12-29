@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""REN-23 surface buffer and the ambient occlusion drawn from it.
+"""REN-23 surface buffer, and the ambient occlusion and reflections drawn from it.
 
 Opt-in, local and hardware-bound. Each case launches a staged client into a
 stock map (hidden window, frozen game time, no synthesized input):
 
 - identity: with r_surfaceBuffer 0 the SSAO, HBAO and GTAO frames, lit and as
-  occlusion, before and after the buffer was on in the same process; with
+  occlusion, and the frame with r_rendererSSR, before and after the buffer was
+  on in the same process; with
   --baseline-root each frame must match one an unmodified runtime drew, byte
   for byte;
 - quality: GTAO with and without the buffer against the brute-force reference
   that sees the bump normals (r_surfaceBuffer 1, r_ssaoMethod 3) and against
   the one that rebuilds normals from depth: mean error, silhouette darkening
   and the change under a small move;
+- reflections: r_rendererSSR with the buffer changes no pixel of a surface past
+  r_screenReflectionMaxRoughness and does change polished ones; history, size,
+  a camera step and baked room cubes; the two backends against each other;
 - lifecycle: resize, vid_restart, multisampling, half resolution, resolution
   scale and a map change with everything on, back to the first frame;
 - cost: GPU time without the buffer, with it, without the depth levels, in a
@@ -56,12 +60,13 @@ OFF = {'r_surfaceBuffer': '0', 'r_gtaoTemporal': '0', 'r_gtaoDepthMips': '1', 'r
        'r_surfaceBufferMerge': '1', 'r_surfaceBufferDebug': '0'}
 ON = {**OFF, 'r_surfaceBuffer': '1'}
 LIT = {'r_ssaoDebug': '0'}
+SSR = {'r_rendererSSR': '1'}
 ERRORS = re.compile(r'Validation Error|VUID-|GL_INVALID_|GL_OUT_OF_MEMORY|GL error|^ERROR:|FATAL|shader compile|failed to link',
                     re.IGNORECASE)
 
 
 def method(index: int, tier: dict, *extra: dict) -> dict:
-    merged = {**OFF, 'r_ssao': '1', 'r_ssaoDebug': '1', 'r_ssaoMethod': str(index), **tier}
+    merged = {**OFF, 'r_rendererSSR': '0', 'r_ssao': '1', 'r_ssaoDebug': '1', 'r_ssaoMethod': str(index), **tier}
     for settings in extra:
         merged.update(settings)
     return merged
@@ -74,7 +79,11 @@ IDENTITY = [
     for index, name in enumerate(('ssao', 'hbao', 'gtao'))
     for view in ('ao', 'lit')
 ]
-IDENTITY.insert(6, ('on-lit', method(2, QUALITY, ON, LIT), False))
+NO_AO = {'r_ssao': '0', 'r_ssaoDebug': '0'}
+IDENTITY[6:6] = [('ssr-lit', method(0, QUALITY, NO_AO, SSR), False),
+                 ('on-lit', method(2, QUALITY, ON, LIT), False),
+                 ('on-ssr', method(2, QUALITY, ON, LIT, SSR), False)]
+IDENTITY.append(('ssr-lit-again', method(0, QUALITY, NO_AO, SSR), False))
 IDENTITY_CASES = [('noao', {**OFF, 'r_ssao': '0', 'r_ssaoDebug': '0'}, False), *IDENTITY]
 
 QUALITY_CASES = [
@@ -102,12 +111,35 @@ QUALITY_CASES = [
     ('gtao-quality-again', method(2, QUALITY), False),
 ]
 
+REFLECT = method(0, QUALITY, NO_AO, ON, SSR)
+REFLECTIONS = [
+    ('plain', method(0, QUALITY, NO_AO), False),
+    ('tail', method(0, QUALITY, NO_AO, SSR), False),
+    ('surface', REFLECT, False),
+    ('surface-next', REFLECT, False),
+    ('surface-full', {**REFLECT, 'r_screenReflectionResolution': '1'}, False),
+    ('surface-frame', {**REFLECT, 'r_screenReflectionResolution': '2', 'r_screenReflectionTemporal': '0'}, False),
+    ('surface-polished', {'r_screenReflectionMaxRoughness': '0.42'}, False),
+    ('surface-none', {'r_screenReflectionMaxRoughness': '0.1'}, False),
+    ('surface-frame-moved', {'r_screenReflectionMaxRoughness': '0.6'}, True),
+    ('surface-step', {'r_screenReflectionTemporal': '1'}, True),
+    ('surface-moved', {}, True),
+    ('alone', {'r_surfaceBufferDebug': '12'}, False),
+    *[(name, {'r_surfaceBufferDebug': str(view)}, False) for name, view in (('normals', 1), ('roughness', 2), ('metalness', 3), ('kind', 4))],
+    ('surface-gtao', method(2, QUALITY, ON, LIT, SSR), False),
+    ('surface-rooms', {**REFLECT, 'r_screenReflectionRoomCubes': '1'}, False),
+    ('alone-rooms', {'r_surfaceBufferDebug': '12'}, False),
+    ('surface-norooms', {'r_surfaceBufferDebug': '0', 'r_screenReflectionRoomCubes': '0'}, False),
+    ('tail-again', method(0, QUALITY, NO_AO, SSR), False),
+    ('plain-again', method(0, QUALITY, NO_AO), False),
+]
+
 # Frames between the settings and the capture where the default would hide what
 # it shows: the same history a few frames on, and right after a camera step.
-SETTLE = {'surface-quality-temporal-next': 2, 'surface-quality-temporal-step': 1}
+SETTLE = {'surface-quality-temporal-next': 2, 'surface-quality-temporal-step': 1, 'surface-next': 2, 'surface-step': 1}
 
 # (capture, console commands before it)
-SURFACE = method(2, QUALITY, ON, LIT, {'r_gtaoTemporal': '1'})
+SURFACE = method(2, QUALITY, ON, LIT, SSR, {'r_gtaoTemporal': '1'})
 LIFECYCLE = [
     ('first', []),
     ('restart', ['vid_restart']),
@@ -135,7 +167,11 @@ COST_CASES = [
     ('surface-wide-nomips', method(2, ULTRA, ON, LIT, {'r_ssaoResolution': '1', 'r_ssaoRadius': '96', 'r_gtaoDepthMips': '0'})),
     ('gtao-half', method(2, QUALITY, LIT, {'r_ssaoResolution': '2'})),
     ('surface-half', method(2, QUALITY, ON, LIT, {'r_ssaoResolution': '2'})),
-    ('noao-again', {**OFF, 'r_ssao': '0', 'r_ssaoDebug': '0'}),
+    ('ssr-tail', method(0, ULTRA, NO_AO, SSR)),
+    ('ssr-surface', method(0, ULTRA, NO_AO, ON, SSR)),
+    ('ssr-surface-full', method(0, ULTRA, NO_AO, ON, SSR, {'r_screenReflectionResolution': '1'})),
+    ('ssr-surface-gtao', method(2, QUALITY, ON, LIT, SSR, {'r_ssaoResolution': '2', 'r_screenReflectionResolution': '2'})),
+    ('noao-again', method(0, ULTRA, NO_AO)),
 ]
 
 
@@ -209,8 +245,9 @@ def captures(cases, pose, settle: int) -> list[str]:
         target = moved(pose) if shifted else pose
         if shifted and name in SETTLE:
             # The capture before this one can end the history on its own. Let
-            # it build up again, so only the step itself is measured.
-            body += ['wait 24']
+            # it build up again before the camera moves, so only the step
+            # itself is measured.
+            body += [*assign(settings), 'setviewpos ' + ' '.join(map(str, pose)), 'wait 24'] if pose else ['wait 24']
         body += ['setviewpos ' + ' '.join(map(str, target))] if target else []
         body += [*assign(settings), f'wait {SETTLE.get(name, settle)}', f'echo {marker(name)}', 'surfaceBufferInfo', f'screenshot "screenshots/{name}.tga"']
     return body
@@ -228,7 +265,7 @@ def state(result: dict, name: str) -> str:
 
 def undrawn(result: dict, name: str, history: bool = False) -> list[str]:
     text = state(result, name)
-    if not re.match(r'surface buffer: \w+: drawn', text) or (history and 'history on' not in text):
+    if not re.match(r'surface buffer: \w+: drawn', text) or (history and 'history on' not in text.split('reflection')[0]):
         return [f'{name}: the view had no surface buffer{" with a history" if history else ""}: {text[:200]!r}']
     return []
 
@@ -251,13 +288,13 @@ def run_identity(args, backend: str, pose_name: str) -> dict:
     for name, value in hashes.items():
         if name.endswith('-again') and value != hashes[name[:-len('-again')]]:
             failures.append(f'{name} differs from the frame before the buffer was on')
-    failures += undrawn(result, 'on-lit')
-    if hashes['on-lit'] == hashes['gtao-lit']:
+    failures += undrawn(result, 'on-lit') + undrawn(result, 'on-ssr')
+    if hashes['on-lit'] == hashes['gtao-lit'] or hashes['on-ssr'] == hashes['on-lit']:
         failures.append('the buffer changed nothing')
     if args.baseline_root:
         # The unmodified runtime has no surface buffer: skip its capture and command.
         plain = [(name, {k: v for k, v in settings.items() if k not in OFF}, shifted)
-                 for name, settings, shifted in IDENTITY_CASES if name != 'on-lit']
+                 for name, settings, shifted in IDENTITY_CASES if name not in ('on-lit', 'on-ssr')]
         # The unmodified runtime does not always draw one frame the same way
         # twice: on OpenGL a few hundred pixels of a lit frame can round one
         # level differently from launch to launch. A capture passes when some
@@ -340,6 +377,80 @@ def run_quality(args, backend: str, pose_name: str) -> dict:
     return {'seconds': result['seconds'], 'metrics': metrics, 'failures': failures}
 
 
+def run_reflections(args, backend: str, pose_name: str) -> dict:
+    lines = captures(REFLECTIONS, POSES[pose_name][1], 24)
+    # The cube is baked from the settled view, right before the capture that first uses it.
+    lines.insert(next(i for i, line in enumerate(lines) if marker('surface-rooms') in line) - 1, 'bakeRoomCubes 64 here\nwait 24')
+    # No delay in real time, so both backends stop the game in the same frame.
+    result = launch(args, args.runtime_root, backend, pose_name, f'reflections-{backend}-{pose_name}', lines,
+                    {'g_autoExecAfterMapLoadDelayMs': '0'})
+    failures = list(result['failures'])
+    images = {name: load(result, name, 'RGB') for name, _, _ in REFLECTIONS}
+    missing = [name for name, image in images.items() if image is None]
+    if missing:
+        return {'failures': failures + [f'missing captures: {", ".join(missing)}']}
+    for name in ('surface', 'surface-next', 'surface-full', 'surface-frame', 'surface-moved', 'surface-gtao', 'surface-rooms', 'surface-norooms'):
+        text = state(result, name)
+        drew = re.search(r'reflection drawn (\d+)x(\d+), history ([^,]+), room cube (\w+)', text)
+        if not drew:
+            failures.append(f'{name}: no reflections in {text[:300]!r}')
+            continue
+        if drew.group(3).startswith('on') == (name == 'surface-frame'):
+            failures.append(f'{name}: history {drew.group(3)}')
+        if (drew.group(4) == 'yes') != (name == 'surface-rooms'):
+            failures.append(f'{name}: room cube {drew.group(4)}')
+    roughness, kind = images['roughness'][..., 0], images['kind']
+    limit = 0.6 * 255.0
+    covered = kind.max(axis=2) > 127
+    world = covered & (kind[..., 0] < 127)
+    # The gun, the sky and what is as rough as the limit; two levels either way are rounding.
+    matte = ~world | (roughness > limit + 2)
+    past = ~world | (roughness > 0.42 * 255.0 + 2)
+    glossy = world & (roughness < 0.36 * 255.0 - 2)
+
+    def change(name: str, against: str, where: np.ndarray) -> dict:
+        difference = np.abs(images[name] - images[against]).max(axis=2)[where]
+        if not difference.size:
+            return {'pixels': 0}
+        return {'pixels': int(difference.size), 'changed': int((difference > 0).sum()), 'mean': round(float(difference.mean()), 3),
+                'max': int(difference.max())}
+
+    metrics = {'surface, matte': change('surface', 'plain', matte), 'only polished ones, the rest': change('surface-polished', 'surface-none', past),
+               'nothing smooth enough, against no buffer': change('surface-none', 'plain', world),
+               'surface, glossy': change('surface', 'plain', glossy),
+               'tail, matte': change('tail', 'plain', matte), 'tail, glossy': change('tail', 'plain', glossy),
+               'full against half size': change('surface-full', 'surface', world),
+               'frame to frame': change('surface-next', 'surface', world),
+               'one frame against history': change('surface-frame', 'surface', world),
+               'after a step': change('surface-step', 'surface-frame-moved', world),
+               'settled after a step': change('surface-moved', 'surface-frame-moved', world),
+               'room cubes': change('surface-rooms', 'surface-norooms', world),
+               'reflecting pixels, screen only': int((images['alone'].max(axis=2) > 0).sum()),
+               'reflecting pixels, with a room cube': int((images['alone-rooms'].max(axis=2) > 0).sum())}
+    for name in ('surface, matte', 'only polished ones, the rest'):
+        if metrics[name].get('changed'):
+            failures.append(f'reflections on matte surfaces: {name}: {metrics[name]}')
+    if not metrics['surface, glossy'].get('changed'):
+        failures.append('polished surfaces reflect nothing')
+    if metrics['room cubes'].get('changed') is None or metrics['room cubes']['changed'] == 0:
+        failures.append('the room cube shows nowhere')
+    for name in ('tail', 'plain'):
+        if digest(result, name) != digest(result, f'{name}-again'):
+            failures.append(f'{name} after the reflections is not byte-identical to {name} before')
+    return {'seconds': result['seconds'], 'metrics': metrics, 'failures': failures, 'images': images}
+
+
+def compare_reflections(gl: dict, vk: dict) -> dict:
+    """The backends' difference with reflections beside what it is without."""
+    report = {}
+    for name in ('plain', 'surface', 'surface-full', 'alone', 'surface-rooms'):
+        difference = np.abs(gl['images'][name] - vk['images'][name]).max(axis=2)
+        report[name] = {'mean': round(float(difference.mean()), 3), 'p99': round(float(np.percentile(difference, 99)), 1)}
+    limit = report['plain']['mean'] + 0.5
+    return {'metrics': report, 'failures': [f'{name}: the backends differ by {report[name]["mean"]} levels, {report["plain"]["mean"]} without'
+                                            for name in ('surface', 'surface-full', 'surface-rooms') if report[name]['mean'] > limit]}
+
+
 def run_lifecycle(args, backend: str, pose_name: str) -> dict:
     pose = POSES[pose_name][1]
     body = assign(SURFACE)
@@ -359,6 +470,8 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
         report[name] = {'size': image.shape[1::-1], 'state': state(result, name).split('\n')}
         if name != 'off':
             failures += undrawn(result, name, history=True)
+            if ', history on, room cube' not in state(result, name):
+                failures.append(f'{name}: no reflections with a history: {state(result, name)[:300]!r}')
         elif 'drawn' in state(result, name) or ' 0 bytes' not in state(result, name):
             failures.append(f'{name}: the buffer kept its images: {state(result, name)[:200]!r}')
         if name in ('restart', 'resized', 'unscaled', 'on', 'taa-off'):
@@ -389,7 +502,7 @@ def run_cost(args, backend: str, pose_name: str) -> dict:
             current = begin.group(1).replace('_', '-')
         elif current:
             phase = re.match(r'^Vulkan GPU phase=(\S+) samples=(\d+) mean_us=([0-9.]+)', line.strip())
-            if phase and int(phase.group(2)) and phase.group(1).startswith(('surface', 'ssao', 'worldDepth', 'worldView')):
+            if phase and int(phase.group(2)) and phase.group(1).startswith(('surface', 'ssao', 'worldDepth', 'worldView', 'post')):
                 phases.setdefault(current, {}).setdefault(phase.group(1), []).append(float(phase.group(3)))
             timing = re.search(r'OPENQ4_FRAME_TIMING_V1.*?\bgpuP50Us=(\d+)', line)
             if timing:
@@ -408,7 +521,7 @@ def main() -> int:
     parser.add_argument('--baseline-launches', type=int, default=5, help='most launches of the unmodified runtime per pose')
     parser.add_argument('--basepath', type=Path, help='Quake 4 install; the engine finds its own when omitted')
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--case', choices=('identity', 'quality', 'lifecycle', 'cost'), required=True)
+    parser.add_argument('--case', choices=('identity', 'quality', 'reflections', 'lifecycle', 'cost'), required=True)
     parser.add_argument('--api', choices=('gl', 'vk'), nargs='+', default=['gl', 'vk'])
     parser.add_argument('--pose', choices=tuple(POSES), nargs='+', default=['storage2'])
     parser.add_argument('--render-thread', default='0', help='r_vkRenderThread')
@@ -423,11 +536,17 @@ def main() -> int:
     if args.baseline_root:
         args.baseline_root = args.baseline_root.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    run = {'identity': run_identity, 'quality': run_quality, 'lifecycle': run_lifecycle, 'cost': run_cost}[args.case]
+    run = {'identity': run_identity, 'quality': run_quality, 'reflections': run_reflections, 'lifecycle': run_lifecycle,
+           'cost': run_cost}[args.case]
     report, failures = {}, []
     for pose in args.pose:
+        verdicts = {}
         for api in args.api:
-            verdict = run(args, {'gl': 'gl', 'vk': 'vulkan'}[api], pose)
+            verdicts[api] = run(args, {'gl': 'gl', 'vk': 'vulkan'}[api], pose)
+        if args.case == 'reflections' and all('images' in verdicts.get(api, {}) for api in ('gl', 'vk')):
+            verdicts['gl against vk'] = compare_reflections(verdicts['gl'], verdicts['vk'])
+        for api, verdict in verdicts.items():
+            verdict.pop('images', None)
             report[f'{args.case}/{pose}/{api}'] = verdict
             failures += [f'{pose}/{api}: {failure}' for failure in verdict['failures']]
             print(f'{args.case} {pose}/{api}: {json.dumps(verdict, indent=1, default=str)}', flush=True)

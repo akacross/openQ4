@@ -33,6 +33,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "FrameMemoryArena.h"
 #include "EmissiveFillLights.h"
 #include "OcclusionCulling.h"
+#include "SurfaceBuffer.h"
 #include "TransparencyBatch.h"
 #include <atomic>
 #include "RayTracingScene.h"
@@ -1685,6 +1686,7 @@ void R_RenderView( viewDef_t *parms ) {
 	// lightDefs that are in them and pass culling.
 	const int visibilityStart = Sys_Milliseconds();
 	static_cast<idRenderWorldLocal *>(parms->renderWorld)->FindViewLightsAndEntities();
+	R_SurfaceBuffer_SelectRoomCube( parms );
 	viewBuildVisibilityMsec = Sys_Milliseconds() - visibilityStart;
 	R_RendererMetrics_AddVisibilityMsec( viewBuildVisibilityMsec );
 	if ( reportViewBuildTimes ) {

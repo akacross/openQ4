@@ -54,6 +54,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "DepthOfFieldCore.h"
 #include "FilmicToneMapCore.h"
 #include "RasterSmoke.h"
+#include "SurfaceBuffer.h"
 #include "ARBHeatHazeDepthReject.h"
 
 #ifndef GL_FRAMEBUFFER_SRGB
@@ -7947,7 +7948,9 @@ static bool RB_DrawTemporalResolvePass( const resolveTemporalPresentationCommand
 	glUniform4fvARB( rbTemporalResolveUniforms[RB_TEMPORAL_UNIFORM_REACTIVE_REGION0], 1, reactiveRegions[0] );
 	glUniform4fvARB( rbTemporalResolveUniforms[RB_TEMPORAL_UNIFORM_REACTIVE_REGION1], 1, reactiveRegions[1] );
 	GLfloat screenEffects[8];
-	AdvancedScreenSpaceCore_Pack( command.advancedScreenSpace, screenEffects );
+	AdvancedScreenSpaceCore_Pack( RB_SurfaceBuffer_DrewReflections( command.viewDef )
+		? AdvancedScreenSpaceCore_WithoutReflections( command.advancedScreenSpace )
+		: command.advancedScreenSpace, screenEffects );
 	glUniform4fvARB( rbTemporalResolveUniforms[RB_TEMPORAL_UNIFORM_SCREEN_EFFECTS0], 1,
 		screenEffects );
 	glUniform4fvARB( rbTemporalResolveUniforms[RB_TEMPORAL_UNIFORM_SCREEN_EFFECTS1], 1,
@@ -12069,6 +12072,17 @@ void RB_SurfaceBufferHost_PublishField( int width, int height, bool bent ) {
 
 idImage *RB_SurfaceBufferHost_FieldImage( void ) {
 	return RB_SSAOFieldValid() ? rbSSAOFieldImage : NULL;
+}
+
+// The view as it is lit so far; NULL where the scene is the copy's own image.
+idImage *RB_SurfaceBufferHost_CopyScene( int viewWidth, int viewHeight ) {
+	idImage *copy = globalImages->currentRenderImage;
+	if ( copy == NULL || ( backEnd.renderTexture != NULL && backEnd.renderTexture->GetNumColorImages() > 0
+			&& backEnd.renderTexture->GetColorImage( 0 ) == copy ) ) {
+		return NULL;
+	}
+	RB_CaptureCurrentRenderImage( viewWidth, viewHeight );
+	return copy;
 }
 
 // The buffer went off: the field target too, which RB_PrepareSSAOIndirectField
@@ -21115,6 +21129,10 @@ void	RB_STD_DrawView( void ) {
 	RB_STD_DrawCelOutlines( drawSurfs, processed );
 
 	RB_RecordARB2InteractionBypassFramePhase( RENDERER_STARTUP_PHASE_ARB2_INTERACTION_BYPASS_FRAME_TAIL );
+
+	// The opaque scene's reflections from the surface buffer, under everything
+	// that hangs in the air before it.
+	(void)RB_SurfaceBuffer_DrawReflections();
 
 	// REN-09: the scattered light and the medium's attenuation over the
 	// opaque scene, before fog, blend lights and translucent surfaces.

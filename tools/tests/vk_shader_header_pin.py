@@ -208,7 +208,9 @@ EXTRA_HEADERS = [
         [REPO_ROOT / "src/renderer/Vulkan/shaders" / name for name in
          ("surface_buffer.vert", "surface_buffer.frag", "surface_buffer_merged.frag",
           "surface_depth.comp", "surface_ao_occlusion.frag", "surface_ao_temporal.frag",
-          "surface_ao_filter.frag", "surface_ao_field.frag", "surface_ao_debug.frag")],
+          "surface_ao_filter.frag", "surface_ao_field.frag", "surface_ao_debug.frag",
+          "surface_ssr_trace.frag", "surface_ssr_temporal.frag", "surface_ssr_filter.frag",
+          "surface_ssr_composite.frag")],
         "__VK_SURFACE_BUFFER_SPV_H__",
     ),
 ]
