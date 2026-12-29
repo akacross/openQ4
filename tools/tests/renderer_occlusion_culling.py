@@ -137,6 +137,8 @@ def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, objec
     log = re.sub(r"\^[0-9:]", "", log_path.read_text(errors="replace")) if log_path.exists() else ""
     if not log:
         failures.append(f"{name}: no log")
+    if "Invalid config size" in log:
+        failures.append(f"{name}: the console refused a configuration")
     if str(settings.get("r_vkValidation", 0)) == "1" and opts.api == "vulkan" and "Vulkan: validation enabled" not in log:
         failures.append(f"{name}: the validation layer did not load")
     for line in log.splitlines():
@@ -283,14 +285,17 @@ def case_sweep(opts, scene: str) -> list[str]:
     lines = prepare(opts)
     runs = [("off", ["r_occlusionCulling 0"]), ("off2", ["r_occlusionCulling 0"]), ("m2", select("both", 2)), ("m1", select("both", 1)),
             ("gpu", select("gpu", 2)), ("software", select("software", 2))]
-    # The first recording of a session starts its codec and its clock; its
-    # pictures are not compared.
+    # The first recording of a session starts its codec and its clock, and the
+    # first visit to a place loads what is seen there; its pictures are not
+    # compared. The console takes no configuration of more than 64 KB, so each
+    # stretch of the path has one of its own.
+    stretches = [path[i:i + 100] for i in range(0, len(path), 100)]
+    configs = {f"path{i}.cfg": [part for pose in stretch for part in (f"setviewpos {pose}", "wait 1")] for i, stretch in enumerate(stretches)}
     for name, commands in [("first", ["r_occlusionCulling 0"])] + runs:
         # A recording at a fixed rate runs one tic for each picture and keeps
         # every picture that is shown, so also the first after each jump.
         lines += commands + [f"setviewpos {path[-1]}", "wait 60", "rendererOcclusionStatus reset", f"recordVideo {name}", "wait 4"]
-        for pose in path if name != "first" else path[:4]:
-            lines += [f"setviewpos {pose}", "wait 1"]
+        lines += [f"exec {config}" for config in configs]
         lines += ["wait 4", "stopVideo"] + status(name) + ["waitMsec 1500"]
     cvars = checks(opts) | {"fs_videoPath": "savepath", "com_videoFormat": "avi", "com_videoEncoder": "builtin", "com_videoQuality": 100, "com_videoAudio": 0,
                             "com_videoFPS": 60, "com_videoTiming": "fixed", "com_videoHeight": 0,
@@ -298,7 +303,7 @@ def case_sweep(opts, scene: str) -> list[str]:
                             "ui_retained": 0,
                             # how long a distant entity keeps its shadow depends on the number of the frame
                             "r_lod_shadows": 0}
-    game_dir, log, failures = launch(opts, f"sweep-{opts.api}-{scene}", scene, lines, cvars)
+    game_dir, log, failures = launch(opts, f"sweep-{opts.api}-{scene}", scene, lines, cvars, configs=configs)
     for line in statuses(log):
         print("    " + line)
     films = {name: recorded_frames(game_dir / "videos" / f"{name}.avi") for name, _ in runs}
