@@ -43,7 +43,7 @@ idCVar bse_particleListEarlyOut("bse_particleListEarlyOut", "1", CVAR_BOOL, "ret
 idCVar bse_fastTrig("bse_fastTrig", "1", CVAR_BOOL, "rotate sprites and oriented particles with a combined sine and cosine; 0 calls the C library for each");
 idCVar bse_particlePrefetch("bse_particlePrefetch", "1", CVAR_BOOL, "fetch the next particle into the cache while one is updated or drawn");
 idCVar bse_parallelEmit("bse_parallelEmit", "1", CVAR_BOOL, "emit large BSE particle segments with two-phase gather/prefix-sum jobs on foreground workers");
-idCVar bse_parallelMinCost("bse_parallelMinCost", "120", CVAR_INTEGER, "estimated microseconds of BSE effect geometry in a view below which the main thread builds it alone; 0 = always share it", 0, 100000);
+idCVar bse_parallelMinCost("bse_parallelMinCost", "300", CVAR_INTEGER, "estimated microseconds of BSE effect geometry in a view below which the main thread builds it alone; 0 = always share it", 0, 100000);
 
 int bse_frameSpawned = 0;
 int bse_frameServiced = 0;

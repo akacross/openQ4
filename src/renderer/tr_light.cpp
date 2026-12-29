@@ -5245,6 +5245,7 @@ static int64 R_ExpectedSkinningWork( viewEntity_t **sortedEntities, int numViewE
 	for ( int i = 0; i < numViewEntities; ++i ) {
 		const idRenderEntityLocal *def = sortedEntities[i]->entityDef;
 		if ( sortedEntities[i]->scissorRect.IsEmpty() || def->parms.hModel == NULL
+				|| def->parms.hModel->IsDynamicModel() == DM_STATIC
 				|| ( def->dynamicModel != NULL && def->dynamicModelFrameCount == tr.frameCount ) ) {
 			continue;
 		}
