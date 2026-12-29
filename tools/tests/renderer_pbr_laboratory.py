@@ -57,6 +57,10 @@ BASE = {
     'r_rendererModernOpaque': '1', 'r_rendererModernDeferred': '1',
     'r_rendererForwardPlus': '1', 'r_rendererModernVisible': '1',
     'r_rendererModernLightingParity': '0', 'r_rendererModernQuality': '1',
+    # A hardware preset may turn the volumetric haze on. ARB2 draws it and a
+    # modern-owned view declines it by name, so every native reference would
+    # carry about 8 levels of haze its modern counterpart cannot have.
+    'r_rendererFroxelVolumetrics': '0',
     'r_rendererModernClassicShapes': '127',
     'r_rendererModernAutoPromote': '0', 'r_rendererClusteredDecals': '0',
     'r_rendererSharedWorldFogBlend':'0',

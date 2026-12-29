@@ -144,6 +144,8 @@ VkPipeline			VK_Exec_CreateGpuDrivenDepthPipeline( VkShaderModule vertModule,
 							VkShaderModule fragModule, VkPipelineLayout layout,
 							bool colorWriteOff );
 VkFormat			VK_Exec_ActiveDepthFormat( void );
+bool				VK_Exec_SampleActiveDepth( VkImageView &outView, bool &outLowerOrigin,
+							uint32_t &outActiveWidth, uint32_t &outActiveHeight );
 bool				VK_Exec_CaptureConservativeHiZDepth( VkImage dstDepthImage,
 							VkImageView dstAttachView, VkFormat dstFormat,
 							uint32_t dstWidth, uint32_t dstHeight,
@@ -337,7 +339,7 @@ void				VK_Interactions_SetDrawInteraction( const shaderStage_t *surfaceStage,
 
 // Complete native baked-lighting admission, before HDR framebuffer ownership.
 bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
-    idImage *images[3], float params[7][4] );
+    idImage *images[3], float params[10][4] );
 void VK_PBR_PrepareBakedView( const viewDef_t *view );
 bool VK_PBR_BakedViewReady( const viewDef_t *view );
 bool VK_PBR_RetargetBakedView( const viewDef_t *view );

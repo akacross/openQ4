@@ -8980,9 +8980,14 @@ def validate_live_cutout_and_point_culling_contract() -> None:
         (
             "if ( !newTri || !ac || newTri->numVerts <= 0 ) {",
             "SIMDProcessor->MinMax( newTri->bounds[0], newTri->bounds[1], ac, newTri->numVerts );",
-            "drawSurf->geo = newTri;",
+            "geo.result = DEFORM_BUILT;",
         ),
         "deformed casters are culled by the bounds of their deformed vertices",
+    )
+    require_order(
+        braced_body(read("src/renderer/tr_deform.cpp"), "void R_PublishDeformGeo(", "deform publish"),
+        ("if ( geo.result != DEFORM_BUILT ) {", "drawSurf->geo = newTri;"),
+        "a finished deform replaces the surface's geometry",
     )
     for gate_name in ("VK_ShadowMap_StaticCacheable", "VK_ShadowMap_StaticCacheableReadOnly"):
         gate = braced_body(vk, "static bool " + gate_name + "(", gate_name)
@@ -10708,8 +10713,10 @@ def validate_pbr_receiver_reach_contract() -> None:
         require_order(
             read(path),
             (
-                "vec3 pbrReach = texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb",
+                "vec3 SampleLightAttenuation() {",
+                "return texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb",
                 "* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb;",
+                "vec3 pbrReach = SampleLightAttenuation();",
                 "bool pbrLit = max( pbrReach.r, max( pbrReach.g, pbrReach.b ) ) > 0.0 || ShadowVisualDebugMode();",
                 "if ( pbrLit ) {",
                 sampler,
@@ -10724,8 +10731,7 @@ def validate_pbr_receiver_reach_contract() -> None:
         require_order(
             read(path),
             (
-                "vec3 reach = textureProj(lightFalloffMap, vLightFalloffTexCoord).rgb",
-                "* textureProj(lightProjectionMap, vLightProjectionTexCoord).rgb;",
+                "vec3 reach = InteractionLightAttenuation();",
                 "bool lit = max(reach.r, max(reach.g, reach.b)) > 0.0 || ShadowVisualDebugMode();",
                 "float shadowFactor = 1.0;",
                 "if (lit) {",
@@ -10736,14 +10742,21 @@ def validate_pbr_receiver_reach_contract() -> None:
             ),
             f"{path}: the PBR branch filters only where the light reaches",
         )
-    # The skip is exact only while the evaluation multiplies by the same two samples.
+    # The skip is exact only while the evaluation multiplies by the same samples.
+    require_order(
+        read("src/renderer/Vulkan/shaders/interaction_light.glsl"),
+        (
+            "vec3 InteractionLightAttenuation() {",
+            "return textureProj(lightFalloffMap, vLightFalloffTexCoord).rgb",
+            "* textureProj(lightProjectionMap, vLightProjectionTexCoord).rgb;",
+        ),
+        "Vulkan's light attenuation is the light's falloff times its projection",
+    )
     require_order(
         read("src/renderer/Vulkan/shaders/pbr_direct.glsl"),
         (
             "vec3 baseRadiance = PBRClassicLightIrradianceColor(",
-            "textureProj(lightFalloffMap, vLightFalloffTexCoord).rgb",
-            "* textureProj(lightProjectionMap, vLightProjectionTexCoord).rgb",
-            "* inter.diffuseColor.rgb);",
+            "InteractionLightAttenuation() * inter.diffuseColor.rgb);",
             "vec3 radiance = baseRadiance * shadowFactor;",
         ),
         "Vulkan PBR radiance is the light's falloff and projection times the shadow",
@@ -10752,9 +10765,7 @@ def validate_pbr_receiver_reach_contract() -> None:
         read("src/renderer/draw_pbr.cpp"),
         (
             "vec3 baseRadiance = PBRClassicLightIrradianceColor(",
-            "texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb",
-            "* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb",
-            "* uDiffuseColor.rgb );",
+            "SampleLightAttenuation() * uDiffuseColor.rgb );",
             "vec3 radiance = baseRadiance * shadow;",
         ),
         "OpenGL PBR radiance is the light's falloff and projection times the shadow",
@@ -11068,8 +11079,8 @@ def validate_static_signature_view_independence_contract() -> None:
     )
     # Nor does it follow the order the casters arrive in. They reach a light
     # in the order their entities are walked, R_SortViewEntities orders
-    # entities that share a model by the address the frame gave each view
-    # entity, and two such casters change places as the camera moves. Chained
+    # entities that share a model by when each joined the view, and two such
+    # casters change places as the camera moves. Chained
     # into one running hash, the same set of casters then had another
     # signature and every map of a still light rendered again. Each caster is
     # hashed from the same start, its bits are spread, and the results are
@@ -11101,8 +11112,10 @@ def validate_static_signature_view_independence_contract() -> None:
     require_order(
         read("src/renderer/tr_light.cpp"),
         (
-            "const size_t leftEntityKey = reinterpret_cast<size_t>( left );",
-            "qsort( sortedEntities, count, sizeof( sortedEntities[0] ), R_QsortViewEntitiesByModel );",
+            "if ( left->order != right->order ) {",
+            "for ( viewEntity_t *vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next ) {",
+            "keys[order].order = order;",
+            "qsort( keys, count, sizeof( keys[0] ), R_QsortViewEntitiesByModel );",
         ),
         "the entity order the signature must not depend on",
     )
@@ -12363,7 +12376,8 @@ def validate_layered_point_cube_contract() -> None:
 def validate_depth_compare_cache_and_ase_transform_contract() -> None:
     """Pin three parity contracts guarding GL/Vulkan authored lighting:
     1. ModernGLExecutor and draw_arb2 must invalidate ARB2's shadow-map depth
-       sampling cache whenever GL_TEXTURE_COMPARE_MODE is cleared directly.
+       sampling cache whenever GL_TEXTURE_COMPARE_MODE is cleared directly, and
+       idImage::PurgeImage when the texture's name is given back.
     2. ASE *MESH reset in Model_ase.cpp must preserve mesh.transform populated
        by the preceding *NODE_TM block so vertex/face normals are not zeroed.
     3. Vulkan level-load material precaching must not warn or install failed
@@ -12392,6 +12406,15 @@ def validate_depth_compare_cache_and_ase_transform_contract() -> None:
             "RB_ShadowMapInvalidateDepthSamplingState( atlas.image->GetDeviceHandle() );",
         ),
         "draw_arb2 invalidates its shadow depth-sampling cache after clearing compare mode on modern receiver atlases",
+    )
+    require_order(
+        read("src/renderer/OpenGL/gl_Image.cpp"),
+        (
+            "glDeleteTextures( 1, (GLuint *)&texnum );",
+            "RB_ShadowMapInvalidateDepthSamplingState( texnum );",
+            "texnum = TEXTURE_NOT_LOADED;",
+        ),
+        "a deleted texture's name takes its shadow depth-sampling state with it",
     )
     require(gles, "void RB_ShadowMapInvalidateDepthSamplingState( unsigned int texnum )",
             "GLES backend stubs RB_ShadowMapInvalidateDepthSamplingState for ModernGLExecutor linkage")
