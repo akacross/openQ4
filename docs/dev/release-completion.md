@@ -16,6 +16,12 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Real lamp shapes for map lights
+
+Map makers can give a light the measured shape of a real lamp by naming an IES
+file in its light material, on OpenGL and Vulkan. Existing maps look the same.
+See [photometric light profiles](photometric-light-profiles.md).
+
 ## Unreleased — Automatic PBR materials
 
 Two console settings give stock Quake 4 surfaces physically based lighting.

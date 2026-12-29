@@ -126,7 +126,7 @@ Shared classic domains, TAA and dynamic resolution, post-processing, GTAO, paral
 - **REN-23** G-buffer-backed GTAO and material-aware SSR. *P2, not started.*
 - **REN-28** Stock-asset auto-PBR classification and drop-in sidecar texture maps. *P2, partial.*
 - **REN-29** Screen-tile transparency overdraw capping and cross-emitter particle batching. *P2, partial.*
-- **REN-30** IES photometric light profiles. *P2, not started.*
+- **REN-30** IES photometric light profiles. *P2, partial.*
 - **REN-31** Parallel renderer front-end and lock-free per-worker frame allocation (Phase 1). *P2, partial.*
 
 Closed: REN-01, REN-04, REN-08, REN-10, REN-11, REN-14, REN-15, REN-17, REN-18, REN-19, REN-22, REN-24, REN-25, REN-26, REN-27.
