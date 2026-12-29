@@ -141,3 +141,7 @@ includes OpenGL ES and the OpenGL 2.1 path on macOS.
   `phases`; the head of the file says what each proves. `--haze 8` and
   `--shadow-maps` turn on the features that share a budget, which the harness
   otherwise keeps off whatever preset the machine would get.
+  `rollback` lets both builds load one save with the clock stopped. Two launches
+  of one build can still differ by a rounding step where glows overlap, because
+  entities are sorted by the address of their model; a picture has to be the
+  bytes of one that the baseline drew in up to four launches.

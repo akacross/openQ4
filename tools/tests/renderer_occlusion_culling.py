@@ -73,13 +73,16 @@ FAILURE_TOKENS = (
 
 
 def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, object], binary: Path | None = None,
-           configs: dict[str, list[str]] | None = None) -> tuple[Path, str, list[str]]:
+           configs: dict[str, list[str]] | None = None, saves: list[Path] | None = None) -> tuple[Path, str, list[str]]:
     save = (opts.output / name).resolve()
     game_dir = save / ("q4xbase" if scene.startswith("m0") else "baseoq4")
     # nothing of an earlier run may stand in for what this one fails to write
     if save.exists():
         shutil.rmtree(save)
     (game_dir / "logs").mkdir(parents=True)
+    for path in saves or []:
+        (game_dir / "savegames").mkdir(exist_ok=True)
+        shutil.copy2(path, game_dir / "savegames")
     for config, content in (configs or {}).items():
         (game_dir / config).write_text("\n".join(content) + "\n", encoding="utf-8")
     (game_dir / "ren16.cfg").write_text("\n".join(lines + ["quit"]) + "\n", encoding="utf-8")
@@ -358,26 +361,50 @@ def case_live(opts, scene: str) -> list[str]:
 def case_rollback(opts, scene: str) -> list[str]:
     if opts.baseline is None:
         return ["rollback needs --baseline"]
-    failures = []
-    hashes = {}
-    for label, binary in (("baseline", opts.baseline), ("candidate", opts.binary)):
-        lines = prepare(opts)
-        names = []
-        for v, view in enumerate(views_of(opts, scene)):
-            lines += [f"setviewpos {view}", "r_occlusionCulling 0", "wait 20", shot(f"v{v}_never")]
-            lines += select("both", 2) + ["wait 40", "r_occlusionCulling 0", "wait 4", shot(f"v{v}_after")]
-            names += [f"v{v}_never", f"v{v}_after"]
-        game_dir, _, bad = launch(opts, f"rollback-{opts.api}-{scene}-{label}", scene, lines, {"r_ignoreGLErrors": 0}, binary)
-        failures += bad
+    title = f"rollback-{opts.api}-{scene}"
+    # Two launches never stop the clock at the same tic: a "wait" also ends with
+    # any window event. So all load one save, with the clock stopped from the
+    # start, and draw the same moment.
+    game_dir, _, failures = launch(opts, title + "-save", scene, prepare(opts) + ["saveGame ren16", "wait 30"],
+                                   {"r_ignoreGLErrors": 0}, opts.baseline)
+    saves = sorted((game_dir / "savegames").glob("ren16.*"))
+    if failures or not any(path.suffix == ".save" for path in saves):
+        return failures + [f"{title}: no save to compare with"]
+    # The save holds what prepare() switches: once more would undo it.
+    lines = ['g_autoExecAfterMapLoad ""', "loadGame ren16", "g_showHud 0", "ui_showGun 0", "wait 90"]
+    names = []
+    for v, view in enumerate(views_of(opts, scene)):
+        lines += [f"setviewpos {view}", "r_occlusionCulling 0", "wait 20", shot(f"v{v}_never")]
+        lines += select("both", 2) + ["wait 40", "r_occlusionCulling 0", "wait 4", shot(f"v{v}_after")]
+        names += [f"v{v}_never", f"v{v}_after"]
+
+    def pictures(label: str, binary: Path) -> dict[str, str]:
+        game_dir, _, bad = launch(opts, f"{title}-{label}", scene, lines, {"r_ignoreGLErrors": 0, "g_stopTime": 1}, binary, saves=saves)
+        failures.extend(bad)
+        hashes = {}
         for name in names:
             path = game_dir / "screenshots" / f"{name}.tga"
-            hashes[label, name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else f"missing {label}"
-    for (label, name), value in hashes.items():
-        if label == "candidate":
-            same = hashes["baseline", name] == value and hashes["baseline", name.replace("after", "never")] == value
-            print(f"    {name}: {value[:16]} {'same' if same else 'DIFFERENT, baseline ' + hashes['baseline', name][:16]}")
-            if not same:
-                failures.append(f"{name} differs from the baseline")
+            if not path.exists() or blank(path):
+                failures.append(f"{label} {name}: picture missing or empty")
+            hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else f"missing {label}"
+        return hashes
+
+    # Both builds sort entities by the address of their model, which differs
+    # between launches and can change how two glows that overlap are rounded. So
+    # the baseline runs until it has shown each picture, four times at most. A
+    # picture still has to be the bytes of one that the baseline drew.
+    candidate = pictures("candidate", opts.binary)
+    baseline: list[dict[str, str]] = []
+    while len(baseline) < 4 and not all(any(run[name] == candidate[name] for run in baseline) for name in names):
+        baseline.append(pictures(f"baseline{len(baseline) + 1}", opts.baseline))
+    for name in names:
+        drawn = [run[name] for run in baseline]
+        same = candidate[name] in drawn
+        print(f"    {name}: {candidate[name][:16]} {'same' if same else 'DIFFERENT'}, baseline drew {len(set(drawn))} in {len(drawn)} launches")
+        if not same:
+            failures.append(f"{name} differs from the baseline")
+        if candidate[name] != candidate[name.replace("after", "never")]:
+            failures.append(f"{name} differs from the picture before culling was on")
     return failures
 
 

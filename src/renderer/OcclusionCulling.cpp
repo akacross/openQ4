@@ -483,6 +483,7 @@ struct occBatch_t {
 };
 
 static void R_Occ_LaneJob( const idFrameJobContext &ctx ) {
+	idScopedFrameAllocWorker workerAlloc( ctx.workerIndex );
 	occWorld_t &w = g_occWorld;
 	occBatch_t &batch = *static_cast<occBatch_t *>( ctx.data );
 	for ( int lane = ctx.rangeStart; lane < ctx.rangeEnd; lane++ ) {
