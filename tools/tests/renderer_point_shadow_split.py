@@ -18,9 +18,10 @@ and engine screenshots; no input is synthesized. Cases:
   timing    GPU cost of the copy and of the split, and of six faces and of the
             dirty ones, A-B-A in one session. Needs a quiet machine.
 
---modern draws the OpenGL cases through the modern lit path, whose receivers
-test for equal depth: a split receiver with another vertex transform would drop
-surfaces there.
+--modern draws the OpenGL split case through the modern lit path, whose
+receivers test for equal depth: a split receiver with another vertex transform
+may lose surfaces there, on a driver that rounds the two differently. (An RTX
+4060 does not, so there the case shows only that the path works.)
 
 The movers wear a perforated material with r_shadowMapStaticCutouts 0, which
 keeps a caster live while the simulation is frozen: a paused pose can then be
