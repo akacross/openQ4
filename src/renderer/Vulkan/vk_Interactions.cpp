@@ -132,7 +132,9 @@ static idCVar r_vkPBRBakedFailureAfter( "r_vkPBRBakedFailureAfter", "0", CVAR_RE
 bool VK_PostProcess_SSAOField( const viewDef_t *viewDef, idImage **image, bool *flip );
 bool VK_PostProcess_SSAOFieldBent( const viewDef_t *viewDef );
 bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
-    idImage *images[3], float params[7][4] );
+    idImage *images[3], float params[10][4] );
+int VK_LightGrid_PrepareReceiver( const viewDef_t *view, const drawSurf_t *surf,
+    idImage *images[2][3], float params[2][10][4] );
 void VK_PBR_PrepareBakedView( const viewDef_t *view );
 bool VK_PBR_BakedViewReady( const viewDef_t *view );
 bool VK_PBR_RetargetBakedView( const viewDef_t *view );
@@ -181,6 +183,7 @@ VkPipeline VK_Exec_ShadowInteractionPipeline( void );
 VkPipeline VK_Exec_PointShadowInteractionPipeline( void );
 VkPipelineLayout VK_Exec_ShadowInteractionPipelineLayout( void );
 VkPipeline VK_Exec_PBRBlendInteractionPipeline( int shadowMode, bool bentNormals );
+VkPipeline VK_Exec_PointShadowSplitPipeline( bool blendLayer );
 VkPipelineLayout VK_Exec_PBRBlendInteractionPipelineLayout( bool shadowed );
 VkPipeline VK_Exec_PBRBlendProbeEnvironmentPipeline( bool bentNormals );
 VkPipelineLayout VK_Exec_PBRBlendProbeEnvironmentPipelineLayout();
@@ -327,6 +330,14 @@ typedef struct vkPointShadowBlock_s {
 	float			momentParams[ 4 ];	// x: density, y: min variance, z: bleed reduction, w: filter radius
 } vkPointShadowBlock_t;
 
+// The block of a light whose live casters are in a cube of their own
+// (r_shadowMapPointSplit). It has no moments: momentRect holds the movers
+// texel scale, its depth bias and whether it is filtered by itself.
+typedef struct vkPointShadowSplitBlock_s {
+	vkPointShadowBlock_t	point;
+	float			moversCones[ 4 ][ 4 ];	// PointShadowCones_Pack
+} vkPointShadowSplitBlock_t;
+
 // VK_Exec_ShadowUniformAlloc rejects anything past its 512-byte ring
 // slice, which the projected block now fills exactly. Growing it further
 // needs a larger slice, not just a bigger struct.
@@ -334,6 +345,8 @@ static_assert( sizeof( vkShadowBlock_t ) == 512,
 		"projected shadow std140 block must remain 32 vec4s" );
 static_assert( sizeof( vkPointShadowBlock_t ) == 160,
 		"point shadow std140 block must remain 10 vec4s" );
+static_assert( sizeof( vkPointShadowSplitBlock_t ) == 224,
+		"split point shadow std140 block must remain 14 vec4s" );
 static_assert( sizeof( vkInteractionBlock_t ) == 256,
 		"interaction std140 block must remain 16 vec4s" );
 static_assert( sizeof( vkShadowBlock_t ) <= 512 &&
@@ -400,6 +413,7 @@ typedef struct vkInterPass_s {
 	VkPipeline			pipelineUnshadowed;
 	VkPipeline			pipelineShadowed;		// projected receiver (atlas)
 	VkPipeline			pipelinePointShadowed;	// point receiver (cube)
+	VkPipeline			pipelinePointSplit;		// the same beside a movers cube (r_shadowMapPointSplit)
 	VkPipelineLayout	layoutShadowed;
 	VkDescriptorSet		shadowSetAtlas;		// the executor's atlas set (projected lights)
 	VkDescriptorSet		shadowSet;			// active light's set-7 set (atlas or cube)
@@ -470,6 +484,13 @@ typedef struct vkInterPass_s {
 } vkInterPass_t;
 
 static vkInterPass_t interPass;
+
+// The point receiver a pass needs: for the one cube that holds every caster,
+// or for a resident static cube with a movers cube beside it.
+static VkPipeline VK_Inter_PointPipeline( const vkShadowPassState_t *passState ) {
+	return passState != NULL && passState->splitMovers
+		? interPass.pipelinePointSplit : interPass.pipelinePointShadowed;
+}
 
 typedef struct vkInterParallelDraw_s {
 	VkPipeline			pipeline;
@@ -2438,7 +2459,9 @@ typedef struct vkPBRDirectInteraction_s {
 	idImage *	dataImage;
 	idImage *	metallicImage;
 	idImage *	aoImage;		// separate AO map, NULL with ORM or scalar AO
-	int			dataFlags;		// 1 packed ORM, 2 separate metallic, 4 separate roughness, 16 AO in slot 5
+	// 1 packed ORM, 2 separate metallic, 4 separate roughness, 16 AO in slot 5,
+	// 8192 automatic material, 16384 its AO micro-shadow (REN-28)
+	int			dataFlags;
 	int			normalFormat;	// 0 flat; otherwise pbrNormalFormat_t + 1
 	float		metallic;
 	float		roughness;
@@ -2450,6 +2473,7 @@ typedef struct vkPBRDirectInteraction_s {
 	float		parallaxScale;
 	float		parallaxBias;
 	pbrNativeBlendLayer_t blend;
+	float		reflection;		// automatic material: share of the light its surroundings send back
 } vkPBRDirectInteraction_t;
 
 static float VK_PBRRegisterValue( const drawSurf_t *surf, int registerIndex, float fallback ) {
@@ -2665,7 +2689,8 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 		return false;
 	}
 	if ( !r_rendererModernQuality.GetBool() || !r_pbrMaterials.GetBool() || r_skipBump.GetBool()
-			|| r_skipDiffuse.GetBool() || r_skipSpecular.GetBool() ) {
+			|| r_skipDiffuse.GetBool() || r_skipSpecular.GetBool()
+			|| !R_PBRNative_AutomaticSurfaceAllowed( surf ) ) {
 		return false;
 	}
 
@@ -2685,10 +2710,12 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 	if ( !VK_PBRHasMatchingDepthCoverage( surf ) ) {
 		return false;
 	}
+	// An automatic block (AutoPBR.h) is made of images its classic stages keep
+	// resident, checked below, and has no resource-table record of its own.
 	const materialResourceTableRecord_t *resourceRecord =
-		R_MaterialResourceTable_FindRecordForMaterial( material );
-	if ( resourceRecord == NULL
-			|| !R_MaterialResourceTable_PBRModernPathEligible( *resourceRecord ) ) {
+		info.autoClassified ? NULL : R_MaterialResourceTable_FindRecordForMaterial( material );
+	if ( !info.autoClassified && ( resourceRecord == NULL
+			|| !R_MaterialResourceTable_PBRModernPathEligible( *resourceRecord ) ) ) {
 		return false;
 	}
 	// Quake 4 AGB normals deliberately retain the bump/RXGB upload path.
@@ -2700,7 +2727,9 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 			|| ( info.emissive.present
 				&& ( !R_MaterialResourceTable_PBREmissivePathEligible( *resourceRecord )
 					|| !VK_PBRImageReady( info.emissive.image, TD_PBR_COLOR ) ) )
-			|| !VK_PBRImageReady( info.albedo.image, TD_PBR_COLOR )
+			|| !( info.autoClassified
+				? VK_PBRImageReady( info.albedo.image, static_cast<textureUsage_t>( R_PBRNative_AlbedoUsage( info ) ) )
+				: VK_PBRImageReady( info.albedo.image, TD_PBR_COLOR ) )
 			|| ( info.normal.present && ( info.normalFormat < PBR_NORMAL_QUAKE4_AGB
 				|| info.normalFormat > PBR_NORMAL_TANGENT_XYZ
 				|| !VK_PBRImageReady( info.normal.image, normalUsage ) ) )
@@ -2764,6 +2793,10 @@ static bool VK_PBRDirectMaterial( const drawSurf_t *surf,
 	out.metallicImage = info.metallic.present ? info.metallic.image : NULL;
 	out.aoImage = info.ao.present ? info.ao.image : NULL;
 	out.dataFlags = ( info.orm.present ? 1 : 0 ) | ( info.metallic.present ? 2 : 0 ) | ( info.roughness.present ? 4 : 0 );
+	if ( info.autoClassified ) {
+		out.dataFlags |= 8192 | ( info.autoMicroShadow && info.orm.present ? 16384 : 0 );
+		out.reflection = idMath::ClampFloat( 0.0f, 1.0f, info.autoReflection );
+	}
 	out.normalFormat = info.normal.present ? (int)info.normalFormat + 1 : 0;
 	out.metallic = idMath::ClampFloat( 0.0f, 1.0f,
 		VK_PBRRegisterValue( surf, info.metallicRegister, 0.0f ) );
@@ -2812,6 +2845,9 @@ static int VK_PBRBlendDataFlags( const vkPBRDirectInteraction_t &material ) {
 
 static void VK_PBRWriteBlendParams( vkInteractionBlock_t &block, const vkPBRDirectInteraction_t &material ) {
 	if ( !material.blend.enabled ) {
+		if ( ( material.dataFlags & 8192 ) != 0 ) {
+			block.flatDiffuseParams[ 0 ] = material.reflection;
+		}
 		return;
 	}
 	block.flatDiffuseParams[ 0 ] = material.blend.metallic;
@@ -2837,7 +2873,7 @@ bool VK_PBR_DepthCoverage( const drawSurf_t *surf ) {
 
 struct vkPBRBakedInput_t {
 	idImage *images[3];
-	float params[7][4];
+	float params[10][4];	// the grid; 7..9 its portal blend, zero for one grid
 	int failure;
 };
 
@@ -2949,10 +2985,12 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	const bool authored = illuminated && probeSet != VK_NULL_HANDLE;
 	const bool blendLayer = !classicBaked && material.blend.enabled;
 	// SSAO occludes indirect light: its field takes slot 0 when no separate
-	// metallic map needs it (flag 32, 64 with flipped rows).
+	// metallic map needs it (flag 32, 64 with flipped rows). An automatic
+	// material (flag 8192) leaves it to the classic composite.
 	idImage *screenAO = NULL;
 	bool screenAOFlip = false;
 	const bool screenAOUsed = !transparent && !diagnostic && material.metallicImage == NULL
+		&& ( material.dataFlags & 8192 ) == 0
 		&& VK_PostProcess_SSAOField( viewDef, &screenAO, &screenAOFlip );
 	const bool bentNormals = screenAOUsed && VK_PostProcess_SSAOFieldBent( viewDef );
 	const VkPipeline pipeline = baked != NULL ? VK_NULL_HANDLE
@@ -3252,9 +3290,12 @@ static void VK_PBR_SubmitPrepared( VkCommandBuffer cmd, const vkPBRPreparedDraw_
 	vkCmdDrawIndexed( cmd, VK_Device_DrawIndexCount( prepared.geo->numIndexes ), 1, 0, 0, 0 );
 }
 
+// The split SSAO capture asks this. A surface shaded from an automatic
+// material keeps the classic composite: it stands in for a stock surface, and
+// stock surfaces lose direct light to SSAO too.
 bool VK_PBR_NativeOpaqueSurface( const drawSurf_t *surf ) {
 	vkPBRDirectInteraction_t material;
-	return surf != NULL && surf->material != NULL && surf->material->HasPBR()
+	return surf != NULL && surf->material != NULL && surf->material->HasAuthoredPBR()
 		&& surf->material->Coverage() != MC_TRANSLUCENT && VK_PBRDirectMaterial( surf, material );
 }
 
@@ -3293,23 +3334,31 @@ static bool VK_PBR_DrawProductionBaked( VkCommandBuffer cmd, const viewDef_t *vi
 		vkPBRProductionGridView = viewDef;
 		vkPBRProductionGridFrame = backEnd.frameCount;
 	}
-	vkPBRBakedInput_t baked = {};
-	if ( !VK_LightGrid_PrepareModern( viewDef, surf, baked.images, baked.params ) ) {
-		return false;
+	idImage *images[2][3] = {};
+	float params[2][10][4];
+	const int grids = VK_LightGrid_PrepareReceiver( viewDef, surf, images, params );
+	// Every draw is prepared before the first is submitted: preparation can
+	// reopen the scope, and half of a portal blend must not stand alone.
+	vkPBRPreparedDraw_t prepared[2];
+	for ( int i = 0; i < grids; ++i ) {
+		vkPBRBakedInput_t baked = {};
+		memcpy( baked.images, images[i], sizeof( baked.images ) );
+		memcpy( baked.params, params[i], sizeof( baked.params ) );
+		if ( !VK_PBR_PrepareEnvironment( cmd, viewDef, surf, tri, mvp, 0.0f, false, prepared[i], &baked ) ) {
+			return false;
+		}
+		prepared[i].pipeline = prepared[i].blendLayer
+			? VK_Exec_PBRBlendBakedEnvironmentPipeline( prepared[i].bakedProbes, prepared[i].bentNormals )
+			: VK_Exec_BakedEnvironmentPipeline( prepared[i].bakedProbes, prepared[i].bentNormals );
+		if ( prepared[i].pipeline == VK_NULL_HANDLE ) {
+			return false;
+		}
 	}
-	vkPBRPreparedDraw_t prepared;
-	if ( !VK_PBR_PrepareEnvironment( cmd, viewDef, surf, tri, mvp, 0.0f, false, prepared, &baked ) ) {
-		return false;
+	for ( int i = 0; i < grids; ++i ) {
+		VK_PBR_SubmitPrepared( cmd, prepared[i], mvp, 0.0f, false );
 	}
-	prepared.pipeline = prepared.blendLayer
-		? VK_Exec_PBRBlendBakedEnvironmentPipeline( prepared.bakedProbes, prepared.bentNormals )
-		: VK_Exec_BakedEnvironmentPipeline( prepared.bakedProbes, prepared.bentNormals );
-	if ( prepared.pipeline == VK_NULL_HANDLE ) {
-		return false;
-	}
-	VK_PBR_SubmitPrepared( cmd, prepared, mvp, 0.0f, false );
-	++vkPBRBakedView.production;
-	return true;
+	vkPBRBakedView.production += grids > 0 ? 1 : 0;
+	return grids > 0;
 }
 
 bool VK_PBR_DrawEnvironment( VkCommandBuffer cmd, const viewDef_t *viewDef,
@@ -3702,10 +3751,13 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 	const VkPipelineLayout layout = shadowDraw ? interPass.layoutShadowed : interPass.layout;
 	vkPBRDirectInteraction_t pbr;
 	const bool nativePBR = allowNativePBR && VK_PBRDirectInteraction( din, pbr );
+	const bool pointSplit = shadowDraw && interPass.shadowMode == 2
+			&& interPass.shadowPassState != NULL && interPass.shadowPassState->splitMovers;
 	// Keep the shadowed draw on the ordinary layout when the extra material
 	// textures exceed this device's sampler limit. RT has a separate layout.
 	if ( nativePBR && pbr.blend.enabled && shadowDraw && interPass.shadowMode != 3
-			&& VK_Exec_PBRBlendInteractionPipelineLayout( true ) == VK_NULL_HANDLE ) {
+			&& ( VK_Exec_PBRBlendInteractionPipelineLayout( true ) == VK_NULL_HANDLE
+				|| ( pointSplit && VK_Exec_PointShadowSplitPipeline( true ) == VK_NULL_HANDLE ) ) ) {
 		pbr.blend.enabled = false;
 	}
 	const bool blendPBR = nativePBR && pbr.blend.enabled;
@@ -3717,7 +3769,8 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 			activeLayout = VK_RayTracing_ShadowInteractionPipelineLayout( true );
 		} else {
 			const bool blendShadow = shadowDraw && interPass.shadowMode != 3;
-			blendPipeline = VK_Exec_PBRBlendInteractionPipeline( blendShadow ? interPass.shadowMode : 0, false );
+			blendPipeline = pointSplit ? VK_Exec_PointShadowSplitPipeline( true )
+				: VK_Exec_PBRBlendInteractionPipeline( blendShadow ? interPass.shadowMode : 0, false );
 			activeLayout = VK_Exec_PBRBlendInteractionPipelineLayout( blendShadow );
 		}
 		if ( blendPipeline == VK_NULL_HANDLE || activeLayout == VK_NULL_HANDLE ) {
@@ -3750,6 +3803,7 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 	bool screenAOFlip = false;
 	if ( nativePBR && din->ambientLight && pbr.metallicImage == NULL
 			&& din->surf->material->Coverage() != MC_TRANSLUCENT
+			&& ( pbr.dataFlags & 8192 ) == 0
 			&& VK_PostProcess_SSAOField( backEnd.viewDef, &screenAO, &screenAOFlip ) ) {
 		pbrDataFlags |= 32 | ( screenAOFlip ? 64 : 0 );
 	}
@@ -3980,7 +4034,7 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 			item.isBlendPBR = false;
 		} else {
 			item.pipeline = interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-					: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+					: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 					: interPass.shadowMode == 1 ? interPass.pipelineShadowed
 					: interPass.pipelineUnshadowed;
 			item.layout = layout;
@@ -4041,7 +4095,7 @@ static void VK_DrawSingleInteractionMode( const drawInteraction_t *din,
 		VK_Exec_InvalidateStateCacheDescriptors();
 		VK_Exec_CmdBindPipeline( interPass.cmd,
 				interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-				: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+				: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 				: interPass.shadowMode == 1 ? interPass.pipelineShadowed : interPass.pipelineUnshadowed );
 	} else if ( rtShadowOverflowFallback ) {
 		// Fall back cleanly to the unshadowed interaction pipeline for this draw,
@@ -4162,6 +4216,7 @@ receiver behavior without a parallel lighting implementation.
 */
 static void VK_DrawCustomLightingStage( const shaderStage_t *surfaceStage,
 										const float *surfaceRegs,
+										const shaderStage_t *lightStage,
 										const float lightColor[ 4 ],
 										const drawInteraction_t *lightInter ) {
 	if ( surfaceStage == NULL || surfaceStage->newStage == NULL
@@ -4201,6 +4256,15 @@ static void VK_DrawCustomLightingStage( const shaderStage_t *surfaceStage,
 			VK_ResolveCustomLightingTexture( newStage, "LightImage", &customInter );
 		if ( semanticLight != NULL ) {
 			customInter.lightImage = semanticLight;
+		}
+	} else if ( customInter.localLightOrigin[ 3 ] != 0.0f ) {
+		// An authored program knows the planar lookup only, so it keeps the
+		// image and the texture matrix of the light's own stage.
+		customInter.localLightOrigin[ 3 ] = 0.0f;
+		customInter.lightImage = lightStage->texture.image;
+		if ( lightStage->texture.hasMatrix ) {
+			RB_GetShaderTextureMatrix( backEnd.vLight->shaderRegisters, &lightStage->texture, backEnd.lightTextureMatrix );
+			RB_BakeTextureMatrixIntoTexgen( reinterpret_cast<class idPlane *>( customInter.lightProjection ), backEnd.lightTextureMatrix );
 		}
 	}
 
@@ -4282,7 +4346,7 @@ static void VK_DrawCustomLightingStage( const shaderStage_t *surfaceStage,
 		VK_Exec_InvalidateStateCache();
 		VK_Exec_CmdBindPipeline( interPass.cmd,
 			interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-			: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+			: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 			: interPass.shadowMode == 1 ? interPass.pipelineShadowed : interPass.pipelineUnshadowed );
 		return;
 	}
@@ -4352,7 +4416,15 @@ static void VK_Inter_PrepareShadowBlockTemplate( void ) {
 		pointBlock.samplingParams[ 2 ] = state->vLight != NULL
 				? idMath::ClampFloat( 0.0f, 1.0f, state->vLight->shadowMapFade ) : 0.0f;
 		pointBlock.debugParams[ 0 ] = VK_ShadowMap_DebugModeValue();
-		if ( passState->momentValid ) {
+		if ( passState->splitMovers ) {
+			// such a light has no moments: the same block carries its movers cube
+			const pointShadowSplitReceiver_t movers = PointShadowSplit_Receiver(
+					R_ShadowMapPointReceiverSettings( state->pointFar, passState->moversSize ).texelBiasScale,
+					state->tileSize, passState->moversSize );
+			pointBlock.momentRect[ 0 ] = movers.texelScale;
+			pointBlock.momentRect[ 1 ] = movers.texelBias;
+			pointBlock.momentRect[ 2 ] = movers.ownKernel ? 1.0f : 0.0f;
+		} else if ( passState->momentValid ) {
 			memcpy( pointBlock.momentRect, passState->momentAtlas, sizeof( pointBlock.momentRect ) );
 			VK_Inter_MomentParams( pointBlock.momentParams, pointBlock.filterParams[ 0 ] );
 		}
@@ -4453,6 +4525,12 @@ static int VK_Inter_WriteShadowSlice( const viewEntity_t *space ) {
 			pointBlock.modelRow1[ i ] = m[ i * 4 + 1 ];
 			pointBlock.modelRow2[ i ] = m[ i * 4 + 2 ];
 		}
+		if ( passState->splitMovers ) {
+			vkPointShadowSplitBlock_t splitBlock;
+			splitBlock.point = pointBlock;
+			memcpy( splitBlock.moversCones, passState->moversCones, sizeof( splitBlock.moversCones ) );
+			return VK_Exec_ShadowUniformAlloc( &splitBlock, sizeof( splitBlock ) );
+		}
 		return VK_Exec_ShadowUniformAlloc( &pointBlock,
 				sizeof( pointBlock ) );
 	}
@@ -4519,7 +4597,7 @@ static void VK_Inter_SelectShadowMode( const vkShadowLightState_t *state,
 		state = NULL;
 		passState = NULL;
 	}
-	if ( wantMode == 2 && ( interPass.pipelinePointShadowed == VK_NULL_HANDLE
+	if ( wantMode == 2 && ( VK_Inter_PointPipeline( passState ) == VK_NULL_HANDLE
 			|| passState->pointSet == VK_NULL_HANDLE ) ) {
 		wantMode = 0;
 		state = NULL;
@@ -4537,13 +4615,14 @@ static void VK_Inter_SelectShadowMode( const vkShadowLightState_t *state,
 		return;
 	}
 
-	if ( wantMode != interPass.shadowMode ) {
+	if ( wantMode != interPass.shadowMode || ( wantMode == 2
+			&& VK_Inter_PointPipeline( passState ) != VK_Inter_PointPipeline( interPass.shadowPassState ) ) ) {
 		interPass.shadowMode = wantMode;
 		VkPipeline pipeline = interPass.pipelineUnshadowed;
 		if ( wantMode == 1 ) {
 			pipeline = interPass.pipelineShadowed;
 		} else if ( wantMode == 2 ) {
-			pipeline = interPass.pipelinePointShadowed;
+			pipeline = VK_Inter_PointPipeline( passState );
 		}
 		if ( !interPass.parallelCapture ) {
 			VK_Exec_CmdBindPipeline( interPass.cmd, pipeline );
@@ -5483,7 +5562,7 @@ static void VK_CreateSingleDrawInteractions( const drawSurf_t *surf ) {
 	}
 	inter.localLightOrigin.ToVec3() = cachedLocalLightOrigin;
 	inter.localViewOrigin.ToVec3() = cachedLocalViewOrigin;
-	inter.localLightOrigin[3] = 0;
+	inter.localLightOrigin[3] = R_LightDrawsByDirection( vLight ) ? 1.0f : 0.0f;
 	inter.localViewOrigin[3] = 1;
 	inter.ambientLight = lightShader->IsAmbientLight();
 
@@ -5518,11 +5597,11 @@ static void VK_CreateSingleDrawInteractions( const drawSurf_t *surf ) {
 			continue;
 		}
 
-		inter.lightImage = lightStage->texture.image;
+		inter.lightImage = vLight->profileImage != NULL ? vLight->profileImage : lightStage->texture.image;
 
 		memcpy( inter.lightProjection, lightProject, sizeof( inter.lightProjection ) );
 		// now multiply the texgen by the light texture matrix
-		if ( lightStage->texture.hasMatrix ) {
+		if ( lightStage->texture.hasMatrix && vLight->profileImage == NULL ) {
 			RB_GetShaderTextureMatrix( lightRegs, &lightStage->texture, backEnd.lightTextureMatrix );
 			RB_BakeTextureMatrixIntoTexgen( reinterpret_cast<class idPlane *>(inter.lightProjection), backEnd.lightTextureMatrix );
 		}
@@ -5631,7 +5710,7 @@ static void VK_CreateSingleDrawInteractions( const drawSurf_t *surf ) {
 		if ( !preparing ) {
 			for ( int surfaceStageNum = 0 ; surfaceStageNum < surfaceStageCount ; surfaceStageNum++ ) {
 				VK_DrawCustomLightingStage( surfaceShader->GetStage( surfaceStageNum ),
-					surfaceRegs, lightColor, &inter );
+					surfaceRegs, lightStage, lightColor, &inter );
 			}
 		}
 	}
@@ -6115,7 +6194,7 @@ static void VK_Inter_FlushParallelDraws( bool restorePrimaryBaseline ) {
 				}
 				VK_Exec_CmdSetFrontFace( interPass.cmd, canonicalFront );
 				VkPipeline curPipe = interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-						: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+						: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 						: interPass.shadowMode == 1 ? interPass.pipelineShadowed
 						: interPass.pipelineUnshadowed;
 				if ( curPipe != VK_NULL_HANDLE ) {
@@ -6170,7 +6249,7 @@ static void VK_Inter_FlushParallelDraws( bool restorePrimaryBaseline ) {
 		}
 		VK_Exec_CmdSetFrontFace( interPass.cmd, canonicalFront );
 		VkPipeline curPipe = interPass.shadowMode == 3 ? interPass.pipelineRTShadowed
-				: interPass.shadowMode == 2 ? interPass.pipelinePointShadowed
+				: interPass.shadowMode == 2 ? VK_Inter_PointPipeline( interPass.shadowPassState )
 				: interPass.shadowMode == 1 ? interPass.pipelineShadowed
 				: interPass.pipelineUnshadowed;
 		if ( curPipe != VK_NULL_HANDLE ) {
@@ -6397,7 +6476,10 @@ bool VK_Interactions_MaterialNeedsAuthoredOrCustom( const drawSurf_t *surf ) {
 	if ( surf->material->HasActiveCustomGLSLLighting( surf->shaderRegisters ) ) {
 		return true;
 	}
-	if ( surf->material->HasPBR() && surf->material->GetPBRInfo().blendLayer.enabled ) {
+	// The clustered shaders know neither the two-layer blend nor the automatic
+	// material's albedo and surroundings; the per-light pass draws both.
+	if ( surf->material->HasPBR() && ( surf->material->GetPBRInfo().blendLayer.enabled
+			|| surf->material->GetPBRInfo().autoClassified ) ) {
 		return true;
 	}
 	return false;
@@ -6590,6 +6672,8 @@ void VK_Interactions_DrawLights( const viewDef_t *viewDef ) {
 	if ( preparedShadowLights > 0 ) {
 		interPass.pipelineShadowed = VK_Exec_ShadowInteractionPipeline();
 		interPass.pipelinePointShadowed = VK_Exec_PointShadowInteractionPipeline();
+		interPass.pipelinePointSplit = VK_ShadowMap_PointSplitPrepared()
+				? VK_Exec_PointShadowSplitPipeline( false ) : VK_NULL_HANDLE;
 		interPass.layoutShadowed = VK_Exec_DirectShadowInteractionPipelineLayout();
 		if ( interPass.layoutShadowed != VK_NULL_HANDLE
 				&& ( interPass.pipelineShadowed != VK_NULL_HANDLE || interPass.pipelinePointShadowed != VK_NULL_HANDLE ) ) {

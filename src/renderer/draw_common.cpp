@@ -1997,8 +1997,27 @@ static int RB_HDRDebugViewValue( void ) {
 	return idMath::ClampInt( 0, 2, r_hdrDebugView.GetInteger() );
 }
 
+/*
+====================
+RB_ModernVisibleSceneTargetRequested
+
+A composed modern frame is display referred unless tone mapping or an HDR debug
+view keeps its linear range, and those ask for the scene target themselves. The
+frame then goes straight into the target ARB2 would use: no second full-screen
+target to fill and resolve, and every later blend clamps where ARB2's does.
+Composition can only address the window itself, so an eye texture, a platform
+framebuffer or a multisampled window still goes through the scene target.
+====================
+*/
 static bool RB_ModernVisibleSceneTargetRequested( void ) {
-	return R_ModernGLExecutor_ModernVisibleRequestedForPost() && r_hdrSceneTarget.GetBool();
+	if ( !R_ModernGLExecutor_ModernVisibleRequestedForPost() || !r_hdrSceneTarget.GetBool() ) {
+		return false;
+	}
+	return r_rendererModernSceneTarget.GetBool()
+		|| R_GetDefaultRenderTarget() != NULL
+		|| R_DefaultFramebufferHandle() != 0
+		|| R_DefaultFramebufferSamples() > 1
+		|| r_multiSamples.GetInteger() > 1;
 }
 
 static bool RB_HDRAutoExposureRequested( void ) {
@@ -11814,8 +11833,10 @@ static void RB_RestoreAfterSSAOWorldDepthCapture( void ) {
 	backEnd.glState.forceGlState = true;
 }
 
+// A surface shaded from an automatic material keeps the classic composite: it
+// stands in for a stock surface, and stock surfaces lose direct light too.
 static bool RB_SSAONativePBRSurface( const drawSurf_t *surf ) {
-	return surf->material->HasPBR() && RB_GLPBR_SurfaceOwned( surf );
+	return surf->material->HasAuthoredPBR() && RB_GLPBR_SurfaceOwned( surf );
 }
 
 static bool RB_SSAOClassicWorldDepthSurfFilter( const drawSurf_t *surf ) {

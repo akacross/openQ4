@@ -175,7 +175,8 @@ EXTRA_HEADERS = [
         REPO_ROOT / "src/renderer/Vulkan/shaders/volumetric_shaders_spv.h",
         [REPO_ROOT / "src/renderer/Vulkan/shaders" / name for name in
          ("volumetric_inject.frag", "volumetric_inject_projected.frag",
-          "volumetric_inject_point.frag", "volumetric_composite.frag")],
+          "volumetric_inject_point.frag", "volumetric_inject_point_split.frag",
+          "volumetric_composite.frag")],
         "__VK_VOLUMETRIC_SHADERS_SPV_H__",
     ),
     ( SCENE_COMMITTED, SCENE_SHADERS, SCENE_GUARD ),
@@ -240,6 +241,25 @@ PBR_BLEND_HDR_OPTIONS = [
     "--define", "VK_HDR_DOMAIN_MRT",
     "--symbol-prefix", "vk_pbr_blend_hdr_",
 ]
+
+# interaction_shadow_point.frag reading a static cube and a movers cube
+# (r_shadowMapPointSplit), once for each domain the receiver itself has.
+POINT_SPLIT_HEADERS = [
+    (
+        REPO_ROOT / f"src/renderer/Vulkan/shaders/point_split{suffix}_spv.h",
+        f"__VK_POINT_SPLIT{suffix.upper()}_SPV_H__",
+        ["--define", "VK_POINT_SHADOW_SPLIT"]
+        + [option for define in defines for option in ("--define", define)]
+        + ["--symbol-prefix", f"vk_point_split{suffix}_"],
+    )
+    for suffix, defines in (
+        ("", ()),
+        ("_hdr", ("VK_HDR_DOMAIN_MRT",)),
+        ("_blend", ("VK_PBR_BLEND_LAYER",)),
+        ("_blend_hdr", ("VK_PBR_BLEND_LAYER", "VK_HDR_DOMAIN_MRT")),
+    )
+]
+POINT_SPLIT_SHADER = REPO_ROOT / "src/renderer/Vulkan/shaders/interaction_shadow_point.frag"
 
 RT_COMMITTED = REPO_ROOT / "src/renderer/Vulkan/shaders/rt_shaders_spv.h"
 RT_SHADERS = [REPO_ROOT / "src/renderer/Vulkan/shaders" / name for name in
@@ -343,6 +363,8 @@ def main() -> int:
                       "__VK_PBR_BLEND_SPV_H__", PBR_BLEND_OPTIONS) and ok
     ok = check_header(PBR_BLEND_HDR_COMMITTED, PBR_BLEND_SHADERS,
                       "__VK_PBR_BLEND_HDR_SPV_H__", PBR_BLEND_HDR_OPTIONS) and ok
+    for committed, guard, options in POINT_SPLIT_HEADERS:
+        ok = check_header(committed, [POINT_SPLIT_SHADER], guard, options) and ok
     ok = check_header(RT_COMMITTED, RT_SHADERS,
                       "__VK_RT_SHADERS_SPV_H__", RT_OPTIONS) and ok
     ok = check_header(CLUSTERED_COMMITTED, CLUSTERED_SHADERS,

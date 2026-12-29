@@ -241,6 +241,7 @@ static void VK_Exec_DiscardHDRReadback(int){calls.emplace_back("discard-hdr");}
 static void VK_Exec_DiscardStencilReadbacks(int){calls.emplace_back("discard-stencil");}
 static void VK_Exec_BakedBeginFrame(int){}
 static void VK_Exec_PBRBlendBeginFrame(int){}
+static void VK_Exec_PointSplitBeginFrame(int){}
 static void VK_MaterialPrograms_BeginFrame(int){}
 struct { bool active=false; } vkSharedGeometryCheckpoint;
 static void R_TemporalPresentation_InvalidateHistory(const char*){}

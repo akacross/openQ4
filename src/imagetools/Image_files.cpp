@@ -1739,6 +1739,8 @@ static bool R_ImageNameIsProgramOperator( const idToken &token ) {
 		!token.Icmp( "makeIntensity" ) ||
 		!token.Icmp( "downsize" ) ||
 		!token.Icmp( "makeAlpha" ) ||
+		!token.Icmp( "packRMAO" ) ||
+		!token.Icmp( "packAO" ) ||
 		!token.Icmp( "packORM" ) ||
 		!token.Icmp( "packORMH" );
 }

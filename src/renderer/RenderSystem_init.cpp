@@ -30,8 +30,11 @@ If you have questions concerning this license or the applicable additional terms
 
 
 #include "tr_local.h"
+#include "AutoPBR.h"
 #include "EmissiveFillLights.h"
+#include "LightProfiles.h"
 #include "OcclusionCulling.h"
+#include "FrontEndPrep.h"
 #include "MaterialLightingHelpers.h"
 #include "RasterSmoke.h"
 #include "SurfaceBuffer.h"
@@ -384,7 +387,7 @@ static void R_MSAAResolvesLastFrame( int &color, int &depth ) {
 }
 idCVar r_postAA( "r_postAA", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "post AA mode: 0 = off, 1 = SMAA 1x medium, 2 = SMAA 1x high, 3 = SMAA 1x ultra, 4 = SMAA 1x colour-edge prototype", 0, 4, idCmdSystem::ArgCompletion_Integer<0,4> );
 idCVar r_postAAStatePoisonTest( "r_postAAStatePoisonTest", "0", CVAR_RENDERER | CVAR_BOOL, "intentionally dirty GL texture/client state before SMAA post-AA draws for validation" );
-idCVar r_pbrMaterials( "r_pbrMaterials", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw explicitly PBR-authored materials as PBR; 0 keeps their classic stages. Stock materials are never PBR" );
+idCVar r_pbrMaterials( "r_pbrMaterials", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw explicitly PBR-authored materials as PBR; 0 keeps their classic stages. Stock materials are PBR only with r_pbrInferFromLegacyMaterials or r_pbrSidecarMaps" );
 // Parallax occlusion mapping (REN-11): authored PBR heightMap materials and,
 // on Vulkan, the retail Parallaxbump guide. Off draws both exactly as before.
 idCVar r_parallaxOcclusion( "r_parallaxOcclusion", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "ray-marched parallax occlusion mapping for PBR materials with a heightMap, and on Vulkan for the retail Parallaxbump guide; 0 draws heightMap materials flat and keeps the retail single-step offset" );
@@ -411,7 +414,11 @@ static void R_PBRProbeSettle_f( const idCmdArgs &args ) {
 }
 idCVar r_pbrIBLIntensity( "r_pbrIBLIntensity", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "PBR environment intensity", 0.0f, 4.0f );
 idCVar r_pbrAnalyticEnvironment( "r_pbrAnalyticEnvironment", "0", CVAR_RENDERER | CVAR_BOOL, "laboratory mode: light PBR surfaces with the analytic studio environment where no authored probe applies; 0 leaves environment lighting to authored probes, baked light grids and the map's ambient lights" );
-idCVar r_pbrInferFromLegacyMaterials( "r_pbrInferFromLegacyMaterials", "0", CVAR_RENDERER | CVAR_BOOL, "research-only legacy material reinterpretation; never used for stock rendering by default" );
+// Automatic PBR (REN-28): classic materials take PBR values from a rule table
+// and from images beside their diffuse map. Off, no material changes and no
+// file is looked for.
+idCVar r_pbrInferFromLegacyMaterials( "r_pbrInferFromLegacyMaterials", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw stock materials as PBR with roughness, metalness and reflection chosen by rules for their names and types (see the pbrAuto command and materials/autopbr.rules); PBR-authored, special-effect, GUI and glowing materials keep their own look" );
+idCVar r_pbrSidecarMaps( "r_pbrSidecarMaps", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "use texture maps found beside a stock material's diffuse map: _orm (red AO, green roughness, blue metalness), _rmao (red roughness, green metalness, blue AO) and _ao, which also shades direct light in crevices" );
 idCVar r_pbrLinearScene( "r_pbrLinearScene", "0", CVAR_RENDERER | CVAR_BOOL, "laboratory mode: accumulate PBR radiance in a separate linear scene, encoded once per pixel; with r_hdrToneMap the whole view, classic surfaces included, is presented through the PBR filmic curve. 0 composites each PBR draw into Quake 4's display-referred framebuffer like classic lighting" );
 idCVar r_bloom( "r_bloom", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "enable bloom post-process" );
 idCVar r_bloomThreshold( "r_bloomThreshold", "0.45", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "bloom bright-pass threshold in scene-referred units", 0.0f, 16.0f );
@@ -564,6 +571,7 @@ idCVar r_hdrOutputPeak( "r_hdrOutputPeak", "0", CVAR_RENDERER | CVAR_ARCHIVE | C
 idCVar r_hdrOutputPaperWhite( "r_hdrOutputPaperWhite", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "brightness of SDR white (the interface and everything below the tone curve's shoulder) on an HDR display, in nits; 0 = the operating system's SDR content brightness, or 200 when it reports nothing", 0.0f, 1000.0f );
 idCVar r_hdrOutputSDRCurve( "r_hdrOutputSDRCurve", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "how HDR output decodes the SDR composition: 0 = gamma 2.2, as an SDR monitor shows it, 1 = piecewise sRGB, as the Windows desktop shows SDR applications in HDR mode", 0, 1, idCmdSystem::ArgCompletion_Integer<0,1> );
 idCVar r_hdrOutputCalibration( "r_hdrOutputCalibration", "0", CVAR_RENDERER | CVAR_INTEGER, "HDR calibration pattern: 0 = off, 1 = top reference strip over the frame (peak clip and paper white), 2 = dedicated full-screen calibration screen (peak clip, paper white, mid-grey/shadow detail, highlight & colour ramps above the bottom UI dock)", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
+idCVar r_lightProfiles( "r_lightProfiles", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "draw lights whose material names a photometric light profile (openQ4LightProfile) with it; 0 keeps the images of their stages. No stock material names one" );
 // Opt-in auto-synthesized emissive-surface and in-world GUI fill lights (REN-25).
 idCVar r_emissiveFillLights( "r_emissiveFillLights", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "enable opt-in auto-synthesized projected fill lights from bright in-world GUI consoles, emissive panels, and view weapons" );
 idCVar r_emissiveFillMaxLights( "r_emissiveFillMaxLights", "8", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "maximum auto-synthesized emissive fill lights injected per view", 1, 32, idCmdSystem::ArgCompletion_Integer<1,32> );
@@ -579,15 +587,15 @@ idCVar r_emissiveFillWeapon( "r_emissiveFillWeapon", "1", CVAR_RENDERER | CVAR_A
 idCVar r_emissiveFillWeaponRadius( "r_emissiveFillWeaponRadius", "56.0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "short-range reach cap in world units for view-weapon emissive fill lights", 16.0f, 160.0f );
 idCVar r_emissiveFillMaxDist( "r_emissiveFillMaxDist", "768.0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "maximum camera distance in world units for auto-synthesized emissive fill lights (smooth fade over outer 30%)", 128.0f, 4096.0f );
 idCVar r_showEmissiveFillLights( "r_showEmissiveFillLights", "0", CVAR_RENDERER | CVAR_BOOL, "debug overlay drawing origins, forward normals, and bounds of synthesized emissive fill lights" );
-// Opt-in software SIMD masked occlusion culling + GPU-driven Hi-Z & Multi-Draw Indirect (REN-16).
-idCVar r_occlusionCulling( "r_occlusionCulling", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "opt-in REN-16 occlusion culling & GPU-driven indirect visibility: 0 = off (exact rollback), 1 = auto (skip tightly portal-bounded indoor rooms), 2 = force on all scenes", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
-idCVar r_occlusionSoftware( "r_occlusionSoftware", "1", CVAR_RENDERER | CVAR_BOOL, "enable backend-neutral SIMD masked software occlusion rasterizer on CORE-18 frame jobs when r_occlusionCulling > 0" );
+// Opt-in occlusion culling: by the world's walls in the front end, by a depth pyramid on the GPU (REN-16).
+idCVar r_occlusionCulling( "r_occlusionCulling", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "opt-in REN-16 occlusion culling & GPU-driven indirect visibility: 0 = off (exact rollback), 1 = auto (each stage runs only where it saves more than it costs), 2 = every stage in every view", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
+idCVar r_occlusionSoftware( "r_occlusionSoftware", "1", CVAR_RENDERER | CVAR_BOOL, "let the front end drop entities, lights and world surfaces that the world's own walls hide when r_occlusionCulling > 0; auto mode rests it while it costs more than it saves" );
 idCVar r_occlusionGpuDriven( "r_occlusionGpuDriven", "1", CVAR_RENDERER | CVAR_BOOL, "enable GPU-driven Hi-Z occlusion culling and Multi-Draw Indirect when r_occlusionCulling > 0" );
 idCVar r_occlusionTwoPhase( "r_occlusionTwoPhase", "1", CVAR_RENDERER | CVAR_BOOL, "enable zero-popping two-phase Hi-Z occlusion culling (prev-frame Hi-Z + current-frame disocclusion rescue) when r_occlusionGpuDriven is active" );
 idCVar r_occlusionIndirectCount( "r_occlusionIndirectCount", "1", CVAR_RENDERER | CVAR_BOOL, "use draw-indirect-count compaction (vkCmdDrawIndexedIndirectCount / glMultiDrawElementsIndirectCount) when supported; 0 forces classic multi-draw indirect fallback" );
 idCVar r_occlusionMinEntities( "r_occlusionMinEntities", "12", CVAR_RENDERER | CVAR_INTEGER, "minimum portal-visible candidate entities before enabling software occlusion culling in auto mode (r_occlusionCulling 1)", 0, 512, idCmdSystem::ArgCompletion_Integer<0,512> );
 idCVar r_occlusionMinSurfaces( "r_occlusionMinSurfaces", "48", CVAR_RENDERER | CVAR_INTEGER, "minimum portal-visible static world surfaces before enabling software occlusion culling in auto mode (r_occlusionCulling 1)", 0, 2048, idCmdSystem::ArgCompletion_Integer<0,2048> );
-idCVar r_occlusionDepthBias( "r_occlusionDepthBias", "0.00005", CVAR_RENDERER | CVAR_FLOAT, "conservative NDC depth epsilon bias for REN-16 occlusion culling tests", 0.0f, 0.02f );
+idCVar r_occlusionDepthBias( "r_occlusionDepthBias", "0.00005", CVAR_RENDERER | CVAR_FLOAT, "depth margin of the GPU occlusion test, in normalized device depth", 0.0f, 0.02f );
 idCVar r_showOcclusionStats( "r_showOcclusionStats", "0", CVAR_RENDERER | CVAR_INTEGER, "display REN-16 occlusion culling and Multi-Draw Indirect statistics: 0 = off, 1 = periodic summary, 2 = periodic verbose breakdown", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
 idCVar r_crt( "r_crt", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "enable CRT monitor post-process" );
 idCVar r_crtAmount( "r_crtAmount", "1.0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "overall blend amount for the CRT monitor post-process", 0.0f, 1.0f );
@@ -705,6 +713,9 @@ idCVar r_shadowMapPointCacheMegs( "r_shadowMapPointCacheMegs", "512", CVAR_RENDE
 idCVar r_shadowMapStaticCutouts( "r_shadowMapStaticCutouts", "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "cache cutout (alpha-tested) shadow casters with the static shadow depth when their coverage cannot change: constant material registers, ordinary alpha images, no deform. 0 draws every cutout caster every view, over the cached depth" );
 idCVar r_shadowMapPointCompose( "r_shadowMapPointCompose", "1", CVAR_RENDERER | CVAR_BOOL, "draw a point light's moving and cutout casters over a copy of its cached static cube instead of re-rendering all six faces every view; 0 restores the full re-render for comparison" );
 idCVar r_shadowMapPointLayered( "r_shadowMapPointLayered", "1", CVAR_RENDERER | CVAR_BOOL, "draw the six faces of a point-light shadow cube into one layered target, the vertex shader choosing each face (OpenGL: ARB_shader_viewport_layer_array or AMD_vertex_shader_layer; Vulkan: VK_EXT_shader_viewport_index_layer), so a cube costs one render-target switch or rendering scope instead of six; 0 attaches each face in turn for comparison" );
+idCVar r_shadowMapPointSplit( "r_shadowMapPointSplit", "0", CVAR_RENDERER | CVAR_BOOL, "keep a point light's cached static shadow cube where it is and draw only its moving and cutout casters into a second cube, which receivers sample beside the first, instead of copying the static cube every view. Needs r_shadowMapPointCompose, whose copy is still used for a light whose cube something else reads (r_shadowMapReport 1 names the reason)" );
+idCVar r_shadowMapPointSplitTier( "r_shadowMapPointSplitTier", "0", CVAR_RENDERER | CVAR_INTEGER, "how many power-of-two tiers smaller the moving casters' cube is than the static one under r_shadowMapPointSplit (0..2, never below 128); its filter radius and depth bias grow with its texel", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
+idCVar r_shadowMapPointFaceCache( "r_shadowMapPointFaceCache", "0", CVAR_RENDERER | CVAR_BOOL, "when a still caster of a cached point-light shadow cube changes (a door, a removed crate, a character coming to rest), render again only the cube faces it reached or reaches instead of all six" );
 idCVar r_shadowMapCacheCSM( "r_shadowMapCacheCSM", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "allow static-cache reuse for view-fitted CSM/global shadow-map passes" );
 idCVar r_shadowMapAdaptiveResolution( "r_shadowMapAdaptiveResolution", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "adapt per-light shadow-map resolution tiers by world light radius and view coverage/distance with hysteresis; 0 restores uniform r_shadowMapSize / r_shadowMapPointSize" );
 idCVar r_shadowMapAdaptiveMinSize( "r_shadowMapAdaptiveMinSize", "128", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "minimum power-of-two face/tile size for adaptive shadow-map resolution tiers (128..1024)", 128, 1024, idCmdSystem::ArgCompletion_Integer<128,1024> );
@@ -821,6 +832,7 @@ idCVar r_transparencyMaxLayers( "r_transparencyMaxLayers", "8", CVAR_RENDERER | 
 idCVar r_transparencyTileSize( "r_transparencyTileSize", "64", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_INTEGER, "screen-space tile size in pixels for REN-29 transparency overdraw capping (16..256)", 16, 256, idCmdSystem::ArgCompletion_Integer<16,256> );
 idCVar r_transparencyMinTileCoverage( "r_transparencyMinTileCoverage", "0.20", CVAR_RENDERER | CVAR_FLOAT, "minimum fraction of a screen tile covered by a quad before it consumes a ring-buffer eviction slot (protects small foreground sparks/tracers)", 0.0f, 1.0f );
 idCVar r_transparencyOpacityCutoff( "r_transparencyOpacityCutoff", "0.96", CVAR_RENDERER | CVAR_FLOAT, "conservative cumulative absorbing opacity threshold per tile above which strictly farther layers are dropped early (1.0 = layer count cap only)", 0.50f, 1.0f );
+idCVar r_transparencyCapSkip( "r_transparencyCapSkip", "1", CVAR_RENDERER | CVAR_INTEGER, "0 always caps with r_transparencyOverdrawCap; 1 leaves a view uncapped while the estimated fill saving does not repay the CPU time, and fades the cap in and out; 2 never caps, to compare against", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
 idCVar r_showTransparencyOverdraw( "r_showTransparencyOverdraw", "0", CVAR_RENDERER | CVAR_INTEGER, "REN-29 transparency telemetry: 0 = off, 1 = screen-tile overdraw heatmap overlay, 2 = periodic console stats", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
 idCVar r_enhancedMaterials( "r_enhancedMaterials", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "use enhanced GLSL interaction shading for existing materials when supported" );
 idCVar r_enhancedMaterialNormalScale( "r_enhancedMaterialNormalScale", "1.25", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_FLOAT, "tangent-space normal XY scale when enhanced material shading is enabled", 0.5f, 2.0f );
@@ -1183,7 +1195,9 @@ idCVar r_rendererSharedSubview( "r_rendererSharedSubview", "0", CVAR_RENDERER | 
 idCVar r_rendererSharedDeform( "r_rendererSharedDeform", "0", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL, "enable optional, default-off backend-neutral material-deform ownership; incomplete or unsupported work retains the complete classic path" );
 idCVar r_rendererSharedFaultInject( "r_rendererSharedFaultInject", "0", CVAR_RENDERER | CVAR_INTEGER | CVAR_CHEAT, "qualification diagnostic: make the selected shared classic domains decline at their backend boundary with a named fallback, so the complete classic path runs (1 = subview, 2 = render-demo/Raven special frame, 4 = cinematic/authored post)", 0, 7, idCmdSystem::ArgCompletion_Integer<0,7> );
 idCVar r_rendererModernLightingParity( "r_rendererModernLightingParity", "0", CVAR_RENDERER | CVAR_INTEGER, "diagnostic override forcing modern lighting-ownership parity contracts proven for bring-up capture: 1 = interaction, 2 = fog/blend, 4 = light grid, 8 = shadow receivers; 0 keeps every unproven domain on the ARB2 bridge", 0, 15, idCmdSystem::ArgCompletion_Integer<0,15> );
-idCVar r_rendererModernClassicShapes( "r_rendererModernClassicShapes", "1023", CVAR_RENDERER | CVAR_INTEGER, "rollback mask for classic shapes owned inside a modern visible frame: 1 = stage transforms on cutouts/baked receivers, 2 = stencil-shadowed lights, 4 = additive overlay stages, 8 = CPU-skinned/front-end-deformed receivers, 16 = unlit classic ambient surfaces, 32 = lit classic translucent receivers, 64 = shadow-mapped lights, 128 = deferred fog/blend after pre-fog overlays and unlit ambient, 256 = deferred baked light-grid after pre-fog modulating decals, 512 = single-pass clustered forward+ classic shading; clearing a bit rolls that shape back to the corridor or complete ARB2 path", 0, 1023, idCmdSystem::ArgCompletion_Integer<0,1023> );
+idCVar r_rendererModernClassicShapes( "r_rendererModernClassicShapes", "1023", CVAR_RENDERER | CVAR_INTEGER, "rollback mask for classic shapes owned inside a modern visible frame: 1 = stage transforms on cutouts/baked receivers, 2 = stencil-shadowed lights, 4 = additive overlay stages, 8 = CPU-skinned/front-end-deformed receivers, 16 = unlit classic ambient surfaces, 32 = lit classic translucent receivers, 64 = shadow-mapped lights, 128 = deferred fog/blend after pre-fog overlays and unlit ambient, 256 = deferred baked light-grid after pre-fog modulating decals, 512 = single-pass clustered forward+ classic shading, 1024 = view weapons and other depth-hacked entities; clearing a bit rolls that shape back to the corridor or complete ARB2 path", 0, 2047, idCmdSystem::ArgCompletion_Integer<0,2047> );
+idCVar r_rendererMaterialRecordReuse( "r_rendererMaterialRecordReuse", "1", CVAR_RENDERER | CVAR_INTEGER, "how a frame prepared for the modern executor fills its material table: 0 = compile every record each frame, 1 = copy the record of a material that has not changed since an earlier frame, 2 = compile every record and compare it with the copy (diagnostic)", 0, 2, idCmdSystem::ArgCompletion_Integer<0,2> );
+idCVar r_rendererModernSceneTarget( "r_rendererModernSceneTarget", "0", CVAR_RENDERER | CVAR_BOOL, "use the modern frame's intermediate targets even when nothing needs them: residual lights go through an accumulation target and a display-referred frame through the FP16 scene target; 0 adds the lights in the scene colour and composes straight into the window" );
 idCVar r_rendererOwnershipCompose( "r_rendererOwnershipCompose", "0", CVAR_RENDERER | CVAR_BOOL, "let the aggregate modern executor and the shared classic world domains be requested together: the aggregate executor is asked first, and a view's pass goes to its shared domain or to ARB2 only when the aggregate did not compose the frame; 0 keeps the two ownership models mutually exclusive" );
 idCVar r_rendererModernAutoPromote( "r_rendererModernAutoPromote", "0", CVAR_RENDERER | CVAR_BOOL, "allow r_glTier auto and r_renderer best to request the guarded modern visible path after promotion evidence and sign-off; off keeps ARB2 default" );
 idCVar r_rendererPromotionEvidence( "r_rendererPromotionEvidence", "", CVAR_RENDERER, "Phase 8 validation evidence token required with r_rendererModernAutoPromote before automatic modern visible promotion" );
@@ -6744,6 +6758,7 @@ void GfxInfo_f( const idCmdArgs &args ) {
 		r_pbrGeneratedLegacyFallback.GetBool() ? 1 : 0,
 		r_pbrInferFromLegacyMaterials.GetBool() ? 1 : 0,
 		r_pbrDebug.GetInteger() );
+	R_AutoPBR_PrintGfxInfo();
 	R_Volumetric_PrintStatus();
 	R_ModernGLExecutor_PrintGfxInfo();
 #ifndef OPENQ4_RENDERER_VK_MODULE
@@ -7572,6 +7587,7 @@ void R_InitCommands( void ) {
 	cmdSystem->AddCommand( "rendererGpuTimerSelfTest", R_RendererGpuTimerSelfTest_f, CMD_FL_RENDERER, "run renderer GPU timer query self tests" );
 	cmdSystem->AddCommand( "rendererTemporalPresentationStatus", R_TemporalPresentation_PrintStatus_f, CMD_FL_RENDERER, "report dynamic-resolution and temporal-history state" );
 	R_Volumetric_RegisterCommands();
+	cmdSystem->AddCommand( "pbrAuto", R_AutoPBR_f, CMD_FL_RENDERER, "automatic PBR for stock materials: status, show, list, set, reset and reload the rules (r_pbrInferFromLegacyMaterials) and sidecar maps (r_pbrSidecarMaps)" );
 	cmdSystem->AddCommand( "pbrProbeSettle", R_PBRProbeSettle_f, CMD_FL_RENDERER, "finish background reflection-probe filtering on the next frames, as a screenshot does" );
 	cmdSystem->AddCommand( "rendererMotionBlurStatus", R_TemporalPresentation_PrintMotionBlurStatus_f, CMD_FL_RENDERER, "report motion blur requested/effective settings and history decisions; \"reset\" clears the counters" );
 	cmdSystem->AddCommand( "rendererScenePacketSelfTest", R_RendererScenePacketSelfTest_f, CMD_FL_RENDERER, "run renderer front-end scene-packet self tests" );
@@ -7613,8 +7629,12 @@ void R_InitCommands( void ) {
 	cmdSystem->AddCommand( "rendererModernGLDrawPlanSelfTest", R_RendererModernGLDrawPlanSelfTest_f, CMD_FL_RENDERER, "run renderer modern GL draw-plan self tests" );
 	cmdSystem->AddCommand( "rendererModernGLSubmitPlanSelfTest", R_RendererModernGLSubmitPlanSelfTest_f, CMD_FL_RENDERER, "run renderer modern GL submit-plan self tests" );
 	cmdSystem->AddCommand( "rendererEmissiveFillStatus", R_EmissiveFill_Status_f, CMD_FL_RENDERER, "prints status and active candidate diagnostics for REN-25 emissive fill lights (pass 'verbose' for per-light details)" );
+	cmdSystem->AddCommand( "listLightProfiles", R_LightProfiles_List_f, CMD_FL_RENDERER, "lists the photometric light profile files and images in use; 'write <directory>' saves the images as TGA files" );
+	cmdSystem->AddCommand( "reloadLightProfiles", R_LightProfiles_Reload_f, CMD_FL_RENDERER, "reads the photometric light profile files again" );
+	cmdSystem->AddCommand( "rendererLightProfileSelfTest", R_LightProfiles_SelfTest_f, CMD_FL_RENDERER, "run the openQ4LightProfile material parser self test" );
 	cmdSystem->AddCommand( "rendererSmokeLightingStatus", R_RasterSmoke_Status_f, CMD_FL_RENDERER, "prints status and active smoke surface diagnostics for REN-24 raster smoke lighting (pass 'verbose' for per-surface details)" );
-	cmdSystem->AddCommand( "rendererTransparencyStatus", R_TransparencyBatch_Status_f, CMD_FL_RENDERER, "prints status, draw-call reduction, and tile overdraw capping telemetry for REN-29 transparency batching (pass 'verbose' for per-material details)" );
+	cmdSystem->AddCommand( "rendererTransparencyStatus", R_TransparencyBatch_Status_f, CMD_FL_RENDERER, "prints status, draw-call reduction, and tile overdraw capping telemetry for REN-29 transparency batching (pass 'verbose' for per-material details, 'capture' to write the next view's primitives to transparency/ for the native benchmark)" );
+	cmdSystem->AddCommand( "rendererFrontEndPrepStatus", R_FrontEndPrepStatus_f, CMD_FL_RENDERER, "prints what the front end has prepared on worker threads; reset starts the counts again" );
 	cmdSystem->AddCommand( "rendererOcclusionStatus", R_Occlusion_Status_f, CMD_FL_RENDERER, "prints status and culling/indirect draw-reduction stats for REN-16 occlusion culling (pass 'reset' to clear counters)" );
 	cmdSystem->AddCommand( "modulateLights", R_ModulateLights_f, CMD_FL_RENDERER | CMD_FL_CHEAT, "modifies shader parms on all lights" );
 	cmdSystem->AddCommand( "testImage", R_TestImage_f, CMD_FL_RENDERER | CMD_FL_CHEAT, "displays the given image centered on screen", idCmdSystem::ArgCompletion_ImageName );
@@ -7881,6 +7901,7 @@ void idRenderSystemLocal::Shutdown( void ) {
 	delete guiModel;
 	R_ShutdownStereoGuiShare();
 	R_EmissiveFill_ClearCache();
+	R_LightProfiles_Shutdown();
 	delete demoGuiModel;
 	delete demoFrameGuiModel;
 	demoFrameGuiModel = NULL;
@@ -7901,6 +7922,7 @@ idRenderSystemLocal::BeginLevelLoad
 ========================
 */
 void idRenderSystemLocal::BeginLevelLoad( void ) {
+	R_LightProfiles_BeginLevelLoad();
 	R_RendererMetrics_ResetGpuFrameTiming( "begin level load" );
 #ifdef OPENQ4_RENDERER_VK_MODULE
 	// keep what the last map compiled even if this session never exits cleanly
@@ -7917,6 +7939,9 @@ void idRenderSystemLocal::BeginLevelLoad( void ) {
 	underwaterTint.Zero();
 	depthOfFieldRequest = renderViewDepthOfField_t();
 	depthOfFieldRequestFrame = -1;
+
+	// before anything parses a material of the new level
+	R_AutoPBR_BeginLevelLoad();
 
 	// The caller runs declManager->BeginLevelLoad() immediately before this, and
 	// that purge can reach the generated glyph atlas materials. Put them back

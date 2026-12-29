@@ -155,6 +155,7 @@ def validate_contracts() -> None:
         "'openq4-timeline-profiler'",
         "'openq4-simd-blend-joints'",
         "'openq4-frame-memory-arena'",
+        "'openq4-front-end-prep'",
         "'openq4-bse-parallel-emit'",
         "'openq4-collision-parallel'",
         "'openq4-cm-real-parallel'",

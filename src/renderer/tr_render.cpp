@@ -850,11 +850,11 @@ This can be used by different draw_* backends to decompose a complex light / sur
 interaction into primitive interactions
 =============
 */
-void RB_CreateSingleDrawInteractions( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *) ) {
-	RB_CreateSingleDrawInteractionsFiltered( surf, DrawInteraction, NULL );
+void RB_CreateSingleDrawInteractions( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *), bool profileByDirection ) {
+	RB_CreateSingleDrawInteractionsFiltered( surf, DrawInteraction, NULL, profileByDirection );
 }
 
-void RB_CreateSingleDrawInteractionsFiltered( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *), drawInteractionStageFilter_t StageFilter ) {
+void RB_CreateSingleDrawInteractionsFiltered( const drawSurf_t *surf, void (*DrawInteraction)(const drawInteraction_t *), drawInteractionStageFilter_t StageFilter, bool profileByDirection ) {
 	const idMaterial	*surfaceShader = surf->material;
 	const float			*surfaceRegs = surf->shaderRegisters;
 	const viewLight_t	*vLight = backEnd.vLight;
@@ -932,7 +932,9 @@ void RB_CreateSingleDrawInteractionsFiltered( const drawSurf_t *surf, void (*Dra
 		}
 	}
 
+	idImage *profileImage = R_LightProfileImage( vLight, profileByDirection );
 	inter.localLightOrigin = cachedLocalLightOrigin;
+	inter.localLightOrigin[3] = profileImage != NULL && vLight->profileByDirection ? 1.0f : 0.0f;
 	inter.localViewOrigin = cachedLocalViewOrigin;
 	inter.ambientLight = lightShader->IsAmbientLight();
 
@@ -953,11 +955,11 @@ void RB_CreateSingleDrawInteractionsFiltered( const drawSurf_t *surf, void (*Dra
 			continue;
 		}
 
-		inter.lightImage = lightStage->texture.image;
+		inter.lightImage = profileImage != NULL ? profileImage : lightStage->texture.image;
 
 		memcpy( inter.lightProjection, lightProject, sizeof( inter.lightProjection ) );
 		// now multiply the texgen by the light texture matrix
-		if ( lightStage->texture.hasMatrix ) {
+		if ( lightStage->texture.hasMatrix && profileImage == NULL ) {
 			RB_GetShaderTextureMatrix( lightRegs, &lightStage->texture, backEnd.lightTextureMatrix );
 			RB_BakeTextureMatrixIntoTexgen( reinterpret_cast<class idPlane *>(inter.lightProjection), backEnd.lightTextureMatrix );
 		}

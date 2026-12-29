@@ -609,21 +609,18 @@ bool VK_LightGrid_SurfaceRequestsBakedDiffuse( const viewDef_t *viewDef, const d
 		|| VK_LightGrid_HasActiveAlbedoStage( surf->material, surf->shaderRegisters );
 }
 
-// Match the bounded modern GL receiver contract. Portal blending and view
-// weapons need multiple grids/depth ranges and remain in the classic walker.
+// The laboratory's prepared linear view matches the bounded modern GL receiver
+// contract: portal blending and view weapons need multiple grids/depth ranges
+// and decline the whole view (VK_LightGrid_PrepareModern).
 void VK_LightGrid_PrepareModernView( const viewDef_t *view ) {
 	VK_LightGrid_UpdateResidency( view );
 	vkLightGridPreparedResidencyView = view;
 	vkLightGridPreparedResidencyFrame = backEnd.frameCount;
 }
 
-bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
-		idImage *images[3], float params[7][4] ) {
-	const LightGrid *grid = NULL;
-	vkLightGridPortalBlend_t blend;
-	if ( view == NULL || view->renderWorld == NULL || r_lightGridDebug.GetInteger() != 0
-			|| !VK_LightGrid_SurfaceHasGrid( surf, grid ) || VK_LightGrid_PortalBlend( view, surf, blend )
-			|| !view->renderWorld->EnsureLightGridAreaImages( grid->area ) ) { return false; }
+static bool VK_LightGrid_PrepareModernGrid( const viewDef_t *view, const LightGrid *grid,
+		idImage *images[3], float params[10][4] ) {
+	if ( !view->renderWorld->EnsureLightGridAreaImages( grid->area ) ) { return false; }
 	images[0] = grid->irradianceImage;
 	images[1] = grid->visibilityImage;
 	images[2] = grid->probeImage;
@@ -644,7 +641,7 @@ bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
 			|| images[1]->GetOpts().width != images[0]->GetOpts().width
 			|| images[1]->GetOpts().height != images[0]->GetOpts().height
 			|| images[2]->GetOpts().width != cellsX || images[2]->GetOpts().height != cellsY ) { return false; }
-	memset( params, 0, sizeof( float ) * 28 );
+	memset( params, 0, sizeof( float ) * 40 );
 	for ( int axis = 0; axis < 3; ++axis ) {
 		params[0][axis] = grid->lightGridOrigin[axis];
 		params[1][axis] = grid->lightGridSize[axis];
@@ -664,6 +661,43 @@ bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
 	params[5][0] = grid->relocationMaxDistance > 0.0f ? grid->relocationMaxDistance : 48.0f;
 	params[6][3] = idMath::ClampFloat( 0.0f, 16.0f, r_lightGridMaxContribution.GetFloat() );
 	return true;
+}
+
+bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
+		idImage *images[3], float params[10][4] ) {
+	const LightGrid *grid = NULL;
+	vkLightGridPortalBlend_t blend;
+	return view != NULL && view->renderWorld != NULL && r_lightGridDebug.GetInteger() == 0
+		&& VK_LightGrid_SurfaceHasGrid( surf, grid ) && !VK_LightGrid_PortalBlend( view, surf, blend )
+		&& VK_LightGrid_PrepareModernGrid( view, grid, images, params );
+}
+
+// The display-referred receiver of a native PBR surface, as
+// RB_PrepareEnvironmentLightGrid chooses it: the surface's own grid (the view
+// area's for the view weapon) and, near an open portal, the neighbour's as a
+// second draw. params[7..9] weight the pair to one across the portal. Returns
+// the number of draws; the surface keeps its own grid at full weight while the
+// neighbour's atlases are unavailable.
+int VK_LightGrid_PrepareReceiver( const viewDef_t *view, const drawSurf_t *surf,
+		idImage *images[2][3], float params[2][10][4] ) {
+	const LightGrid *grid = NULL;
+	if ( view == NULL || view->renderWorld == NULL || r_lightGridDebug.GetInteger() != 0
+			|| ( !VK_LightGrid_SurfaceHasGrid( surf, grid ) && !VK_LightGrid_SurfaceHasViewWeaponGrid( view, surf, grid ) )
+			|| !VK_LightGrid_PrepareModernGrid( view, grid, images[0], params[0] ) ) {
+		return 0;
+	}
+	vkLightGridPortalBlend_t blend;
+	if ( !VK_LightGrid_PortalBlend( view, surf, blend ) || blend.neighborLightGrid == grid
+			|| !VK_LightGrid_PrepareModernGrid( view, blend.neighborLightGrid, images[1], params[1] ) ) {
+		return 1;
+	}
+	for ( int i = 0; i < 2; ++i ) {
+		memcpy( params[i][7], blend.portalPlane.ToFloatPtr(), sizeof( params[i][7] ) );
+		memcpy( params[i][8], blend.portalBounds[0].ToFloatPtr(), sizeof( float ) * 3 );
+		memcpy( params[i][9], blend.portalBounds[1].ToFloatPtr(), sizeof( float ) * 3 );
+		params[i][8][3] = i == 1 ? blend.blendDistance : -blend.blendDistance;
+	}
+	return 2;
 }
 
 static void VK_LightGrid_SetIdentityMatrix( idVec4 matrix[ 2 ] ) {
