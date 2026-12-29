@@ -842,13 +842,18 @@ void R_RendererMetrics_GetGpuFrameTiming( renderGpuFrameTiming_t &timing ) {
 }
 
 void R_RendererMetrics_ResetGpuFrameTiming( const char *reason ) {
-	std::lock_guard<std::recursive_mutex> metricsLock( rendererMetricsMutex );
-	R_RendererMetrics_EnsureGpuFrameTimingInitialized();
-	GpuFrameTimingCore_Reset( rg_gpuFrameTiming );
-	RendererBenchmarks_ResetHistory();
+	unsigned int generation;
+	{
+		std::lock_guard<std::recursive_mutex> metricsLock( rendererMetricsMutex );
+		R_RendererMetrics_EnsureGpuFrameTimingInitialized();
+		GpuFrameTimingCore_Reset( rg_gpuFrameTiming );
+		RendererBenchmarks_ResetHistory();
+		generation = rg_gpuFrameTiming.generation;
+	}
+	// Outside the lock: during a map change a print can redraw the loading screen
+	// and wait for the render thread, which takes the same lock.
 	if ( reason != NULL && reason[ 0 ] != '\0' ) {
-		common->DPrintf( "GPU frame timing reset: generation=%u reason=%s\n",
-			rg_gpuFrameTiming.generation, reason );
+		common->DPrintf( "GPU frame timing reset: generation=%u reason=%s\n", generation, reason );
 	}
 }
 
