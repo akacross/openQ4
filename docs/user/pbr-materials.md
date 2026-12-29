@@ -303,6 +303,9 @@ format the game reads works.
   one image name together, so keep the path under about 100 characters; the
   console names a material whose maps do not.
 - Missing files cost one lookup each, once per level.
+- A damaged TGA file ends the level with an error that names it, as a damaged
+  TGA texture does anywhere in the game. Correct or remove the file and load the
+  level again.
 - **Multiplayer:** on a pure server only maps from packs the server accepts are
   used. Loose files and packs of your own are ignored there, as for every other
   texture.

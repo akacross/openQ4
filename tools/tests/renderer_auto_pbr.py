@@ -17,7 +17,8 @@ checks what the player and a map author would see:
              by pbrAuto reload, reloadImages, reloadDecls and a map change; a
              material first used during play is not taken for a reload; a
              resize, a renderer restart and each r_vkRenderThread value draw
-             the same; maps whose names are too long for one image are refused
+             the same; maps whose names are too long for one image are refused,
+             and a damaged map ends the level with an error that names it
   rules      pbrAuto set, reset, list, show and reload, and a rules file that
              extends, replaces or is refused, live and at the start
   pure       a client on a pure server never reads a loose map, a map from a
@@ -722,6 +723,26 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
         failures.check(counts[2:] == [(3, 1)] and digest(picture(save, "used")) == digest(picture(save, "second")) != "missing",
                        f"{label}: a material of the last map, first used during play, is not taken for a reload", counts)
         failures.check(digest(picture(save, "second")) == shots["added"], f"{label}: the next map draws the maps")
+
+        # A damaged map ends the level with an error that names it. Once it is corrected, everything is as before.
+        save = room_save(out, compiled, f"{label}/damaged", {})
+        target = save / "baseoq4" / PREFIX
+        damaged = target / "both_ao.tga"
+        write(save / "baseoq4/autopbr_second.cfg",
+              "\n".join([*ROOM_START, "pbrAuto status", *front("corrected"), "echo AUTOPBR_REMOVE", hold,
+                         "reloadDecls all", "wait 12", "pbrAuto status", *front("removed"), "quit"]) + "\n")
+        lines = [*ROOM_START, "echo AUTOPBR_DAMAGE", hold, "pbrAuto reload", "wait 8", "echo AUTOPBR_CORRECT", hold,
+                 "set g_autoExecAfterMapLoad autopbr_second.cfg", "g_stopTime 0", f"map {fixture_name}"]
+        code, text = run_client(args, save, api, fixture_name, lines, cvars=both_on, helper=step_helper(
+            {"AUTOPBR_DAMAGE": lambda: (add(target), write(damaged, maps["both_ao"][:200])),
+             "AUTOPBR_CORRECT": lambda: write(damaged, maps["both_ao"]), "AUTOPBR_REMOVE": lambda: remove(target)}))
+        errors = bad_lines(text)
+        failures.check(code == 0 and len(errors) == 1 and "LoadTGA" in errors[0] and "both_ao.tga" in errors[0],
+                       f"{label}: a damaged map ends the level with one error that names it", errors[:4] or f"exit {code}")
+        counts = [(c["packedMaps"], c["aoMaps"]) for c in statuses(text)]
+        failures.check(counts == [(2, 1), (0, 0)] and digest(picture(save, "corrected")) == shots["added"]
+                       and digest(picture(save, "removed")) == shots["empty"],
+                       f"{label}: after that error the corrected map draws and reloadDecls still looks again", counts)
 
         for thread in (0, 1, 2) if api == "vk" else ():
             save = room_save(out, compiled, f"{label}/thread{thread}", maps)
