@@ -660,6 +660,8 @@ public:
 	bool				HasPBR(void) const { return pbrInfo.enabled; }
 	// Whether any translucent material with PBR metadata has been parsed.
 	static bool			AnyTranslucentPBR(void) { return translucentPBRParsed; }
+	// The largest polygon offset, up or down, of any material and stage parsed.
+	static float		LargestPolygonOffset(void) { return largestPolygonOffset; }
 	const pbrMaterialInfo_t& GetPBRInfo(void) const { return pbrInfo; }
 
 	// openQ4-authored light-material metadata. Classic material stages and
@@ -971,6 +973,7 @@ public:
 
 private:
 	static bool			translucentPBRParsed;
+	static float		largestPolygonOffset;
 
 	materialConsumedPolicy_t consumedPolicy{};
 	uint64_t consumedParseRevision = 0;

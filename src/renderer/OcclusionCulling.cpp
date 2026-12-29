@@ -4,6 +4,7 @@
 #include "tr_local.h"
 #include "OcclusionCulling.h"
 #include "OcclusionCullingCore.h"
+#include "CelShading.h"
 #include "RendererBootstrap.h"
 #include "VolumetricLighting.h"
 
@@ -72,6 +73,7 @@ struct occSurface_t {
 	int					numTris;
 	bool				cullable;
 	occluderSide_t		side;
+	float				offset;			// see occMaterials_t
 	float				center[ 3 ];
 	float				extents[ 3 ];
 };
@@ -84,12 +86,21 @@ struct occArea_t {
 	int							numSurfaces;
 };
 
-// Whether a material of an entity moves its vertices out of the entity's bounds.
+// What the materials of an object mean for the question whether it is hidden.
+struct occMaterials_t {
+	bool	cullable = true;		// drawn inside the bounds, and without a trace when out of sight
+	float	offset = 0.0f;			// largest polygon offset, which can draw it nearer than it is
+
+	void	Add( const idMaterial *shader );
+};
+
+// The materials of an entity, and what they depend on.
 struct occEntityInfo_t {
 	const idRenderModel *	model = NULL;
 	const idDeclSkin *		skin = NULL;
 	const idMaterial *		shader = NULL;
-	bool					deforms = false;
+	const idMaterial *		overlay = NULL;
+	occMaterials_t			materials;
 };
 
 struct occViewSlot_t {
@@ -120,6 +131,7 @@ struct occWorld_t {
 	std::vector<occEntityInfo_t> entities;
 	occViewSlot_t				slots[ OCC_VIEW_SLOTS ];
 	std::vector<idBounds>		hazeLights;		// see occHaze_t
+	std::vector<idBounds>		depthHacked;	// models of the view that walls do not hide
 	std::vector<occAsk_t>		asks;
 	std::vector<int>			unsettled;		// indexes into asks
 	OcclusionScratch_t			scratch[ OCC_LANES ];
@@ -188,47 +200,79 @@ static occluderSide_t R_Occ_OccluderSide( const idMaterial *shader ) {
 	return shader->GetCullType() == CT_BACK_SIDED ? OCCLUDER_BACK : OCCLUDER_FRONT;
 }
 
-static bool R_Occ_SurfaceCullable( const idMaterial *shader, const srfTriangles_t *tri ) {
-	if ( shader == NULL || tri == NULL || tri->numIndexes <= 0 || tri->bounds.IsCleared() || !shader->IsDrawn() ) {
-		return false;
+/*
+====================
+occMaterials_t::Add
+
+A GUI and a film run only while they are drawn, so either would show another
+moment after it had been left out. Surfaces that show the scene behind them
+share one copy of it, made when the first of them is drawn. Subviews share
+images too.
+====================
+*/
+void occMaterials_t::Add( const idMaterial *shader ) {
+	if ( shader == NULL ) {
+		return;
 	}
 	const texgen_t texgen = shader->Texgen();
-	return shader->GetSort() != SS_SUBVIEW && shader->GetSort() < SS_POST_PROCESS
-		&& texgen != TG_SKYBOX_CUBE && texgen != TG_WOBBLESKY_CUBE && shader->Deform() == DFRM_NONE;
+	if ( shader->Deform() != DFRM_NONE || shader->HasGui() || shader->HasSubview()
+			|| shader->TestMaterialFlag( MF_NEED_CURRENT_RENDER ) || shader->GetSort() == SS_SUBVIEW || shader->GetSort() >= SS_POST_PROCESS
+			|| texgen == TG_SKYBOX_CUBE || texgen == TG_WOBBLESKY_CUBE ) {
+		cullable = false;
+	}
+	if ( shader->TestMaterialFlag( MF_POLYGONOFFSET ) ) {
+		offset = Max( offset, idMath::Fabs( shader->GetPolygonOffset() ) );
+	}
+	for ( int i = 0; i < shader->GetNumStages(); i++ ) {
+		const shaderStage_t *stage = shader->GetStage( i );
+		if ( stage != NULL ) {
+			cullable = cullable && stage->texture.cinematic == NULL;
+			offset = Max( offset, idMath::Fabs( stage->privatePolygonOffset ) );
+		}
+	}
 }
 
 /*
 ====================
-R_Occ_EntityStaysInBounds
+R_Occ_EntityCullable
 
 A dynamic model shows its materials only once it has been built, and it is
 thrown away whenever the entity moves, so the answer is kept with what it
-depends on.
+depends on. Marks and overlays come and go on the same model.
 ====================
 */
-static bool R_Occ_EntityStaysInBounds( const idRenderEntityLocal *def ) {
+static bool R_Occ_EntityCullable( const idRenderEntityLocal *def, float &offset ) {
 	const renderEntity_t &parms = def->parms;
-	occEntityInfo_t &info = g_occWorld.entities[ def->index ];
-	if ( info.model == parms.hModel && info.skin == parms.customSkin && info.shader == parms.customShader ) {
-		return !info.deforms;
-	}
-	const idRenderModel *model = def->dynamicModel;
-	if ( model == NULL ) {
-		if ( parms.hModel->IsDynamicModel() != DM_STATIC || parms.callback != NULL ) {
+	for ( int i = 0; i < MAX_RENDERENTITY_GUI; i++ ) {
+		if ( parms.gui[ i ] != NULL ) {
 			return false;
 		}
-		model = parms.hModel;
 	}
-	info.model = parms.hModel;
-	info.skin = parms.customSkin;
-	info.shader = parms.customShader;
-	info.deforms = false;
-	for ( int i = 0; i < model->NumSurfaces(); i++ ) {
-		const modelSurface_t *surf = model->Surface( i );
-		const idMaterial *shader = surf != NULL ? R_RemapShaderBySkin( surf->shader, parms.customSkin, parms.customShader ) : NULL;
-		info.deforms = info.deforms || ( shader != NULL && shader->Deform() != DFRM_NONE );
+	occEntityInfo_t &info = g_occWorld.entities[ def->index ];
+	if ( info.model != parms.hModel || info.skin != parms.customSkin || info.shader != parms.customShader
+			|| info.overlay != parms.overlayShader ) {
+		const idRenderModel *model = def->dynamicModel;
+		if ( model == NULL ) {
+			if ( parms.hModel->IsDynamicModel() != DM_STATIC || parms.callback != NULL ) {
+				return false;
+			}
+			model = parms.hModel;
+		}
+		info.model = parms.hModel;
+		info.skin = parms.customSkin;
+		info.shader = parms.customShader;
+		info.overlay = parms.overlayShader;
+		info.materials = occMaterials_t();
+		info.materials.Add( parms.overlayShader );
+		for ( int i = 0; i < model->NumSurfaces(); i++ ) {
+			const modelSurface_t *surf = model->Surface( i );
+			if ( surf != NULL ) {
+				info.materials.Add( R_RemapShaderBySkin( surf->shader, parms.customSkin, parms.customShader ) );
+			}
+		}
 	}
-	return !info.deforms;
+	offset = def->decals != NULL || def->overlay != NULL ? idMaterial::LargestPolygonOffset() : info.materials.offset;
+	return info.materials.cullable;
 }
 
 static bool R_Occ_EntityIsDynamic( const idRenderEntityLocal *def ) {
@@ -262,7 +306,11 @@ static void R_Occ_BuildWorld( const idRenderWorldLocal *world ) {
 			info.shader = surf != NULL ? surf->shader : NULL;
 			info.area = areaIndex;
 			info.surfIndex = s;
-			info.cullable = R_Occ_SurfaceCullable( info.shader, tri );
+			occMaterials_t materials;
+			materials.Add( info.shader );
+			info.cullable = materials.cullable && info.shader != NULL && info.shader->IsDrawn()
+				&& tri != NULL && tri->numIndexes > 0 && !tri->bounds.IsCleared();
+			info.offset = materials.offset;
 			const bool hasGeometry = tri != NULL && tri->verts != NULL && tri->indexes != NULL && tri->numIndexes >= 3;
 			info.side = hasGeometry ? R_Occ_OccluderSide( info.shader ) : OCCLUDER_NONE;
 			if ( info.cullable ) {
@@ -320,6 +368,7 @@ The view, and the object being asked about.
 */
 struct occQuery_t {
 	OcclusionView_t		view;
+	float				offsetShift;		// for a polygon offset of one, or negative when there is no telling
 	float				rows[ 3 ][ 3 ];		// x, y and w of the view projection, for directions
 	float				width;
 	float				height;
@@ -346,6 +395,9 @@ struct occQuery_t {
 		}
 		// A crammed near plane is closer than this, which only errs towards seen.
 		view.nearDepth = r_znear.GetFloat() + 0.5f;
+		const float nearPlane = -0.5f * viewDef->projectionMatrix[ 14 ];
+		offsetShift = r_offsetFactor.GetFloat() == 0.0f && nearPlane > 0.01f
+			? OffsetShift( idMath::Fabs( r_offsetUnits.GetFloat() ), nearPlane ) : -1.0f;
 		width = static_cast<float>( viewDef->viewport.x2 - viewDef->viewport.x1 + 1 );
 		height = static_cast<float>( viewDef->viewport.y2 - viewDef->viewport.y1 + 1 );
 	}
@@ -550,10 +602,16 @@ static void R_Occ_AnswerAll( const occQuery_t &query, int frame, int &searchesLe
 	}
 }
 
-static void R_Occ_Ask( const idVec3 &eye, OcclusionItem_t &item, int salt, OcclusionBox_t &box, const idScreenRect &rect,
-		viewLight_t *vLight, viewEntity_t *vEnt, int surface ) {
+static void R_Occ_Ask( const occQuery_t &query, OcclusionItem_t &item, int salt, OcclusionBox_t &box, float offset,
+		const idScreenRect &rect, viewLight_t *vLight, viewEntity_t *vEnt, int surface ) {
 	occAsk_t ask;
-	PadBox( eye.ToFloatPtr(), box );
+	if ( offset > 0.0f ) {
+		if ( query.offsetShift < 0.0f ) {
+			return;
+		}
+		PullBox( query.view.eye, query.offsetShift * offset, box );
+	}
+	PadBox( query.view.eye, box );
 	ask.box = box;
 	ask.rect = rect;
 	ask.item = &item;
@@ -678,7 +736,9 @@ static bool R_Occ_SetModelBox( const float *modelMatrix, const idBounds &bounds,
 R_Occ_SetLightBox
 
 Everything a light does to the picture lies inside its volume. Lights that are
-not bounded by one, or that the picture shows by themselves, are left alone.
+not bounded by one, or that the picture shows by themselves, are left alone. So
+are those that reach a model with a depth hack: a weapon held through a wall is
+drawn before the wall, with the light it has behind it.
 ====================
 */
 static bool R_Occ_SetLightBox( const idRenderLightLocal *light, const idVec3 &eye, OcclusionBox_t &box ) {
@@ -689,9 +749,19 @@ static bool R_Occ_SetLightBox( const idRenderLightLocal *light, const idVec3 &ey
 			|| shader->IsAmbientLight() || shader->IsFogLight() || shader->IsBlendLight() || shader->HasSpecularProbe() ) {
 		return false;
 	}
+	occMaterials_t film;
+	film.Add( shader );
+	if ( !film.cullable ) {
+		return false;
+	}
 	const idBounds &bounds = light->frustumTris->bounds;
 	if ( bounds.Expand( 16.0f ).ContainsPoint( eye ) ) {
 		return false;
+	}
+	for ( const idBounds &model : g_occWorld.depthHacked ) {
+		if ( bounds.IntersectsBounds( model ) ) {
+			return false;
+		}
 	}
 	const idVec3 center = bounds.GetCenter();
 	R_Occ_SetBox( center, bounds[ 1 ] - center, box );
@@ -876,9 +946,22 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 	float saving = 0.0f;
 	const idVec3 &eye = viewDef->renderView.vieworg;
 
+	w.depthHacked.clear();
+	for ( const viewEntity_t *vEnt = viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next ) {
+		if ( vEnt->entityDef != NULL && ( vEnt->weaponDepthHack || vEnt->modelDepthHack != 0.0f ) ) {
+			const renderEntity_t &parms = vEnt->entityDef->parms;
+			idBounds bounds( parms.origin );
+			if ( !vEnt->entityDef->referenceBounds.IsCleared() ) {
+				bounds.FromTransformedBounds( vEnt->entityDef->referenceBounds, parms.origin, parms.axis );
+			}
+			w.depthHacked.push_back( bounds.Expand( 16.0f ) );
+		}
+	}
+
 	// Lights. A render demo records the lights of the view, so none is dropped
-	// from one.
+	// from one. A mark drawn in front of the wall that hides it is lit there.
 	w.asks.clear();
+	const float anyOffset = idMaterial::LargestPolygonOffset();
 	if ( session == NULL || session->writeDemo == NULL ) {
 		for ( viewLight_t *vLight = viewDef->viewLights; vLight != NULL; vLight = vLight->next ) {
 			const idRenderLightLocal *light = vLight->lightDef;
@@ -886,7 +969,7 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 			if ( light != NULL && light->index >= 0 && light->index < static_cast<int>( slot.lights.size() ) && !vLight->scissorRect.IsEmpty()
 					&& ItemIsDue( slot.lights[ light->index ], slotFrame ) && R_Occ_SetLightBox( light, eye, box )
 					&& !haze.Holds( vLight ) ) {
-				R_Occ_Ask( eye, slot.lights[ light->index ], light->index, box, vLight->scissorRect, vLight, NULL, -1 );
+				R_Occ_Ask( query, slot.lights[ light->index ], light->index, box, anyOffset, vLight->scissorRect, vLight, NULL, -1 );
 			}
 		}
 		R_Occ_AnswerAll( query, slotFrame, searchesLeft );
@@ -915,10 +998,11 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 
 	// Entities. One that is hidden can still cast shadows into the view. Where
 	// the motion of each entity counts, the frame before the one that shows it
-	// has to have drawn it.
+	// has to have drawn it. An outline is drawn around the entity, and may show
+	// through walls.
 	w.asks.clear();
-	const bool motion = viewDef->temporalJitterEnabled || r_motionBlur.GetBool();
-	for ( viewEntity_t *vEnt = motion ? NULL : viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next ) {
+	const bool allStay = viewDef->temporalJitterEnabled || r_motionBlur.GetBool() || R_CelOutlineEnabled();
+	for ( viewEntity_t *vEnt = allStay ? NULL : viewDef->viewEntitys; vEnt != NULL; vEnt = vEnt->next ) {
 		const idRenderEntityLocal *def = vEnt->entityDef;
 		if ( def == NULL || vEnt->scissorRect.IsEmpty() || def->index < 0 || def->index >= static_cast<int>( slot.entities.size() )
 				|| !ItemIsDue( slot.entities[ def->index ], slotFrame ) ) {
@@ -927,13 +1011,18 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 		const renderEntity_t &parms = def->parms;
 		if ( parms.hModel == NULL || parms.hModel->IsStaticWorldModel() || def->referenceBounds.IsCleared()
 				|| vEnt->weaponDepthHack || vEnt->modelDepthHack != 0.0f || parms.weaponDepthHackInViewID != 0
-				|| parms.allowSurfaceInViewID != 0 || parms.remoteRenderView != NULL ) {
+				|| parms.allowSurfaceInViewID != 0 || parms.remoteRenderView != NULL
+				|| ( parms.outlineColor[ 3 ] > 0.0f && parms.outlineWidth > 0.0f ) ) {
+			continue;
+		}
+		float offset;
+		if ( !R_Occ_EntityCullable( def, offset ) ) {
 			continue;
 		}
 		// An animated pose may leave its bounds a little.
 		OcclusionBox_t box;
 		if ( R_Occ_SetModelBox( vEnt->modelMatrix, def->referenceBounds, R_Occ_EntityIsDynamic( def ) ? 4.0f : 0.0f, box ) && !haze.Holds( box ) ) {
-			R_Occ_Ask( eye, slot.entities[ def->index ], def->index, box, vEnt->scissorRect, NULL, vEnt, -1 );
+			R_Occ_Ask( query, slot.entities[ def->index ], def->index, box, offset, vEnt->scissorRect, NULL, vEnt, -1 );
 		}
 	}
 	entitiesTested = static_cast<uint32_t>( w.asks.size() );
@@ -955,7 +1044,7 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 			R_Occ_SetBox( idVec3( surface.center[ 0 ], surface.center[ 1 ], surface.center[ 2 ] ),
 				idVec3( surface.extents[ 0 ], surface.extents[ 1 ], surface.extents[ 2 ] ), box );
 			if ( !haze.Holds( box ) ) {
-				R_Occ_Ask( eye, slot.surfaces[ s ], s, box, vEnt->scissorRect, NULL, vEnt, s );
+				R_Occ_Ask( query, slot.surfaces[ s ], s, box, surface.offset, vEnt->scissorRect, NULL, vEnt, s );
 			}
 		}
 	}
@@ -968,7 +1057,7 @@ void R_Occlusion_CullViewFrontEnd( viewDef_t *viewDef ) {
 		}
 		viewEntity_t *vEnt = ask.vEnt;
 		if ( ask.surface < 0 ) {
-			if ( R_Occ_EntityStaysInBounds( vEnt->entityDef ) && R_ShadowMapReceiverIsPlain( vEnt->entityDef ) ) {
+			if ( R_ShadowMapReceiverIsPlain( vEnt->entityDef ) ) {
 				vEnt->occluded = true;
 				entitiesCulled++;
 				saving += R_Occ_EntityIsDynamic( vEnt->entityDef ) ? OCC_SAVED_DYNAMIC_ENTITY_US : OCC_SAVED_STATIC_ENTITY_US;

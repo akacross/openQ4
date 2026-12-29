@@ -76,6 +76,18 @@ part in the picture. These rules keep it:
   leaves a view alone unless its lights all fit at the size each would have by
   itself (`R_ShadowMapViewHasRoom`). On Vulkan an entity that can hold a light to
   stencil shadows stays (`R_ShadowMapReceiverIsPlain`).
+- *Polygon offset.* A mark is drawn a little nearer than it is: at 2000 units,
+  the usual offset shows it through a wall up to 47 units in front of it. The
+  box of an object with such a material is moved towards the eye by twice that
+  (`PullBox`), and so is the box of every light, which may light such a mark.
+- *Weapons in hand* are drawn before the walls they reach through. A light whose
+  volume touches one stays, and so for every model with a depth hack.
+- *Outlines.* A player with an outline stays, because it can show through walls.
+  With cel outlines on, every entity stays: the line is outside the bounds.
+- *GUIs and films* run only while they are drawn. An object with either stays, so
+  that it shows the right moment when it comes into sight.
+- *Refraction and heat haze* show a copy of the scene. All such surfaces of a view
+  share one, made when the first of them is drawn, so each of them stays.
 - *Motion.* Temporal anti-aliasing and motion blur take the motion of an entity
   from the frame before, so with either on no entity is culled.
 
@@ -132,15 +144,17 @@ includes OpenGL ES and the OpenGL 2.1 path on macOS.
 ## Tests
 
 - `openq4-occlusion-culling-core-test`: meshes, folds, gaps, scissor
-  rectangles, cones, random scenes against ray casts, threads, the schedule and
-  the governor.
+  rectangles, cones, polygon offsets, random scenes against ray casts, threads,
+  the schedule and the governor.
 - `openq4-gpu-driven-visibility-test`: the pyramid and its queries against every
   pixel they stand for, frustum planes and the two phases.
 - `tools/tests/renderer_occlusion_culling.py`: live runs of the staged game. Its
   cases are `parity`, `sweep`, `live`, `rollback`, `lifetime`, `timing` and
   `phases`; the head of the file says what each proves. `--haze 8` and
   `--shadow-maps` turn on the features that share a budget, which the harness
-  otherwise keeps off whatever preset the machine would get.
+  otherwise keeps off whatever preset the machine would get. `--multiplayer
+  --bots 6` watches the outlines of team mates through walls, and `--set
+  r_offsetunits=-6000` makes ten times more of what a polygon offset does.
   `rollback` lets both builds load one save with the clock stopped. Two launches
   of one build can still differ by a rounding step where glows overlap, because
   entities are sorted by the address of their model; a picture has to be the

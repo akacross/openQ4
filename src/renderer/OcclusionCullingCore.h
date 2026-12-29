@@ -574,6 +574,38 @@ enum occlusionConeResult_t {
 
 /*
 ====================
+OffsetShift
+
+A polygon offset moves a surface towards the eye by whole steps of the window
+depth. That depth is a constant minus nearPlane / distance, so a point at the
+distance d is drawn at d / ( 1 + d * shift ). A step is 2^-24 in a depth buffer
+of 24 bits or of floats, and drivers may take twice that.
+====================
+*/
+static inline float OffsetShift( float steps, float nearPlane ) {
+	return steps * ( 1.0f / 8388608.0f ) / nearPlane;
+}
+
+/*
+====================
+PullBox
+
+Scales a box about the eye, so that no point of it stays farther away than the
+shift can draw it. Each point keeps its direction.
+====================
+*/
+static inline void PullBox( const float *eye, float shift, OcclusionBox_t &box ) {
+	const float to[ 3 ] = { box.center[ 0 ] - eye[ 0 ], box.center[ 1 ] - eye[ 1 ], box.center[ 2 ] - eye[ 2 ] };
+	const float farthest = Length3( to ) + Length3( box.extents );
+	const float scale = 1.0f / ( 1.0f + farthest * shift );
+	for ( int i = 0; i < 3; i++ ) {
+		box.center[ i ] = eye[ i ] + to[ i ] * scale;
+		box.extents[ i ] *= scale;
+	}
+}
+
+/*
+====================
 PadBox
 
 Grows a box so that its outline moves out by far more than the raster grid can

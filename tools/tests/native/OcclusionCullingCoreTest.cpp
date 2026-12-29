@@ -556,6 +556,69 @@ void BuildScene( random_t &rng, scene_t &scene ) {
 	scene.mesh.Finish();
 }
 
+// A surface with a polygon offset is drawn nearer than it is, through a wall
+// that is just in front of it.
+void TestPolygonOffset( void ) {
+	g_case = "polygon offset";
+	static const float nearPlane = 3.0f;
+	static const float steps = 600.0f;
+	const float shift = OffsetShift( steps, nearPlane );
+	const auto drawnBefore = []( double surface, double wall ) {
+		return nearPlane / surface + steps / 16777216.0 > nearPlane / wall;
+	};
+
+	static const float walls[] = { 200.0f, 700.0f, 2000.0f, 6000.0f };
+	for ( float wall : walls ) {
+		OccluderMesh_t mesh;
+		AddWall( mesh, wall, -2.0f * wall, 2.0f * wall, -2.0f * wall, 2.0f * wall );
+		mesh.Finish();
+		int through = 0;
+		for ( int i = 1; i <= 400; i++ ) {
+			const float face = wall * ( 1.0f + i * 0.001f );
+			const OcclusionBox_t box = MakeBox( face + 5.0f, 0.1f * wall, -0.2f * wall, 5.0f );
+			OcclusionBox_t pulled = box;
+			PullBox( LookAlongX().eye, shift, pulled );
+			if ( drawnBefore( face, wall ) ) {
+				through += Hidden( mesh, LookAlongX(), box ) ? 1 : 0;
+				Require( !Hidden( mesh, LookAlongX(), pulled ), "a mark drawn before the wall is seen" );
+			}
+			if ( i == 400 ) {
+				Require( Hidden( mesh, LookAlongX(), pulled ), "a mark far behind the wall is hidden" );
+			}
+		}
+		Require( wall < 1000.0f || through > 0, "without the offset such a mark counts as hidden" );
+	}
+
+	random_t rng = { 0x2545F491u };
+	for ( int i = 0; i < 20000; i++ ) {
+		const OcclusionView_t view = LookAlongX( rng.Range( -50.0f, 50.0f ), rng.Range( -50.0f, 50.0f ) );
+		const OcclusionBox_t box = RandomBox( rng, 100.0f, 5000.0f, 3000.0f, 2000.0f, 90.0f, 3.0f );
+		OcclusionBox_t pulled = box;
+		PullBox( view.eye, shift, pulled );
+		for ( int corner = 0; corner < 8; corner++ ) {
+			double from[ 3 ], to[ 3 ];
+			for ( int k = 0; k < 3; k++ ) {
+				from[ k ] = static_cast<double>( box.center[ k ] ) - view.eye[ k ];
+				to[ k ] = static_cast<double>( pulled.center[ k ] ) - view.eye[ k ];
+				for ( int a = 0; a < 3; a++ ) {
+					const double side = ( corner & ( 1 << a ) ) ? 1.0 : -1.0;
+					from[ k ] += side * box.axis[ a ][ k ] * box.extents[ a ];
+					to[ k ] += side * pulled.axis[ a ][ k ] * pulled.extents[ a ];
+				}
+			}
+			if ( from[ 0 ] < nearPlane ) {
+				continue;		// clipped
+			}
+			const double scale = to[ 0 ] / from[ 0 ];
+			Require( std::fabs( to[ 1 ] - from[ 1 ] * scale ) < 0.01 && std::fabs( to[ 2 ] - from[ 2 ] * scale ) < 0.01,
+				"a pulled corner stays on its ray" );
+			const double drawn = nearPlane / ( nearPlane / from[ 0 ] + steps / 16777216.0 );
+			Require( to[ 0 ] <= drawn, "a corner is drawn no nearer than the pulled box" );
+		}
+	}
+	g_passed++;
+}
+
 /*
 	The answer "hidden" is checked with rays that know nothing of edges, cones or
 	floods: each direction of the cone has to meet a drawn front face before the
@@ -749,10 +812,11 @@ int main( int argc, char **argv ) {
 	TestFolds();
 	TestScissor();
 	TestCone();
+	TestPolygonOffset();
 	TestAgainstRays( scenes );
 	TestThreads();
 	TestSchedule();
 	TestGovernor();
-	std::printf( "OcclusionCullingCoreTest: %d/10 passed\n", g_passed );
-	return g_passed == 10 ? 0 : 1;
+	std::printf( "OcclusionCullingCoreTest: %d/11 passed\n", g_passed );
+	return g_passed == 11 ? 0 : 1;
 }

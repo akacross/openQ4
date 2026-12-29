@@ -393,6 +393,7 @@ static void R_ForgetParsedMaterial( idMaterial *material ) {
 }
 
 bool idMaterial::translucentPBRParsed = false;
+float idMaterial::largestPolygonOffset = 0.0f;
 
 /*
 =============
@@ -4739,9 +4740,14 @@ bool idMaterial::Parse( const char *text, const int textLength ) {
 		}
 	}
 
+	if ( TestMaterialFlag( MF_POLYGONOFFSET ) ) {
+		largestPolygonOffset = Max( largestPolygonOffset, idMath::Fabs( polygonOffset ) );
+	}
+
 	// set the drawStateBits depth flags
 	for ( i = 0 ; i < numStages ; i++ ) {
 		shaderStage_t	*pStage = &pd->parseStages[i];
+		largestPolygonOffset = Max( largestPolygonOffset, idMath::Fabs( pStage->privatePolygonOffset ) );
 		if ( sort == SS_POST_PROCESS ) {
 			// post-process effects fill the depth buffer as they draw, so only the
 			// topmost post-process effect is rendered
