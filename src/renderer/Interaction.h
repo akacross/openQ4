@@ -194,6 +194,11 @@ public:
 	// the geometry the preparation was made from has been replaced
 	void					ForgetPreparation( void ) { preparedWave = 0; }
 
+	// True when AddActiveInteraction is certain to ask for the model of an entity
+	// that casts into this view without being drawn in it. What it takes to know
+	// is kept for that call. False says nothing: the walk finds out.
+	bool					WantsUndrawnModel( void );
+
 private:
 	enum {
 		FRUSTUM_UNINITIALIZED,
@@ -209,6 +214,10 @@ private:
 	int						numDeferredLightTris;	// surfaces still at LIGHT_TRIS_DEFERRED
 	int						preparedWave;			// 0 = nothing prepared
 	const struct interactionPrep_s *prepared;		// in the frame memory of that wave
+
+	int						viewTestedView;			// view of the results below, -1 = none
+	bool					viewTestCulled;			// the view sees nothing of the frustum
+	idScreenRect			viewTestScissor;		// unless culled: where its shadows can be
 
 private:
 	// actually create the interaction

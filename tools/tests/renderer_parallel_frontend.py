@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -123,6 +124,7 @@ CASES = {
     "decals": ("game/airdefense1", decals, 30, ["setviewpos 9400 -6700 72 20 90 0", "setviewpos 9400 -6640 72 35 40 0"]),
 }
 SUBVIEW_CASE = "subviews"
+SKINNED_CASES = ("combat_airdefense1", "crowd_airdefense1")
 DECAL_CASE = "decals"
 
 
@@ -266,7 +268,9 @@ def regenerate(options: argparse.Namespace) -> list[str]:
 def needed_stages(options: argparse.Namespace) -> tuple[str, ...]:
     if options.case == DECAL_CASE:
         return ("surfaces",)
-    return ("interactions", "surfaces") if options.need_surfaces else ("interactions",)
+    # monsters are posed anew, and with that their vertex streams written
+    skinning = ("skinning",) if options.case in SKINNED_CASES else ()
+    return ("interactions", *skinning, "surfaces") if options.need_surfaces else ("interactions", *skinning)
 
 
 def check_decals(options: argparse.Namespace, name: str, rows: list[dict[str, str]]) -> list[str]:
@@ -491,6 +495,64 @@ def mode_perf(options: argparse.Namespace) -> tuple[dict, list[str]]:
     return {"front_end" if not options.whole_frame else "draw": summary}, failures
 
 
+PAIR_MARKS = 12
+
+
+def pair_lines(first: str, second: str, pairs: int) -> list[str]:
+    """Times a frame with each of two console lines, by turns.
+
+    The buffer runs up to each wait once a frame, before the frame draws. The
+    profile does not say which setting a frame had, so the pairs at both ends
+    skip the front end in the first setting's place, which cannot be missed.
+    """
+    mark = ["r_skipFrontEnd 1", "wait 1", "r_skipFrontEnd 0", "wait 1"] * PAIR_MARKS
+    turns = [line for _ in range(pairs) for line in (first, "wait 1", second, "wait 1")]
+    return [f"profileFrameWork {(pairs + 2 * PAIR_MARKS) * 2 + 8} diagnostics/frontend.csv", *mark, *turns, *mark]
+
+
+def pair_times(path: Path, pairs: int) -> tuple[list[float], list[float], str]:
+    """The microseconds of the frames of each line, and what is wrong with the profile."""
+    rows = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    if len(rows) < 4 * PAIR_MARKS:
+        return [], [], "no frame times"
+    column = rows[0].split(",").index("drawMs")
+    path.unlink()
+    times = [float(row.split(",")[column]) * 1000.0 for row in rows[1:]]
+    # The profile may start after the first mark, and a frame may be held up.
+    # Between the skipped frames and the quickest others, whatever those draw.
+    ordered = sorted(times)
+    limit = min(0.5 * percentile(times, 0.5), math.sqrt(max(ordered[PAIR_MARKS], 0.1) * ordered[3 * PAIR_MARKS]))
+    skipped = {i for i, time in enumerate(times) if time < limit}
+
+    def marked(start: int) -> set[int]:
+        places = (start + 2 * i for i in range(2 * PAIR_MARKS + pairs) if i < PAIR_MARKS or i >= PAIR_MARKS + pairs)
+        return {i for i in places if 0 <= i < len(times)}
+
+    start = min(range(-4, 9), key=lambda s: len(marked(s) ^ skipped))
+    if len(marked(start) ^ skipped) > 4:
+        return [], [], f"the marked frames are not where they belong: {sorted(skipped)[:40]}"
+    begin, end = start + 2 * PAIR_MARKS, start + 2 * (PAIR_MARKS + pairs)
+    return times[begin:end:2], times[begin + 1:end:2], ""
+
+
+def pair_report(rounds: list[tuple[list[float], list[float]]]) -> dict:
+    def middle_mean(values: list[float]) -> float:
+        middle = sorted(values)[len(values) // 10: -max(1, len(values) // 10)]
+        return round(sum(middle) / len(middle), 1)
+
+    def side(values: list[float]) -> dict:
+        return {"mean": round(sum(values) / len(values)), **{f"p{int(q * 100)}": round(percentile(values, q)) for q in (0.5, 0.95, 0.99)}}
+
+    differences = [[b - a for a, b in zip(*turn)] for turn in rounds]
+    every = [value for turn in differences for value in turn]
+    return {"pairs": len(every),
+            "first_us": side([value for turn in rounds for value in turn[0]]),
+            "second_us": side([value for turn in rounds for value in turn[1]]),
+            "difference_us": {"median": round(percentile(every, 0.5), 1), "trimmed_mean": middle_mean(every)},
+            # how far the answer moves from one run to the next
+            "round_medians_us": [round(percentile(turn, 0.5), 1) for turn in differences]}
+
+
 def mode_pair(options: argparse.Namespace) -> tuple[dict, list[str]]:
     first, _, second = options.pair.partition("|")
     if not second:
@@ -499,55 +561,22 @@ def mode_pair(options: argparse.Namespace) -> tuple[dict, list[str]]:
     script += [views[0]] if views[0] else []
     pairs = options.frames // 2
     settings: dict[str, object] = {"r_skipBackEnd": 0 if options.whole_frame else 1, "r_vkValidation": 0, "r_ignoreGLErrors": 1}
-    # The buffer runs up to each wait once a frame, before the frame draws. The
-    # profile does not say which setting a frame had, so the pairs at both ends
-    # skip the front end in the first setting's place, which cannot be missed.
-    marks = 12
-    mark = ["r_skipFrontEnd 1", "wait 1", "r_skipFrontEnd 0", "wait 1"] * marks
-    turns = [*mark, *[line for _ in range(pairs) for line in (first, "wait 1", second, "wait 1")], *mark]
-    differences: list[float] = []
-    sides: tuple[list[float], list[float]] = ([], [])
+    rounds = []
     failures: list[str] = []
     status = []
-
     for index in range(options.rounds):
         lines = [*script, "wait 60", f"benchmarkViewSweep 720 {options.sweep_msec}", "rendererFrontEndPrepStatus reset",
-                 f"profileFrameWork {(pairs + 2 * marks) * 2 + 8} diagnostics/frontend.csv", *turns, "wait 20", "rendererFrontEndPrepStatus"]
+                 *pair_lines(first, second, pairs), "wait 20", "rendererFrontEndPrepStatus"]
         game, text, more = run_client(options, options.binary, f"pair-{tag(options)}-{index + 1}", map_name, lines, settings)
         failures.extend(more)
         status.append(last_status(text))
-        path = game / "diagnostics/frontend.csv"
-        rows = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
-        if len(rows) < 4 * marks:
-            failures.append(f"round {index + 1}: no frame times")
-            continue
-        column = rows[0].split(",").index("drawMs")
-        path.unlink()
-        times = [float(row.split(",")[column]) * 1000.0 for row in rows[1:]]
-        # The profile may start after the first mark, and a frame may be held up.
-        limit = 0.5 * percentile(times, 0.5)
-        skipped = {i for i, time in enumerate(times) if time < limit}
-
-        def marked(start: int) -> set[int]:
-            places = (start + 2 * i for i in range(2 * marks + pairs) if i < marks or i >= marks + pairs)
-            return {i for i in places if 0 <= i < len(times)}
-
-        start = min(range(-4, 9), key=lambda s: len(marked(s) ^ skipped))
-        if len(marked(start) ^ skipped) > 4:
-            failures.append(f"round {index + 1}: the marked frames are not where they belong: {sorted(skipped)[:40]}")
-            continue
-        for i in range(start + 2 * marks, start + 2 * (marks + pairs), 2):
-            sides[0].append(times[i])
-            sides[1].append(times[i + 1])
-            differences.append(times[i + 1] - times[i])
-    if not differences:
-        return {"status": status}, failures
-    middle = sorted(differences)[len(differences) // 10: -max(1, len(differences) // 10)]
-    report = {"first": first, "second": second, "pairs": len(differences), "status": status,
-              "first_us": {f"p{int(q * 100)}": round(percentile(sides[0], q)) for q in (0.5, 0.95, 0.99)},
-              "second_us": {f"p{int(q * 100)}": round(percentile(sides[1], q)) for q in (0.5, 0.95, 0.99)},
-              "difference_us": {"median": round(percentile(differences, 0.5), 1), "trimmed_mean": round(sum(middle) / len(middle), 1)}}
-    return report, failures
+        *turn, problem = pair_times(game / "diagnostics/frontend.csv", pairs)
+        if problem:
+            failures.append(f"round {index + 1}: {problem}")
+        else:
+            rounds.append(tuple(turn))
+    report = {"first": first, "second": second, "status": status}
+    return {**report, **(pair_report(rounds) if rounds else {})}, failures
 
 
 MODES = {"perf": mode_perf, "pair": mode_pair, "toggle": mode_toggle, "jobs": mode_jobs, "soak": mode_soak, "horde": mode_horde}

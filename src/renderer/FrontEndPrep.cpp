@@ -24,12 +24,12 @@ version.
 #include <atomic>
 #include <chrono>
 
-idCVar r_parallelFrontEndStages( "r_parallelFrontEndStages", "2", CVAR_RENDERER | CVAR_INTEGER,
+idCVar r_parallelFrontEndStages( "r_parallelFrontEndStages", "3", CVAR_RENDERER | CVAR_INTEGER,
 	"front-end geometry prepared on foreground jobs while r_parallelFrontEnd is on: 1 = light interactions, 2 = material deforms and decals (bits add up)", 0, 3, idCmdSystem::ArgCompletion_Integer<0,3> );
 idCVar r_parallelFrontEndMinCost( "r_parallelFrontEndMinCost", "600", CVAR_RENDERER | CVAR_INTEGER,
 	"estimated microseconds of front-end geometry work below which one thread does it; 0 = always share it", 0, 100000 );
 idCVar r_parallelFrontEndVerify( "r_parallelFrontEndVerify", "0", CVAR_RENDERER | CVAR_BOOL,
-	"work out every shared light-interaction result again on the main thread and count differences (rendererFrontEndPrepStatus)" );
+	"work out every shared light-interaction result again on the main thread, and vertex streams where they can be read, and count differences (rendererFrontEndPrepStatus)" );
 
 idCVar r_stableViewOrder( "r_stableViewOrder", "0", CVAR_RENDERER | CVAR_BOOL,
 	"group a view's entities by model name instead of model address, so that two runs of a game draw in the same order" );
@@ -57,6 +57,9 @@ typedef struct {
 } frontEndPrepStats_t;
 
 static frontEndPrepStats_t frontEndPrepStats[FRONTEND_PREP_STAGE_COUNT];
+static struct {
+	int64		waves, items, undrawn, used, bytes, refused, verified, mismatched;
+} frontEndSkinningStats;
 static std::atomic<int64> frontEndPrepBusy[FRONTEND_PREP_STAGE_COUNT];
 static std::atomic<int64> frontEndPrepOnRenderThread[FRONTEND_PREP_STAGE_COUNT];	// batches
 
@@ -194,6 +197,53 @@ bool R_FrontEndWave_Run( const char *name, int numItems, int64 nanoseconds, jobF
 	return true;
 }
 
+typedef struct {
+	jobFrameFunction_t				func;
+	void *							data;
+	const openq4::parallelBatch_t *	batches;
+} frontEndCostWave_t;
+
+static void R_FrontEndWave_BatchJob( const idFrameJobContext &ctx ) {
+	const frontEndCostWave_t &wave = *static_cast<const frontEndCostWave_t *>( ctx.data );
+	for ( int i = ctx.rangeStart; i < ctx.rangeEnd; ++i ) {
+		idFrameJobContext batch = ctx;
+		batch.data = wave.data;
+		batch.rangeStart = wave.batches[i].first;
+		batch.rangeEnd = wave.batches[i].first + wave.batches[i].count;
+		wave.func( batch );
+	}
+}
+
+/*
+===============
+R_FrontEndWave_RunCosts
+===============
+*/
+bool R_FrontEndWave_RunCosts( const char *name, const int *costs, int numItems, jobFrameFunction_t func, void *data ) {
+	int64 total = 0;
+	for ( int i = 0; i < numItems; ++i ) {
+		total += costs[i];
+	}
+	if ( numItems < 2 || !R_FrontEndWave_WorthSharing( total ) ) {
+		return false;
+	}
+	openq4::parallelBatch_t batches[FRONTEND_PREP_MAX_BATCHES];
+	const int maxBatches = openq4::ParallelBatch_MaxForWorkers(
+		common->GetParallelWorkerCountForLane( JOB_LANE_FOREGROUND ), FRONTEND_PREP_MAX_BATCHES );
+	const int numBatches = openq4::ParallelBatch_Plan( numItems, [costs]( int i ) { return costs[i]; },
+		r_parallelFrontEndMinCost.GetInteger() > 0 ? FRONTEND_PREP_BATCH_NANOSECONDS : 1, maxBatches, batches );
+	if ( numBatches < 2 ) {
+		return false;
+	}
+	frontEndCostWave_t wave;
+	wave.func = func;
+	wave.data = data;
+	wave.batches = batches;
+	R_RenderThread_SyncFrontEnd( "frame memory" );
+	common->RunFrameParallelForNamed( numBatches, R_FrontEndWave_BatchJob, &wave, 1, JOB_LANE_FOREGROUND, name, JOB_TRACE_CAT_RENDER );
+	return true;
+}
+
 void R_FrontEndPrep_CountUsed( frontEndPrepStage_t stage, int used ) {
 	frontEndPrepStats[stage].used += used;
 }
@@ -204,6 +254,17 @@ void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same, uint64 
 	if ( !same ) {
 		frontEndPrepStats[stage].mismatched++;
 	}
+}
+
+void R_FrontEndPrep_CountSkinning( const frontEndSkinning_t &counts ) {
+	frontEndSkinningStats.waves += counts.waves;
+	frontEndSkinningStats.items += counts.items;
+	frontEndSkinningStats.undrawn += counts.undrawn;
+	frontEndSkinningStats.used += counts.used;
+	frontEndSkinningStats.bytes += counts.bytes;
+	frontEndSkinningStats.refused += counts.refused;
+	frontEndSkinningStats.verified += counts.verified;
+	frontEndSkinningStats.mismatched += counts.mismatched;
 }
 
 /*
@@ -225,8 +286,14 @@ void R_FrontEndPrepStatus_f( const idCmdArgs &args ) {
 			static_cast<long long>( stats.wall / 1000 ), static_cast<long long>( stats.serial / 1000 ),
 			static_cast<long long>( frontEndPrepOnRenderThread[i].load( std::memory_order_relaxed ) ) );
 	}
+	common->Printf( "frontEndPrep skinning: waves=%lld items=%lld undrawn=%lld used=%lld bytes=%lld refused=%lld verified=%lld mismatched=%lld\n",
+		static_cast<long long>( frontEndSkinningStats.waves ), static_cast<long long>( frontEndSkinningStats.items ),
+		static_cast<long long>( frontEndSkinningStats.undrawn ), static_cast<long long>( frontEndSkinningStats.used ),
+		static_cast<long long>( frontEndSkinningStats.bytes ), static_cast<long long>( frontEndSkinningStats.refused ),
+		static_cast<long long>( frontEndSkinningStats.verified ), static_cast<long long>( frontEndSkinningStats.mismatched ) );
 	if ( args.Argc() > 1 && idStr::Icmp( args.Argv( 1 ), "reset" ) == 0 ) {
 		memset( frontEndPrepStats, 0, sizeof( frontEndPrepStats ) );
+		memset( &frontEndSkinningStats, 0, sizeof( frontEndSkinningStats ) );
 		for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
 			frontEndPrepBusy[i].store( 0, std::memory_order_relaxed );
 			frontEndPrepOnRenderThread[i].store( 0, std::memory_order_relaxed );

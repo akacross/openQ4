@@ -1544,7 +1544,8 @@ static const int INTERACTION_WORK_MIN = 1000;
 // Deriving a surface's tangents gives it other face planes than deriving the
 // planes alone, equal but for rounding. The walk derives tangents when it first
 // draws the surface, so until then planes are settled only for a surface that
-// has its tangents, or gets them from the GPU.
+// has its tangents, or gets them from the GPU. A model skinned only for its
+// shadow is not drawn and never gets any.
 static bool R_FacePlanesSettled( const srfTriangles_t *tri ) {
 	return tri->tangentsCalculated || tri->gpuSkinningBindPoseVerts != NULL;
 }
@@ -1736,6 +1737,7 @@ static bool R_EnsureInteractionShadowCache( surfaceInteraction_t *sint, const id
 	// front/back cache. Classic shadow volumes with explicit projected verts own
 	// a private cache instead.
 	if ( !shadowTris->shadowVertexes ) {
+		R_DropExpiredShadowCache( sint->ambientTris );
 		shadowTris->shadowCache = sint->ambientTris->shadowCache;
 	}
 
@@ -1838,6 +1840,7 @@ idInteraction *idInteraction::AllocAndLink( idRenderEntityLocal *edef, idRenderL
 	interaction->shadowVolumesSuppressed = false;
 	interaction->numDeferredLightTris = 0;
 	interaction->preparedWave = 0;
+	interaction->viewTestedView = -1;
 
 	// link at the start of the entity's list
 	interaction->lightNext = ldef->firstInteraction;
@@ -1915,6 +1918,7 @@ idInteraction *idInteraction::AllocAndLinkEmpty( idRenderEntityLocal *edef, idRe
 	interaction->shadowVolumesSuppressed = false;
 	interaction->numDeferredLightTris = 0;
 	interaction->preparedWave = 0;
+	interaction->viewTestedView = -1;
 
 	// link directly at the end of the light's list
 	interaction->lightNext = NULL;
@@ -2239,6 +2243,20 @@ static bool R_SurfaceCastsTurboVolume( const srfTriangles_t *tri, const idMateri
 
 /*
 ===============
+R_LightCastsFreshVolumes
+
+Whether the walk is likely to build the stencil volumes of what moves for a
+light. While shadow maps are on it decides that late, light by light, and
+decides mostly as it did in the frames before.
+===============
+*/
+static bool R_LightCastsFreshVolumes( const idRenderLightLocal *light ) {
+	const int FRAMES_REMEMBERED = 2;
+	return !r_useShadowMap.GetBool() || tr.frameCount - light->castVolumesFrame <= FRAMES_REMEMBERED;
+}
+
+/*
+===============
 idInteraction::WantsPreparation
 
 Fills in what a worker is to do for this interaction; false for nothing.
@@ -2248,20 +2266,25 @@ bool idInteraction::WantsPreparation( const interactionPrepEntity_t &entity, int
 	const renderEntity_t &parms = entityDef->parms;
 	const bool hasShadows = HasShadows();
 
+	// the walk has its answer already, and needs no geometry for shadows that
+	// cannot be seen
+	const bool viewTested = viewTestedView == tr.viewCount;
+	if ( viewTested && ( viewTestCulled || viewTestScissor.IsEmpty() ) ) {
+		return false;
+	}
+
 	// mirrors the tests AddActiveInteraction starts with
-	const bool viewTest = hasShadows && !parms.hModel->IsStaticWorldModel()
+	const bool viewTest = hasShadows && !viewTested && !parms.hModel->IsStaticWorldModel()
 		&& r_useInteractionCulling.GetBool() && frustumState != idInteraction::FRUSTUM_INVALID;
 
 	const bool create = IsDeferred() || ( entity.model != NULL && entityDef->dynamicModelFrameCount != dynamicModelFrameCount );
 	bool volumes = false;
 	if ( create && hasShadows && entity.shadowLODPasses && r_shadows.GetBool() ) {
-		// Only volumes that are certain: whether a light draws shadow maps in
-		// this view is settled during the walk.
 		const bool neverMapped = parms.allowSurfaceInViewID != 0 || parms.weaponDepthHackInViewID != 0 || parms.modelDepthHack != 0.0f;
 		const bool regenerated = parms.hModel->IsDynamicModel() != DM_STATIC || lightDef->lightHasMoved;
 		const bool usesPrelight = R_LightHasRealPrelightModel( lightDef->parms ) && parms.hModel->IsStaticWorldModel()
 			&& r_useOptimizedShadows.GetBool() && !R_ShadowMapsNeedPerSurfaceStencilVolumes( lightDef );
-		volumes = !usesPrelight && ( !r_useShadowMap.GetBool() || neverMapped || !regenerated );
+		volumes = !usesPrelight && ( neverMapped || !regenerated || R_LightCastsFreshVolumes( lightDef ) );
 	}
 	const bool geometry = entity.model != NULL
 		&& ( create ? ( entity.surfacesVisible || volumes ) : ( entity.surfacesVisible && numDeferredLightTris > 0 ) );
@@ -2321,7 +2344,8 @@ static void R_PrepareInteractionSurface( const idRenderEntityLocal *ent, const i
 		return;
 	}
 	// A worker cannot allocate face planes; the walk derives missing ones.
-	const bool haveFacePlanes = tri->facePlanes != NULL && tri->facePlanesCalculated && R_FacePlanesSettled( tri );
+	const bool haveFacePlanes = tri->facePlanes != NULL && tri->facePlanesCalculated
+		&& ( ent->dynamicModelShadowOnly || R_FacePlanesSettled( tri ) );
 	wantLight = wantLight && ( haveFacePlanes || R_LightIncludesBackFaces( ent, light, shader ) );
 	wantVolume = wantVolume && haveFacePlanes;
 	if ( !wantLight && !wantVolume ) {
@@ -2466,12 +2490,54 @@ void idInteraction::Prepare( const interactionPrepEntity_t &entity, interactionS
 
 /*
 ===============
-R_EntityHasViewInteractions
+R_EntityInteractionNeeds
 ===============
 */
-bool R_EntityHasViewInteractions( const idRenderEntityLocal *def ) {
-	for ( const idInteraction *inter = def->firstInteraction; inter != NULL && inter->numSurfaces != 0; inter = inter->entityNext ) {
+void R_EntityInteractionNeeds( const idRenderEntityLocal *def, bool &lit, bool &volumes ) {
+	lit = false;
+	volumes = false;
+	for ( const idInteraction *inter = def->firstInteraction; inter != NULL && inter->numSurfaces != 0 && !volumes; inter = inter->entityNext ) {
 		if ( inter->lightDef->viewCount == tr.viewCount ) {
+			lit = true;
+			volumes = r_shadows.GetBool() && inter->HasShadows() && R_LightCastsFreshVolumes( inter->lightDef );
+		}
+	}
+}
+
+/*
+===============
+idInteraction::WantsUndrawnModel
+
+Mirrors the way AddActiveInteraction takes to R_EntityDefDynamicModel.
+===============
+*/
+bool idInteraction::WantsUndrawnModel( void ) {
+	if ( ( lightDef->lightShader != NULL && lightDef->lightShader->HasSpecularProbe() )
+			|| !HasShadows() || entityDef->parms.hModel->IsStaticWorldModel() ) {
+		return false;
+	}
+	if ( viewTestedView != tr.viewCount ) {
+		const bool culled = CullInteractionByViewFrustum( tr.viewDef->viewFrustum );
+		if ( !culled ) {
+			viewTestScissor = CalcInteractionScissorRectangle( tr.viewDef->viewFrustum );
+		}
+		viewTestCulled = culled;
+		viewTestedView = tr.viewCount;
+	}
+	// A light that renders shadow maps can also want casters the view does not
+	// see; those are left to the walk.
+	return !viewTestCulled && !viewTestScissor.IsEmpty()
+		&& ( !R_ShadowMapConservativeCastersEnabled() || R_ShadowMapEntityTouchesConnectedArea( entityDef ) );
+}
+
+/*
+===============
+R_EntityWantsUndrawnModel
+===============
+*/
+bool R_EntityWantsUndrawnModel( const idRenderEntityLocal *def ) {
+	for ( idInteraction *inter = def->firstInteraction; inter != NULL && inter->numSurfaces != 0; inter = inter->entityNext ) {
+		if ( inter->lightDef->viewCount == tr.viewCount && inter->WantsUndrawnModel() ) {
 			return true;
 		}
 	}
@@ -2480,17 +2546,29 @@ bool R_EntityHasViewInteractions( const idRenderEntityLocal *def ) {
 
 /*
 ===============
+R_ViewEntityOnlyCastsShadows
+
+Whether the walk will ask for the entity's animated model for its shadow alone.
+===============
+*/
+bool R_ViewEntityOnlyCastsShadows( const viewEntity_t *vEntity ) {
+	return vEntity->scissorRect.IsEmpty() && !vEntity->occluded && !vEntity->entityDef->parms.forceUpdate
+		&& !R_RayTracing_IsActiveInFrontEnd();
+}
+
+/*
+===============
 R_SurfaceWantsInteractionFacePlanes
 ===============
 */
-bool R_SurfaceWantsInteractionFacePlanes( const idRenderEntityLocal *def, const idMaterial *shader ) {
+bool R_SurfaceWantsInteractionFacePlanes( const idRenderEntityLocal *def, const idMaterial *shader, bool drawn, bool volumes ) {
 	if ( shader == NULL || def->parms.noShadow ) {
 		return false;
 	}
-	if ( !r_useShadowMap.GetBool() && r_shadows.GetBool() && shader->SurfaceCastsShadow() ) {
+	if ( volumes && shader->SurfaceCastsShadow() ) {
 		return true;
 	}
-	return !def->parms.noSelfShadow && !r_lightAllBackFaces.GetBool() && !shader->ReceivesLightingOnBackSides()
+	return drawn && !def->parms.noSelfShadow && !r_lightAllBackFaces.GetBool() && !shader->ReceivesLightingOnBackSides()
 		&& ( shader->ReceivesLighting() || shader->ReceivesFog() );
 }
 
@@ -2501,15 +2579,15 @@ R_KnownInteractionModel
 The model the walk will light for an entity, if that is settled already.
 ===============
 */
-static const idRenderModel *R_KnownInteractionModel( const idRenderEntityLocal *def ) {
+static const idRenderModel *R_KnownInteractionModel( const idRenderEntityLocal *def, const bool drawn ) {
 	const dynamicModel_t kind = def->parms.hModel->IsDynamicModel();
 	if ( kind == DM_STATIC ) {
 		return def->parms.hModel;
 	}
-	if ( def->dynamicModel == NULL || def->dynamicModelShadowOnly ) {
+	const bool instantiatedThisFrame = def->dynamicModelFrameCount == tr.frameCount;
+	if ( def->dynamicModel == NULL || ( def->dynamicModelShadowOnly && ( drawn || !instantiatedThisFrame ) ) ) {
 		return NULL;
 	}
-	const bool instantiatedThisFrame = def->dynamicModelFrameCount == tr.frameCount;
 	return ( instantiatedThisFrame || ( kind == DM_CACHED && def->parms.callback == NULL ) ) ? def->dynamicModel : NULL;
 }
 
@@ -2545,8 +2623,8 @@ void R_PrepareEntityInteractions( const viewEntity_t *vEntity, int workerSlot ) 
 		}
 		if ( entity.vEntity == NULL ) {
 			entity.vEntity = vEntity;
-			entity.model = R_KnownInteractionModel( def );
 			entity.surfacesVisible = !vEntity->scissorRect.IsEmpty();
+			entity.model = R_KnownInteractionModel( def, entity.surfacesVisible );
 			entity.shadowLODPasses = R_InteractionShadowLODPasses( def );
 		}
 		inter->Prepare( entity, r_workerInteractionScratch[workerSlot] );
@@ -2633,6 +2711,10 @@ idScreenRect idInteraction::CalcInteractionScissorRectangle( const idFrustum &vi
 	idScreenRect	portalRect;
 	idScreenRect	scissorRect;
 
+	if ( viewTestedView == tr.viewCount && !viewTestCulled ) {
+		return viewTestScissor;
+	}
+
 	if ( r_useInteractionScissors.GetInteger() == 0 ) {
 		return lightDef->viewLight->scissorRect;
 	}
@@ -2717,6 +2799,11 @@ idInteraction::CullInteractionByViewFrustum
 ===================
 */
 bool idInteraction::CullInteractionByViewFrustum( const idFrustum &viewFrustum ) {
+
+	if ( viewTestedView == tr.viewCount ) {
+		r_interactionWork += INTERACTION_WORK_VIEW_TEST;
+		return viewTestCulled;
+	}
 
 	if ( !r_useInteractionCulling.GetBool() ) {
 		return false;
@@ -3037,6 +3124,9 @@ void idInteraction::CreateInteraction( const idRenderModel *model ) {
 				sint->shadowTris = R_CreateShadowVolume( entityDef, tri, lightDef, shadowGen, sint->cullInfo );
 				R_SetPreparedTurboShadow( NULL );
 				sint->shadowVolumeBuiltEmpty = ( sint->shadowTris == NULL );
+				if ( volumeIsRegenerated ) {
+					lightDef->castVolumesFrame = tr.frameCount;
+				}
 				if ( sint->shadowTris ) {
 					if ( shader->Coverage() != MC_OPAQUE || ( !r_skipSuppress.GetBool() && entityDef->parms.suppressSurfaceInViewID ) ) {
 						// if any surface is a shadow-casting perforated or translucent surface, or the
@@ -3282,7 +3372,7 @@ void idInteraction::AddActiveInteraction( void ) {
 		bool previous;
 		explicit shadowOnlyDynamicModelScope_t( bool enable ) : previous( R_PushShadowOnlyDynamicModel( enable ) ) {}
 		~shadowOnlyDynamicModelScope_t() { R_PopShadowOnlyDynamicModel( previous ); }
-	} shadowOnlyScope( vEntity->scissorRect.IsEmpty() && !vEntity->occluded && !entityDef->parms.forceUpdate && !R_RayTracing_IsActiveInFrontEnd() );
+	} shadowOnlyScope( R_ViewEntityOnlyCastsShadows( vEntity ) );
 	idRenderModel *model = R_EntityDefDynamicModel( entityDef );
 	if ( model == NULL || model->NumSurfaces() <= 0 ) {
 		return;

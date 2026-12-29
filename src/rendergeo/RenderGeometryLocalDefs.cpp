@@ -50,6 +50,7 @@ idRenderEntityLocal::idRenderEntityLocal() {
 	dynamicModelJointsHash	= 0;
 	dynamicModelJointsHashValid = false;
 	dynamicModelShadowOnly	= false;
+	callbackAheadView		= -1;
 	dynamicModelHasTempCache = false;
 	referenceBounds			= bounds_zero;
 	viewCount				= 0;
@@ -104,6 +105,7 @@ idRenderLightLocal::idRenderLightLocal() {
 	memset( frustum, 0, sizeof( frustum ) );
 	memset( frustumWindings, 0, sizeof( frustumWindings ) );
 
+	castVolumesFrame		= -1000;
 	lightHasMoved			= false;
 	lastMovedFrameNum = 0;
 	shadowMapStencilFallbackSticky = false;

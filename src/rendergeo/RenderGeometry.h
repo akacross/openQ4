@@ -164,6 +164,7 @@ public:
 
 	int						lastMovedFrameNum;		// the frame its shape last changed (origin, axes, radius,
 													// projection): lastModifiedFrameNum also follows colour
+	int						castVolumesFrame;		// the last frame that built a stencil volume of something that moves for it
 	bool					lightHasMoved;			// the light has changed its position since it was
 													// first added, so the prelight model is not valid
 
@@ -270,6 +271,7 @@ public:
 	unsigned long long		dynamicModelJointsHash;
 	bool					dynamicModelJointsHashValid;
 	bool					dynamicModelShadowOnly;		// dynamicModel was instantiated without tangents/non-shadow overlays for an off-screen caster
+	int						callbackAheadView;		// view that has made the next call of parms.callback already, -1 = none
 	bool					dynamicModelHasTempCache;	// surfaces on dynamicModel may hold frame-temp ambientCache blocks from dynamicModelFrameCount
 
 	idBounds				referenceBounds;		// the local bounds used to place entityRefs, either from parms or a model
