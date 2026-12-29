@@ -21,11 +21,38 @@ small effects) and how the result is checked.
   cache order and every performance counter are the same with and without
   workers.
 - A wave runs only when its estimated cost is worth waking workers. Work below
-  that stays on the main thread, through the same code.
+  that stays on the main thread, through the same code, and what a wave would
+  need gathered for it is not gathered either.
+
+## What a wave is worth
+
+On the measured machine (a Core i7-13700H) a wave costs its caller about 45
+microseconds before it does anything, and the work itself takes the workers two
+to four times as long as the main thread: they are often efficiency cores, and
+the vertices they read were last touched by the main thread. What they write has
+to come back the same way, because the walk uploads or links it. A wave of 100
+microseconds of work therefore gains nothing, and one of 400 can gain 200.
+
+`R_FrontEndWave_Run` and `R_FrontEndPrep_Run` hold every wave of the front end
+to `r_parallelFrontEndMinCost`, by estimates in nanoseconds that were measured on
+the stock maps. The waves of a whole view (portal culling, the scissors of its
+entities, the preparation of its lights) are far below the limit there: culling
+all of a large view to its portals takes 10 to 35 microseconds. Skinning is
+above it in a fight with dozens of monsters.
+
+Portal culling decides before it collects its pairs, by what the views before
+needed, because collecting them costs more than culling a small view.
 
 ## Light interactions
 
-A wave over the view's entities runs before the walk. The worker that has an
+This stage is off by default (`r_parallelFrontEndStages 2`). Its results are
+exact and every part of it is tested, but it does not pay on any measured scene:
+in an arena with 64 monsters the triangle selection of all interactions is 0.17
+of the 3 milliseconds that the walk takes, and reading prepared results from
+another core costs the walk most of that again. The walk spends its time
+creating surfaces and filling the vertex cache, which stay on the main thread.
+
+With the stage on, a wave over the view's entities runs before the walk. The worker that has an
 entity goes over the interactions the walk will visit and computes what each of
 them will need (`R_PrepareEntityInteractions`): the view test and scissor of its
 shadow frustum, the light triangles of its surfaces, and the stencil volumes of
@@ -95,8 +122,8 @@ on the costs, never on timing.
 | Name | Default | Meaning |
 | --- | --- | --- |
 | `r_parallelFrontEnd` | 1 | every parallel stage of the front end |
-| `r_parallelFrontEndStages` | 3 | 1 = light interactions, 2 = deforms and decals |
-| `r_parallelFrontEndMinCost` | 120 | estimated microseconds of a wave below which the main thread runs it alone; 0 = always share |
+| `r_parallelFrontEndStages` | 2 | 1 = light interactions, 2 = deforms and decals (the numbers add up) |
+| `r_parallelFrontEndMinCost` | 200 | estimated microseconds of a wave below which the main thread runs it alone; 0 = always share |
 | `r_parallelFrontEndVerify` | 0 | the main thread computes every used light-interaction result again and compares |
 | `bse_parallelMinCost` | 120 | the same limit for effect geometry |
 | `r_showFrontEndDigest` | 0 | prints hashes of each view's draw lists and counters; 2 = also one line for every surface |
