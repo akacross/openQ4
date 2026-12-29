@@ -194,6 +194,22 @@ covers both collision and tactical navigation generation.
   - Pixel parity (frozen `g_stopTime 1` camera, `r_vkParallelRecord 1 + r_vkAsyncCompute 1` vs `0 + 0` rollback): `100.0%` bit-exact (`max_delta=0`, `MAE=0.0`, `PSNR=INF`) on real MSAA 4× + HDR + decals + volumetrics, real stencil (`r_useShadowMap 0`), `airdefense1` SSAO, and `hub2` (`minDraws=384`); `max_delta=1` (`109.54 dB`, `2` pixels) on `hub2` 55-point-light atrium (`minDraws=24`); `max_delta=1` (`78.93–103.38 dB`, `0` pixels `>2`) across all 7 raw `r_ssaoDebug 1` modes; and control-equivalent parity (`81.17 dB` vs `83.21 dB` control; `70.86 dB` vs `70.94 dB` control) on `airdefense1` Hybrid RT.
   - Frame-time benchmarks (`performance_suite.py`, RTX 4060 1920×1080 Ultra, paired toggle ladder at the final `r_vkParallelRecordMinDraws=384` default): consistent wins on `combat_airdefense1` (`-0.14` / `-0.15 ms`, `+2.7%` in both rounds; `188` vs `181` FPS, `base2` `1%` low `108` vs `90`, worst `16.8` vs `20.9 ms`) and `indoor_hub2` (`-0.06` / `-0.04 ms`, `+0.9–1.4%` in both rounds; `226` vs `221` FPS), with `outdoor_airdefense1` at parity within laptop thermal and scripted-wave variance (`+2.0%` R1, `p50` `3.70–3.76` vs `3.65 ms`).
 
+## Parallel renderer front end with measured limits (REN-31), 29 December 2026
+
+- **Small effects no longer wake worker threads that cost more than they save.**
+  The parallel front end (`r_parallelFrontEnd`, default `1`) starts only where a
+  scene has enough work: 600 µs by estimate (`r_parallelFrontEndMinCost`), 300 µs
+  for effects (`bse_parallelMinCost`). Players need to do nothing.
+- Light interactions, deforms, decals and small effects can now be prepared on
+  worker threads too. The picture is the same with and without them on OpenGL and
+  Vulkan. The light-interaction stage is off by default, because it was slower or
+  equal wherever it was measured.
+- With the Vulkan render thread in mode 2, front-end work that this thread picked
+  up could use memory of the wrong frame. That is fixed.
+- Stock scenes run at the speed of the serial front end. The gains on `airdefense1`
+  in the section below came from single runs, and paired timing does not confirm
+  them. How it works: [parallel front end](parallel-front-end.md).
+
 ## Phase 1 parallel renderer front-end, SIMD/jobified animation & BSE emission, and Vulkan render-thread hardening (REN-31, CORE-15, REN-07), 26 December 2026
 
 - **Lock-free per-worker `R_FrameAlloc` & parallel renderer front-end (`REN-31`, `r_parallelFrontEnd` default `1`):**
