@@ -227,7 +227,7 @@ def main():
             if (result.returncode == 0) != expected:
                 raise AssertionError(f"{name}: unexpected exit {result.returncode}: {result.stderr.decode(errors='replace')}")
     check_off_view_poses()
-    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, inline-capture receipts, teardown/reinit off-view poses and negative controls passed")
+    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, inline-capture receipts, teardown/reinit, off-view poses and negative controls passed")
 
 
 if __name__ == "__main__":

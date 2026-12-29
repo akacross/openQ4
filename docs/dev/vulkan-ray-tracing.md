@@ -334,7 +334,8 @@ Every active light in the ray-tracing scene set is uploaded to `rtLightRecord_t`
   reuses the last pose of a monster, whose vertex stream usually lay in the
   frame's temporary memory. That memory holds other vertices a frame or two later,
   and a stream that had overflowed into a freed block could end the game with
-  `idVertexCache Touch: freed pointer`. In the 64-monster crowd on `airdefense1`,
+  `idVertexCache Touch: freed pointer` (found by reading, not seen in a run). In the
+  64-monster crowd on `airdefense1`,
   up to 210 of 261 off-screen surfaces a frame were read from expired memory, and
   two equal runs differed in 144,000 of 518,400 pixels. The scene set now drops an
   expired stream, and the backend reads the pose from `tri->verts`: no expired
