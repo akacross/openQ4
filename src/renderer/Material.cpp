@@ -3849,7 +3849,7 @@ void idMaterial::ParseLightProfileBlock( idLexer &src ) {
 		if ( !token.Icmp( "ies" ) ) {
 			field = SEEN_IES;
 			idToken file;
-			if ( !src.ReadToken( &file ) || file == "}" || file.type == TT_NUMBER ) {
+			if ( !src.ReadToken( &file ) || file == "}" || file == "{" || file.type == TT_NUMBER ) {
 				src.UnreadToken( &file );
 				problem = "ies expects a file name";
 				break;
@@ -6217,6 +6217,8 @@ bool R_LightProfileMaterialParserSelfTest( void ) {
 		{ "{ intensity 1 }", false },
 		{ "{ ies }", false },
 		{ "{ ies 12 }", false },
+		{ "{ ies { \"a.ies\" } }", false },
+		{ "{ ies \"a.ies\" intensity { 1 } }", false },
 		{ "{ ies \"lights/ies/a.tga\" }", false },
 		{ "{ ies \"../a.ies\" }", false },
 		{ "{ ies \"/etc/a.ies\" }", false },

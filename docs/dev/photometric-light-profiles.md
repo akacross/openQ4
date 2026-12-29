@@ -123,6 +123,9 @@ only ray tracing needs are resolved in `RayTracingScene.cpp`.
 | OpenGL surfaces with an authored light program or packed GPU-posed MD5R geometry | Yes | Keep the authored image |
 | OpenGL ES, and Apple's OpenGL 2.1 | Declined by name; the light keeps its own image | Same |
 
+Raster smoke, the emissive fill lights and the other approximations that take only a
+light's colour and reach ignore its image, whether that comes from a profile or not.
+
 The OpenGL modern executor looks a point light's profile up in programs of its own.
 They are built behind the loading screen of a level with such a light, or for the
 first frame that shows one that a script adds later. A driver may take most of a
@@ -140,10 +143,15 @@ profile goes to the accumulator beside it.
   file is read again at each level load, so nothing read earlier outlives a lock.
 - Images are keyed on the hash of the file's contents, the options and the light's
   shape. Its position, orientation and colour are not part of the key, so lights of
-  one kind share one image. A moving light bakes nothing.
-- 64 images (16 MiB of video memory at most), 256 files, two million candela values.
-  Past a limit a light keeps its own image and one warning is printed. An image is
-  reused only when no frame still in flight can draw it.
+  one kind share one image. A moving light bakes nothing. A light whose radius or
+  projection a script changes every frame does bake an image every frame it is seen.
+- 64 images (16 MiB of video memory at most) and 256 files. Past either limit a light
+  keeps its own image and one warning is printed. A level may hold more kinds of light
+  than there are images: one not seen for four frames, which no frame still in flight
+  can draw, is given to a light that comes into view.
+- The candela tables of all files together stay within 2 Mi values (16 MiB). A table
+  dropped for that is read again when another shape of light needs it.
+  `listLightProfiles` prints how much of each limit is in use.
 - `r_lightProfiles 0` draws every light with its own image, live. The default is 1,
   as for `r_pbrMaterials`: only content that asks for a profile is affected.
 
@@ -154,8 +162,9 @@ profile goes to the accumulator beside it.
 | `openq4-light-profile-core` | Parser, folding, bakers, lookup and 20,000 mutated files; also under Clang ASan and UBSan |
 | `light_profile_reference.py --native <test>` | Baked images against an independent Python implementation, for each symmetry |
 | `light_profile_contract.py` | Lookup copies, light flags, the one reader and the cache limits |
+| `renderer_light_profiles.py --mode <mode>-reuse` | 70 kinds of light and ten large files in one level: images given to other lights and made again, the same pictures after that, and the table limit |
 | `rendererLightProfileSelfTest` | The material keyword, in the running engine |
-| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, clustered, ray traced, PBR, mirror, haze, side by side stereo, restarts, reloads, map changes, restricted files, a client of a real pure server and the editor's wireframe |
+| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, clustered, ray traced, PBR, mirror, turned lamps, a wall that belongs to a turned entity, haze, side by side stereo, restarts, reloads, map changes, restricted files, a client of a real pure server and the editor's wireframe |
 | `renderer_light_profiles.py --stock` | Stock maps against a runtime built without the feature: every picture, in each lighting path and after switching the feature off live, must be one the older runtime draws, bit for bit |
 
 The rooms leave two things out. A physically based wall is held to the correlation

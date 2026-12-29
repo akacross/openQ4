@@ -113,6 +113,11 @@ def main() -> None:
     for limit in ("LIGHT_PROFILE_SLOTS", "LIGHT_PROFILE_FILES", "LIGHT_PROFILE_TABLE_VALUES"):
         if not re.search(rf"{limit}\s*=\s*[\d *]+;", loader):
             raise AssertionError(f"LightProfiles.cpp: {limit} bounds the cache")
+    # A file is read for its name even when no new image comes of it, so the
+    # limit holds only if it is applied where a table arrives.
+    reads = re.findall(r"\n\t+R_LightProfiles_ReadFile\( [^;]+;((?:[^\n]*\n){3})", loader)
+    if len(reads) != 2 or not all("R_LightProfiles_DropTables(" in after for after in reads):
+        raise AssertionError("LightProfiles.cpp: a candela table is read without applying the memory limit")
     print("light_profile_contract: ok")
 
 

@@ -47,6 +47,9 @@ MATERIALS = "materials/openq4_light_profile_lab.mtr"
 LIGHTS = "lights/openq4/light_profile_lab"
 IES = "lights/openq4/ies"
 PACK = "light-profile-lab.pk4"
+# A second map, with more different lights than there are image slots.
+CROWD = "maps/tools/openq4_light_profile_crowd"
+SLOTS, TABLE_VALUES = 64, 2 * 1024 * 1024
 WIDTH, HEIGHT = 1280, 800
 FOCAL = HEIGHT * 2.0 / 3.0  # g_fov 90 across a 4:3 screen
 
@@ -70,6 +73,8 @@ class Lamp:
     right: tuple = (200, 0, 0)
     up: tuple = (0, 0, 200)
     color: float = 0.9
+    # The light's own X, Y and Z axes in the room.
+    axes: tuple = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
 
 
 @dataclass(frozen=True)
@@ -79,10 +84,20 @@ class Room:
     block: tuple = ((60, 440, 100), (84, 456, 130))  # the shadow caster
     surface: str = "white"
     mirror: bool = False
+    turned: bool = False  # the far wall is an entity's model, turned half around
 
 
 POINT = (0, 416, 192)
 SPOT = (0, 312, 192)
+
+
+def axes(pitch: float, yaw: float, roll: float) -> tuple:
+    """X, Y and Z turned by roll about X, then pitch about Y, then yaw about Z."""
+    (sp, cp), (sy, cy), (sr, cr) = ((math.sin(math.radians(a)), math.cos(math.radians(a))) for a in (pitch, yaw, roll))
+    return ((cy * cp, sy * cp, -sp), (cy * sp * sr - sy * cr, sy * sp * sr + cy * cr, cp * sr),
+            (cy * sp * cr + sy * sr, sy * sp * cr - cy * sr, cp * cr))
+
+
 ROOMS = (
     Room("point-symmetric", (Lamp("point", "symmetric", POINT, "symmetric"),)),
     Room("point-quadrant", (Lamp("point", "quadrant", POINT, "quadrant", radii=(250, 180, 220)),)),
@@ -101,12 +116,28 @@ ROOMS = (
     Room("pbr-point", (Lamp("point", "bilateral", POINT, "bilateral"),), surface="pbr"),
     Room("pbr-spot", (Lamp("spot", "asymmetric", SPOT, "asymmetric"),), surface="pbr"),
     Room("mirror", (Lamp("point", "asymmetric", POINT, "asymmetric"),), mirror=True),
+    # Lamps that are turned themselves, and a wall whose own axes are not the world's.
+    Room("point-tilted", (Lamp("point", "quadrant", POINT, "quadrant", radii=(250, 180, 220), axes=axes(35, 50, 20)),)),
+    Room("spot-tilted", (Lamp("spot", "asymmetric", SPOT, "asymmetric", axes=axes(20, 25, 65)),)),
+    Room("point-turned-wall", (Lamp("point", "asymmetric_turned", POINT, "asymmetric", rotate=70.0),), turned=True),
+    Room("spot-turned-wall", (Lamp("spot", "asymmetric_turned", SPOT, "asymmetric", rotate=70.0,
+                                   target=(78, 299, -52), right=(260, 0, 0), up=(0, 0, 260)),), turned=True),
     # Profiles that cannot be used: the light keeps the image its material names.
     Room("missing", (Lamp("point", "missing", POINT),)),
     Room("broken", (Lamp("spot", "broken", SPOT),)),
+    Room("unsound", (Lamp("point", "unsound", POINT),)),
 )
 ROOM = {room.name: (index, room) for index, room in enumerate(ROOMS)}
-FALLBACK_ROOMS = ("missing", "broken")
+FALLBACK_ROOMS = ("missing", "broken", "unsound")
+# Two kinds of light, each at its own angle. After as many as there are slots the
+# kinds change places, so a slot is given to the other kind.
+CROWD_ROOMS = tuple(
+    Room(f"crowd-{i}", (Lamp(kind, f"crowd{i}", POINT if kind == "point" else SPOT, "asymmetric", rotate=4.0 * i),))
+    for i, kind in ((i, ("point", "spot")[(i + i // SLOTS) % 2]) for i in range(SLOTS + 6)))
+# Large files of the same contents: all of them share one image, so that nothing
+# but the limit itself makes room for their tables.
+LARGE_FILES, LARGE_ROWS, LARGE_COLUMNS = 10, 361, 721
+LARGE_ROOM = Room("large", tuple(Lamp("point", f"large{i}", POINT, f"large{i}", color=0.05) for i in range(LARGE_FILES)))
 
 GL = {**runner.GL_NATIVE_OVERRIDES, "r_renderApi": "gl"}
 VK = {**runner.GL_NATIVE_OVERRIDES, "r_renderApi": "vulkan", "r_vkValidation": "1"}
@@ -137,6 +168,8 @@ class Mode:
     # The walls' specular image. With another one than _black they leave the
     # plain diffuse class, which the modern OpenGL path draws by itself.
     specular: str = "_black"
+    # Whether two pictures of one still room are the same bytes.
+    repeats: bool = True
 
 
 NAMES = tuple(ROOM)
@@ -194,6 +227,7 @@ DIAGNOSTIC = re.compile(r"(WARNING:|ERROR:|VUID-|GL_INVALID|Unknown command|shad
 EXPECTED_WARNINGS = (
     f"light profile '{IES}/missing.ies' was not found",
     f"light profile '{IES}/broken.ies'",
+    f"openQ4LightProfile in material '{LIGHTS}/unsound': ies expects a file name",
 )
 
 
@@ -211,6 +245,9 @@ def light_material(lamp: Lamp) -> str:
         if lamp.candela:
             lines += [f"candela {lamp.candela:g}"]
         lines += ["}"]
+    elif lamp.material == "unsound":
+        # A mistake that brings braces of its own.
+        lines += [f'openQ4LightProfile {{ ies {{ "{IES}/quadrant.ies" }} }}']
     # The image a light without a usable profile shows: white with a black rim,
     # as every stock light image has, since nothing else ends a light there.
     lines += [f"lightFalloffImage {'_white' if lamp.profile else LIGHTS + '/plain'}", "{", "forceHighQuality",
@@ -221,16 +258,27 @@ def light_material(lamp: Lamp) -> str:
 def room_text(index: int, room: Room) -> str:
     cx = index * SPACING
     x0, x1, wall = cx - HALF, cx + HALF, 20
+    # The world closes the room behind a wall that belongs to an entity.
+    far = DEEP + (wall if room.turned else 0)
     surface = f"{PREFIX}/{room.surface}"
-    boxes = [((x0 - wall, -wall, -wall), (x1 + wall, DEEP + wall, 0), surface),
-             ((x0 - wall, -wall, TALL), (x1 + wall, DEEP + wall, TALL + wall), surface),
-             ((x0 - wall, -wall, 0), (x0, DEEP + wall, TALL), surface),
-             ((x1, -wall, 0), (x1 + wall, DEEP + wall, TALL), f"{PREFIX}/mirror" if room.mirror else surface),
+    boxes = [((x0 - wall, -wall, -wall), (x1 + wall, far + wall, 0), surface),
+             ((x0 - wall, -wall, TALL), (x1 + wall, far + wall, TALL + wall), surface),
+             ((x0 - wall, -wall, 0), (x0, far + wall, TALL), surface),
+             ((x1, -wall, 0), (x1 + wall, far + wall, TALL), f"{PREFIX}/mirror" if room.mirror else surface),
              ((x0, -wall, 0), (x1, 0, TALL), surface),
-             ((x0, DEEP, 0), (x1, DEEP + wall, TALL), surface)]
+             ((x0, far, 0), (x1, far + wall, TALL), surface)]
     lo, hi = room.block
     boxes += [((cx + lo[0], lo[1], lo[2]), (cx + hi[0], hi[1], hi[2]), surface)]
     return "".join(pbr_lab.brush(*box) for box in boxes)
+
+
+def turned_wall(index: int, room: Room) -> str:
+    """The far wall about its own middle, so that half a turn leaves it where it was."""
+    size = (HALF, 10, TALL // 2)
+    slab = pbr_lab.brush(tuple(-v for v in size), size, f"{PREFIX}/{room.surface}")
+    keys = {"classname": "func_static", "name": f"wall_{index}", "model": f"wall_{index}",
+            "origin": f"{index * SPACING} {DEEP + 10} {TALL // 2}", "rotation": "-1 0 0 0 -1 0 0 0 1"}
+    return pbr_lab.entity(**keys).rstrip("}\n") + "\n" + slab + "}\n"
 
 
 def lamp_entity(index: int, number: int, lamp: Lamp) -> str:
@@ -239,6 +287,8 @@ def lamp_entity(index: int, number: int, lamp: Lamp) -> str:
     keys = {"classname": "light", "name": f"lamp_{index}_{number}",
             "origin": text((lamp.origin[0] + index * SPACING, *lamp.origin[1:])),
             "texture": f"{LIGHTS}/{lamp.material}", "_color": text((lamp.color,) * 3)}
+    if lamp.axes != Lamp.axes:
+        keys["rotation"] = " ".join(f"{x:.9g}" for row in lamp.axes for x in row)
     if lamp.kind == "point":
         keys["light_radius"] = text(lamp.radii)
     else:
@@ -246,18 +296,42 @@ def lamp_entity(index: int, number: int, lamp: Lamp) -> str:
     return pbr_lab.entity(**keys)
 
 
+def level_text(rooms) -> bytes:
+    level = 'Version 3\n{\n"classname" "worldspawn"\n'
+    level += "".join(room_text(i, room) for i, room in enumerate(rooms)) + "}\n"
+    level += pbr_lab.entity(classname="info_player_start", name="start", origin="0 64 8", angle="90")
+    level += pbr_lab.entity(classname="info_player_deathmatch", name="start_mp", origin="0 128 8", angle="90")
+    for i, room in enumerate(rooms):
+        level += "".join(lamp_entity(i, n, lamp) for n, lamp in enumerate(room.lamps))
+        level += turned_wall(i, room) if room.turned else ""
+    return level.encode()
+
+
+def large_profile() -> bytes:
+    """Near the limit for one table: every half degree of a full turn."""
+    lines = ["IESNA:LM-63-2002", "[TEST] synthetic", "TILT=NONE",
+             f"1 1000 1 {LARGE_ROWS} {LARGE_COLUMNS} 1 1 0 0 0", "1 1 100",
+             " ".join(f"{i / 2:g}" for i in range(LARGE_ROWS)), " ".join(f"{i / 2:g}" for i in range(LARGE_COLUMNS))]
+    for column in range(LARGE_COLUMNS):
+        turn = 600 + 300 * math.cos(math.radians(column / 2.0))
+        lines.append(" ".join(f"{turn * (1.0 - row / LARGE_ROWS):.0f}" for row in range(LARGE_ROWS)))
+    return ("\n".join(lines) + "\n").encode()
+
+
 def content() -> dict[str, bytes]:
     data = {f"{IES}/{path.name}": path.read_bytes() for path in sorted(reference.PROFILES.glob("*.ies"))}
     # A file cut off in the middle of its table.
     whole = data[f"{IES}/quadrant.ies"]
     data[f"{IES}/broken.ies"] = whole[:len(whole) // 2]
+    large = large_profile()
+    data.update({f"{IES}/{lamp.profile}.ies": large for lamp in LARGE_ROOM.lamps})
     white, black = (255, 255, 255), (0, 0, 0)
     data[f"{LIGHTS}/plain.tga"] = fixture.tga_bytes(64, 64, [
         black if 0 in (x, y) or 63 in (x, y) else white for y in range(64) for x in range(64)])
     data[f"{PREFIX}/plain.tga"] = fixture.tga_bytes(8, 8, [white] * 64)
     data[f"{PREFIX}/black.tga"] = fixture.tga_bytes(8, 8, [black] * 64)
     data[f"{PREFIX}/normal.tga"] = fixture.tga_bytes(8, 8, [(128, 128, 255)] * 64)
-    materials = {lamp.material: light_material(lamp) for room in ROOMS for lamp in room.lamps}
+    materials = {lamp.material: light_material(lamp) for room in (*ROOMS, *CROWD_ROOMS, LARGE_ROOM) for lamp in room.lamps}
     data[MATERIALS] = "\n".join([
         f"{PREFIX}/white\n{{\nbumpmap _flat\ndiffusemap _white\nspecularmap _black\n}}\n",
         f"{PREFIX}/pbr\n{{\nbumpmap _flat\ndiffusemap _white\nspecularmap _black\n"
@@ -265,13 +339,8 @@ def content() -> dict[str, bytes]:
         "normalFormat tangentXYZ\nroughness 1\nmetallic 0\n}\n}\n",
         f"{PREFIX}/mirror\n{{\nnoshadows\nmirror\n{{\nmap _black\nblend add\n}}\n}}\n",
         *materials.values()]).encode()
-    level = 'Version 3\n{\n"classname" "worldspawn"\n'
-    level += "".join(room_text(i, room) for i, room in enumerate(ROOMS)) + "}\n"
-    level += pbr_lab.entity(classname="info_player_start", name="start", origin="0 64 8", angle="90")
-    level += pbr_lab.entity(classname="info_player_deathmatch", name="start_mp", origin="0 128 8", angle="90")
-    for i, room in enumerate(ROOMS):
-        level += "".join(lamp_entity(i, n, lamp) for n, lamp in enumerate(room.lamps))
-    data[MAP + ".map"] = level.encode()
+    data[MAP + ".map"] = level_text(ROOMS)
+    data[CROWD + ".map"] = level_text((*CROWD_ROOMS, LARGE_ROOM))
     return data
 
 
@@ -295,14 +364,14 @@ def prepare(args: argparse.Namespace) -> None:
     write_tree(lab / "baseoq4", data)
     cvars = {**runner.BASE, "fs_game": "baseoq4", "fs_basepath": str(args.basepath), "fs_savepath": str(lab),
              "fs_devpath": str(lab), "r_renderApi": "gl"}
-    command = [str(executable(args.runtime, "ded")), *runner.startup_args(cvars, lab), "+dmap", MAP, "+quit"]
+    command = [str(executable(args.runtime, "ded")), *runner.startup_args(cvars, lab), "+dmap", MAP, "+dmap", CROWD, "+quit"]
     code, seconds = runner.run(command, args.runtime, lab / "process.log", args.timeout)
     log = (lab / "baseoq4/logs/openq4.log").read_text(errors="replace")
     # dmap writes part of its output into the installation it runs from.
-    for made in (args.runtime / "baseoq4" / MAP).parent.glob(f"{Path(MAP).name}.*"):
-        shutil.move(made, lab / "baseoq4" / Path(MAP).parent / made.name)
-    proc = lab / "baseoq4" / f"{MAP}.proc"
-    if code or not proc.is_file() or re.search(r"(?i)\b(leaked|fatal error|ERROR:)", log):
+    for level in (MAP, CROWD):
+        for made in (args.runtime / "baseoq4" / level).parent.glob(f"{Path(level).name}.*"):
+            shutil.move(made, lab / "baseoq4" / Path(level).parent / made.name)
+    if code or not all((lab / "baseoq4" / f"{level}.proc").is_file() for level in (MAP, CROWD)) or re.search(r"(?i)\b(leaked|fatal error|ERROR:)", log):
         raise RuntimeError(f"the laboratory did not compile; see {lab}")
     pack = args.work / PACK
     with zipfile.ZipFile(pack, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -310,7 +379,7 @@ def prepare(args: argparse.Namespace) -> None:
             name = path.relative_to(lab / "baseoq4").as_posix()
             if path.is_file() and name.split("/")[0] in ("maps", "materials", "lights", "textures"):
                 archive.write(path, name)
-    print(f"laboratory: {len(ROOMS)} rooms, {pack.stat().st_size} bytes, compiled in {seconds:.0f} s")
+    print(f"laboratory: {len(ROOMS)} rooms and {len(CROWD_ROOMS) + 1} in the second map, {pack.stat().st_size} bytes, compiled in {seconds:.0f} s")
 
 
 # ---------------------------------------------------------------- prediction
@@ -364,6 +433,7 @@ class Light:
         """The light's image there, 0 to 1, and how far inside the light's volume it is (< 0 outside)."""
         lamp = self.lamp
         d = sub(point, lamp.origin)
+        d = tuple(dot(d, axis) for axis in lamp.axes)
         if lamp.kind == "point":
             box = [x / r for x, r in zip(d, lamp.radii)]
             inside = 1.0 - (math.sqrt(dot(box, box)) if self.profile else max(map(abs, box)))
@@ -491,8 +561,12 @@ def new_save(work: Path, name: str, specular: str = "_black") -> Path:
 
 
 def view(room: str) -> str:
+    return view_of(ROOM[room][0])
+
+
+def view_of(index: int) -> str:
     x, y, z = CAMERA
-    return f"setviewpos {ROOM[room][0] * SPACING + x:g} {y:g} {z:g} 0 90 0"
+    return f"setviewpos {index * SPACING + x:g} {y:g} {z:g} 0 90 0"
 
 
 def client(args, save: Path, cvars: dict[str, str], commands: list[str], extra: list[str] = (),
@@ -537,6 +611,14 @@ def backend_problems(text: str, vulkan: bool) -> list[str]:
     return [] if re.search(r"Renderer API:.*active=(gl|opengl)", text, re.I) else ["OpenGL renderer identity missing"]
 
 
+def prediction_problems(room: Room, row: dict, mode: Mode) -> list[str]:
+    # A physically based wall adds a highlight that the prediction leaves out.
+    if row["mean"] <= mode.limits[0] and row["lit"] >= 200 and (
+            row["correlation"] >= 0.99 if room.surface == "pbr" else row["p99"] <= mode.limits[1]):
+        return []
+    return [f"{room.name}: mean {row['mean']} p99 {row['p99']} lit {row['lit']} against the prediction"]
+
+
 def run_mode(args, name: str) -> dict:
     mode = MODES[name]
     save = new_save(args.work, name, mode.specular)
@@ -565,11 +647,7 @@ def run_mode(args, name: str) -> dict:
         row = {"sha256": hashlib.sha256(rgb).hexdigest()}
         if mode.limits:
             row.update(check_prediction(ROOM[room][1], rgb, mode.cvars.get("r_shadows") == "1"))
-            # A physically based wall adds a highlight that the prediction leaves out.
-            highlight = ROOM[room][1].surface == "pbr"
-            if row["mean"] > mode.limits[0] or row["lit"] < 200 \
-                    or (row["correlation"] < 0.99 if highlight else row["p99"] > mode.limits[1]):
-                problems.append(f"{room}: mean {row['mean']} p99 {row['p99']} lit {row['lit']} against the prediction")
+            problems += prediction_problems(ROOM[room][1], row, mode)
         result["rooms"][room] = row
     twins = [result["rooms"].get(room, {}).get("sha256") for room in ("pbr-point", "point-bilateral")]
     if all(twins) and twins[0] == twins[1]:
@@ -804,9 +882,53 @@ def run_editor(args, api: str) -> dict:
     return {"mode": f"{api}-editor", "seconds": round(seconds, 1), "wireframe": drawn, "problems": problems}
 
 
+def run_reuse(args, name: str) -> dict:
+    """More different lights than image slots, one room after another and then the first ones again."""
+    mode = MODES[name]
+    save = new_save(args.work, f"{name}-reuse")
+    last = len(CROWD_ROOMS)
+    shots = [("first", i) for i in range(3)] + [("late", i) for i in range(SLOTS, last)] + [("again", i) for i in range(3)]
+    commands = []
+    for step, i in shots:
+        if (step, i) == ("late", SLOTS):
+            for passed in range(3, SLOTS):
+                commands += [view_of(passed), "wait 4"]
+        commands += [view_of(i), f"wait {mode.settle}", f'screenshot "screenshots/{step}-{i}.tga"', "wait 3"]
+    commands += ["listLightProfiles"]
+    code, text, seconds = client(args, save, mode.cvars, commands, map_name=CROWD[5:])
+    problems = ([f"exit {code}"] if code else []) + diagnostics(text) + backend_problems(text, mode.cvars["r_renderApi"] == "vulkan")
+    problems += [f"not in the log: {token}" for token in mode.tokens if not re.search(token, text)]
+    result = {"mode": f"{name}-reuse", "seconds": round(seconds, 1), "rooms": {}, "problems": problems}
+    for step, i in shots:
+        try:
+            rgb = picture(save / f"baseoq4/screenshots/{step}-{i}.tga")
+        except RuntimeError as error:
+            problems.append(str(error))
+            continue
+        row = {"sha256": hashlib.sha256(rgb).hexdigest(), **check_prediction(CROWD_ROOMS[i], rgb, mode.cvars.get("r_shadows") == "1")}
+        problems += [f"{step}: {problem}" for problem in prediction_problems(CROWD_ROOMS[i], row, mode)]
+        if step == "again" and row["sha256"] != result["rooms"].get(f"first-{i}", {}).get("sha256") and mode.repeats:
+            problems.append(f"crowd-{i} differs after its image was made again")
+        result["rooms"][f"{step}-{i}"] = row
+    totals = re.search(r"(\d+) of (\d+) images in use, (\d+) baked, (\d+) reused, (\d+) requests refused, (\d+) of (\d+) candela values held", text)
+    if totals is None:
+        return result | {"problems": problems + ["listLightProfiles gives no totals"]}
+    used, slots, baked, reused, refused, held, limit = map(int, totals.groups())
+    result["totals"] = {"used": used, "baked": baked, "reused": reused, "refused": refused, "held": held}
+    # The rooms past the slots, and then the first three again, each took one.
+    if (used, slots, limit) != (SLOTS, SLOTS, TABLE_VALUES) or reused < last - SLOTS + 3 or baked != SLOTS + reused or refused:
+        problems.append(f"images: {result['totals']}")
+    read = len(set(re.findall(rf"file {IES}/(large\d+)\.ies: \S+, symmetry none", text)))
+    if read != LARGE_FILES or not LARGE_ROWS * LARGE_COLUMNS <= held <= TABLE_VALUES:
+        problems.append(f"{read} large files read, {held} candela values held")
+    return result
+
+
+REUSE = ("gl-mapped", "gl-modern", "vk-mapped", "vk-clustered", "vk-hybrid", "vk-thread2")
 DRILLS = {f"{api}-{name}": (run, api) for api in ("gl", "vk")
           for name, run in (("lifetime", run_lifetime), ("stereo", run_stereo), ("restricted", run_restricted), ("selftest", run_selftest), ("pure", run_pure),
                             ("editor", run_editor))}
+DRILLS.update({f"{name}-reuse": (run_reuse, name) for name in REUSE})
 
 
 STOCK_TICS = 180

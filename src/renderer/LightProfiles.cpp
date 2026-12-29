@@ -161,6 +161,32 @@ static void R_LightProfiles_ReadFile( lightProfileFileEntry_t &entry ) {
 	entry.profile = std::move( profile );
 }
 
+/*
+================
+R_LightProfiles_DropTables
+
+Keeps the candela tables within their limit after a file was read. That file's
+own stays, since its image is made next.
+================
+*/
+static int R_LightProfiles_HeldValues( void ) {
+	int values = 0;
+	for ( size_t i = 0; i < files.size(); i++ ) {
+		values += files[i]->profile != NULL ? files[i]->values : 0;
+	}
+	return values;
+}
+
+static void R_LightProfiles_DropTables( const lightProfileFileEntry_t &keep ) {
+	int values = R_LightProfiles_HeldValues();
+	for ( size_t i = 0; i < files.size() && values > LIGHT_PROFILE_TABLE_VALUES; i++ ) {
+		if ( files[i].get() != &keep && files[i]->profile != NULL ) {
+			values -= files[i]->values;
+			files[i]->profile.reset();
+		}
+	}
+}
+
 static lightProfileFileEntry_t *R_LightProfiles_FindFile( const idStr &name ) {
 	for ( size_t i = 0; i < files.size(); i++ ) {
 		if ( !files[i]->name.Icmp( name.c_str() ) ) {
@@ -178,6 +204,7 @@ static lightProfileFileEntry_t *R_LightProfiles_FindFile( const idStr &name ) {
 	entry->name = name;
 	R_LightProfiles_ReadFile( *entry );
 	files.push_back( std::move( entry ) );
+	R_LightProfiles_DropTables( *files.back() );
 	return files.back()->usable ? files.back().get() : NULL;
 }
 
@@ -185,23 +212,14 @@ static lightProfileFileEntry_t *R_LightProfiles_FindFile( const idStr &name ) {
 ================
 R_LightProfiles_LoadTable
 
-The candela table of a file that was read before, within the memory limit. The
-contents may have changed since; the caller takes the hash it finds then.
+The candela table of a file that was read before. The contents may have changed
+since; the caller takes the hash it finds then.
 ================
 */
 static const openq4::lightProfile_t *R_LightProfiles_LoadTable( lightProfileFileEntry_t &entry ) {
 	if ( entry.profile == NULL ) {
 		R_LightProfiles_ReadFile( entry );
-	}
-	int values = 0;
-	for ( size_t i = 0; i < files.size(); i++ ) {
-		values += files[i]->profile != NULL ? files[i]->values : 0;
-	}
-	for ( size_t i = 0; i < files.size() && values > LIGHT_PROFILE_TABLE_VALUES; i++ ) {
-		if ( files[i].get() != &entry && files[i]->profile != NULL ) {
-			values -= files[i]->values;
-			files[i]->profile.reset();
-		}
+		R_LightProfiles_DropTables( entry );
 	}
 	return entry.profile.get();
 }
@@ -355,10 +373,12 @@ static bool R_LightProfiles_ResolveSlot( const idRenderLightLocal *light, const 
 	int slotIndex = R_LightProfiles_FindSlot( key, mayReuse, found );
 	if ( !found ) {
 		if ( slotIndex < 0 ) {
-			refusedLights++;
-			if ( mayReuse && !warnedFull ) {
-				warnedFull = true;
-				common->Warning( "more than %d different light profile images in view; the rest keep their own images", LIGHT_PROFILE_SLOTS );
+			if ( mayReuse ) {
+				refusedLights++;
+				if ( !warnedFull ) {
+					warnedFull = true;
+					common->Warning( "more than %d different light profile images in view; the rest keep their own images", LIGHT_PROFILE_SLOTS );
+				}
 			}
 			return false;
 		}
@@ -389,7 +409,10 @@ static bool R_LightProfiles_ResolveSlot( const idRenderLightLocal *light, const 
 	}
 
 	lightProfileSlot_t &slot = slots[slotIndex];
-	slot.lastUsedFrame = tr.frameCount;
+	if ( mayReuse || !found ) {
+		// A light that is only updated, out of view, does not hold on to its slot.
+		slot.lastUsedFrame = tr.frameCount;
+	}
 	if ( slot.image != NULL && !slot.image->IsLoaded() ) {
 		// purged with every other image and not reloaded
 		R_RenderThread_Sync( "light profile" );
@@ -502,8 +525,8 @@ void R_LightProfiles_List_f( const idCmdArgs &args ) {
 			R_WriteTGA( va( "%s/lightprofile%02d.tga", args.Argv( 2 ), i ), rgba.Ptr(), size, size );
 		}
 	}
-	common->Printf( "  %d of %d images in use, %d baked, %d reused, %d requests refused\n",
-		used, LIGHT_PROFILE_SLOTS, bakedImages, reusedSlots, refusedLights );
+	common->Printf( "  %d of %d images in use, %d baked, %d reused, %d requests refused, %d of %d candela values held\n",
+		used, LIGHT_PROFILE_SLOTS, bakedImages, reusedSlots, refusedLights, R_LightProfiles_HeldValues(), LIGHT_PROFILE_TABLE_VALUES );
 }
 
 /*
