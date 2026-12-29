@@ -80,6 +80,10 @@ BASE_CVARS: dict[str, object] = {
     "fs_game": "baseoq4", "ui_retained": 1, "si_gameType": "singleplayer",
 }
 
+# Settings a map may as well get once it is loaded.
+LATE_CVARS = ("g_showHud", "r_hdrAutoExposure", "r_bloom", "r_motionBlur", "r_ssao", "r_postAA",
+              "r_rendererModernAutoPromote", "r_rendererModernLightingParity")
+
 SHADOW_MODES: dict[str, dict[str, object]] = {
     "unshadowed": {"r_shadows": 0, "r_useShadowMap": 0},
     "stencil": {"r_shadows": 1, "r_useShadowMap": 0},
@@ -129,14 +133,26 @@ def path_commands(modern: bool, shapes: int) -> list[str]:
     return commands
 
 
-def client_arguments(cvars: dict[str, object], save: Path, basepath: Path, map_name: str, config: str) -> list[str]:
+# The engine keeps 64 startup commands and drops the rest with a warning. Without
+# the +exec at the end a client would never leave its map, so whatever does not
+# fit is set by the script instead.
+STARTUP_COMMANDS = 64
+
+
+def client_commands(cvars: dict[str, object], save: Path, basepath: Path, map_name: str, config: str) -> tuple[list[str], list[str]]:
     values = dict(BASE_CVARS)
     values.update(cvars)
     values.update({"fs_savepath": save, "fs_devpath": save, "fs_basepath": basepath})
+    late: list[str] = []
+    for name in reversed(LATE_CVARS):
+        if len(values) + 2 > STARTUP_COMMANDS and name in values:
+            late.append(f"{name} {values.pop(name)}")
     arguments: list[str] = []
     for name, value in values.items():
         arguments += ["+set", name, str(value)]
-    return arguments + ["+map", map_name, "+exec", config]
+    if arguments.count("+set") + 2 > STARTUP_COMMANDS:
+        raise SystemExit("too many settings: the engine would drop startup commands")
+    return arguments + ["+map", map_name, "+exec", config], late
 
 
 def run_client(binary: Path, save: Path, basepath: Path, map_name: str, cvars: dict[str, object],
@@ -151,8 +167,8 @@ def run_client(binary: Path, save: Path, basepath: Path, map_name: str, cvars: d
             shutil.rmtree(old)
         elif old.is_file():
             old.unlink()
-    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    arguments = client_arguments(cvars, save, basepath, map_name, config.name)
+    arguments, late = client_commands(cvars, save, basepath, map_name, config.name)
+    config.write_text("\n".join(late + lines) + "\n", encoding="utf-8")
     with (save / "stdout.txt").open("w") as stdout:
         process = subprocess.Popen([str(binary), *arguments], cwd=str(binary.parent), stdout=stdout,
                                    stderr=subprocess.STDOUT,
