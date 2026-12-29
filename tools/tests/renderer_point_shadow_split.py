@@ -63,7 +63,8 @@ def pbr_fixture() -> dict[str, bytes]:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.MATERIAL_NAME == PBR
-    return module.fixture_payloads(64)
+    paths = module.fixture_paths(Path("."))
+    return {paths[name].as_posix(): payload for name, payload in module.fixture_payloads(64).items()}
 
 
 def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: dict | None = None,
@@ -354,6 +355,19 @@ def case_split(binary: Path, api: str, out: Path) -> dict:
     return {"problems": problems, "metrics": metrics, "counters": counters, "save": str(save)}
 
 
+def case_parity(out: Path) -> dict:
+    """The split moves neither backend away from the other: their pictures of a
+    pose differ by what they differed without it. Reads the split case's."""
+    problems, metrics = [], {}
+    for pose in ("closed", "opening", "open", "removed"):
+        apart = [difference(image(out / "gl-split", f"{pose}_{path}"), image(out / "vulkan-split", f"{pose}_{path}"))
+                 for path in ("compose", "split")]
+        metrics[pose] = dict(zip(("compose", "split"), apart))
+        if any(abs(apart[1][key] - apart[0][key]) > limit for key, limit in (("mae", 0.002), ("visible", 0.0002))):
+            problems.append(f"{pose}: {metrics[pose]}")
+    return {"problems": problems, "metrics": metrics}
+
+
 def crate(name: str, where: str) -> str:
     return f'spawn func_static name {name} model {CRATE} origin "{where}"'
 
@@ -591,12 +605,12 @@ def case_timing(binary: Path, api: str, out: Path) -> dict:
         script.add("r_shadowMapStaticCutouts 0", "g_stopTime 0", *timing_lamps(live, apart), "waitMsec 1500")
         if live:
             script.add("g_stopTime 1", "waitMsec 700")
-            phases = (("compose", f"{SPLIT} 0", f"{TIER} 0"), ("split", f"{SPLIT} 1", f"{TIER} 0"),
-                      ("tier1", f"{SPLIT} 1", f"{TIER} 1"), ("tier2", f"{SPLIT} 1", f"{TIER} 2"),
-                      ("compose_again", f"{SPLIT} 0", f"{TIER} 0"),
-                      # the default filter; the rest of the phases use five taps
-                      ("compose_grid", f"{SPLIT} 0", filter_command(0, 9)), ("split_grid", f"{SPLIT} 1"),
-                      ("tier1_grid", f"{TIER} 1"), ("compose_grid_again", f"{SPLIT} 0", f"{TIER} 0"))
+            # the cubes and filters of the shadow presets that map point lights:
+            # medium and high, then ultra
+            phases = (("compose", filter_command(0, 9), f"{SPLIT} 0"), ("split", f"{SPLIT} 1"),
+                      ("tier1", f"{TIER} 1"), ("tier2", f"{TIER} 2"), ("compose_again", f"{SPLIT} 0", f"{TIER} 0"),
+                      ("ultra_compose", filter_command(1, 13), "r_shadowMapPointSize 1024"),
+                      ("ultra_split", f"{SPLIT} 1"), ("ultra_compose_again", f"{SPLIT} 0"))
         else:
             phases = (("six", "r_shadowMapPointFaceCache 0"), ("dirty", "r_shadowMapPointFaceCache 1"),
                       ("six_again", "r_shadowMapPointFaceCache 0"))
@@ -618,7 +632,7 @@ def case_timing(binary: Path, api: str, out: Path) -> dict:
                            *(f"remove turn{index}" for index in range(8)), "waitMsec 200", "wait 5",
                            f"echo PSPLIT_END_{phase}{turn}")
         if live:
-            script.capture("view_split", FILTER_RESET, f"{SPLIT} 1")
+            script.capture("view_split", f"{SPLIT} 1")
             script.capture("view_compose", f"{SPLIT} 0")
         save = out / f"{api}-timing-{name}"
         code, text = run_client(binary, api, save, script.finish(), validation=0, size=(1280, 720),
@@ -673,10 +687,14 @@ def main() -> int:
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     binary = args.binary.resolve()
-    results, failed = {}, False
+    failed = False
     for case in args.case:
-        for api in args.api:
-            if case == "split":
+        for api in [*args.api, "parity"] if case == "split" and len(set(args.api)) == 2 else args.api:
+            if api == "parity":
+                if failed:
+                    continue
+                result = case_parity(out)
+            elif case == "split":
                 result = case_split(binary, api, out)
             elif case in ("faces", "combined"):
                 result = case_faces(binary, api, out, split=case == "combined")
@@ -686,12 +704,11 @@ def main() -> int:
                 result = case_baseline(binary, api, out, args.baseline.resolve())
             else:
                 result = case_timing(binary, api, out)
-            results[f"{api}/{case}"] = result
             failed |= bool(result["problems"])
             print(f"{'FAIL' if result['problems'] else 'PASS'} {api} {case}")
             for problem in result["problems"][:20]:
                 print("  ", problem)
-            for key, row in result.get("timing", {}).items():
+            for key, row in (result["metrics"] if api == "parity" else result.get("timing", {})).items():
                 print("  ", key, json.dumps(row))
             sys.stdout.flush()
             (out / f"report-{api}-{case}.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
