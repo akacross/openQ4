@@ -16,6 +16,21 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Automatic PBR materials
+
+Two console settings give stock Quake 4 surfaces physically based lighting.
+`r_pbrInferFromLegacyMaterials 1` makes metal catch the light like metal while
+rock stays matte. `r_pbrSidecarMaps 1` uses `_orm`, `_rmao` and `_ao` texture
+maps placed beside the originals. Both are off by default, and some rooms look
+brighter with them on. See [automatic PBR](automatic-pbr.md).
+
+On Vulkan, PBR materials near doorways no longer lose their baked light.
+
+## Unreleased — Modern OpenGL path
+
+The optional modern OpenGL path no longer raises an OpenGL error every frame on
+maps whose sky or reflections use a cube map.
+
 ## Unreleased — Campground Clash (#320)
 
 In Arena Tier 3 Match 2, weapons stay on their pads after a pickup.

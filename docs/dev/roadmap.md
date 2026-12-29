@@ -124,7 +124,7 @@ Shared classic domains, TAA and dynamic resolution, post-processing, GTAO, paral
 - **REN-20** Copy-free dual-cube static/dynamic point-shadow split. *P2, not started.*
 - **REN-21** Per-face point-cube cache invalidation. *P2, not started.*
 - **REN-23** G-buffer-backed GTAO and material-aware SSR. *P2, not started.*
-- **REN-28** Stock-asset auto-PBR classification and drop-in sidecar texture maps. *P2, not started.*
+- **REN-28** Stock-asset auto-PBR classification and drop-in sidecar texture maps. *P2, partial.*
 - **REN-29** Screen-tile transparency overdraw capping and cross-emitter particle batching. *P2, partial.*
 - **REN-30** IES photometric light profiles. *P2, not started.*
 - **REN-31** Parallel renderer front-end and lock-free per-worker frame allocation (Phase 1). *P2, partial.*
