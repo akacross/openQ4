@@ -2261,7 +2261,8 @@ static shadowDebugOverlayProgram_t	g_shadowDebugOverlayProgram = { 0, 0, 0, -1, 
 static const char *	g_receiverProgramDefines = NULL;
 static const char *	g_receiverProgramVertexLibrary = NULL;
 static const char *	g_receiverProgramFragmentLibrary = NULL;
-// The modern corridor's variants of the two receiver programs. They light
+// The modern corridor's variants of the two receiver programs, and of the
+// material program that takes the receivers no shadow reaches. They light
 // geometry whose depth a modern program laid down, so they have to reach the
 // same depth bit for bit: "invariant" holds the compiler to the order the
 // matrices are multiplied in, and the classic sources' GLSL 1.10 has no such
@@ -2270,6 +2271,7 @@ static const char *	g_receiverProgramFragmentLibrary = NULL;
 static bool				g_receiverProgramCorridor = false;
 static shadowMapProgram_t		g_shadowMapCorridorProgram = { 0, 0, 0, -1, false };
 static pointShadowMapProgram_t	g_pointShadowMapCorridorProgram = { 0, 0, 0, -1, false };
+static materialInteractionProgram_t	g_materialInteractionCorridorProgram = { 0, 0, 0, -1, false };
 static shadowMapProgram_t		g_shadowMapPBRProgram = { 0, 0, 0, -1, false };
 static pointShadowMapProgram_t	g_pointShadowMapPBRProgram = { 0, 0, 0, -1, false };
 static glPBRReceiverUniforms_t	g_shadowMapPBRUniforms;
@@ -5806,6 +5808,9 @@ static void RB_ShadowMapFreeCorridorPrograms( void ) {
 	memset( &g_shadowMapCorridorProgram, 0, sizeof( g_shadowMapCorridorProgram ) );
 	RB_FreeARBProgramObjects( g_pointShadowMapCorridorProgram.programObject, g_pointShadowMapCorridorProgram.vertexShaderObject, g_pointShadowMapCorridorProgram.fragmentShaderObject );
 	memset( &g_pointShadowMapCorridorProgram, 0, sizeof( g_pointShadowMapCorridorProgram ) );
+	RB_FreeARBProgramObjects( g_materialInteractionCorridorProgram.programObject, g_materialInteractionCorridorProgram.vertexShaderObject, g_materialInteractionCorridorProgram.fragmentShaderObject );
+	memset( &g_materialInteractionCorridorProgram, 0, sizeof( g_materialInteractionCorridorProgram ) );
+	g_materialInteractionCorridorProgram.programGeneration = -1;
 }
 
 static void RB_PointShadowMapFreeCasterProgram( void ) {
@@ -5835,6 +5840,8 @@ static void RB_ShadowMapResetProgramStateNoGL( void ) {
 	memset( &g_shadowMapProgram, 0, sizeof( g_shadowMapProgram ) );
 	memset( &g_shadowMapCorridorProgram, 0, sizeof( g_shadowMapCorridorProgram ) );
 	memset( &g_pointShadowMapCorridorProgram, 0, sizeof( g_pointShadowMapCorridorProgram ) );
+	memset( &g_materialInteractionCorridorProgram, 0, sizeof( g_materialInteractionCorridorProgram ) );
+	g_materialInteractionCorridorProgram.programGeneration = -1;
 	memset( &g_shadowMapCasterProgram, 0, sizeof( g_shadowMapCasterProgram ) );
 	memset( &g_translucentShadowCasterProgram, 0, sizeof( g_translucentShadowCasterProgram ) );
 	RB_MaterialInteractionResetProgramState();
@@ -6033,7 +6040,9 @@ static bool RB_MaterialInteractionLoadProgram( void ) {
 	bool loadedFromBinary = false;
 	if ( R_GLProgramBinaryCache_IsSupported() ) {
 		R_GLProgramBinaryCache_BuildKey( programBaseName, vertexBuffer, fragmentBuffer,
-			"attr8=attr_TexCoord0;attr9=attr_Tangent;attr10=attr_Bitangent;attr11=attr_Normal", binaryKey );
+			g_receiverProgramCorridor
+				? "attr8=attr_TexCoord0;attr9=attr_Tangent;attr10=attr_Bitangent;attr11=attr_Normal;corridor"
+				: "attr8=attr_TexCoord0;attr9=attr_Tangent;attr10=attr_Bitangent;attr11=attr_Normal", binaryKey );
 		loadedFromBinary = R_GLProgramBinaryCache_TryLoad(
 			R_GLHandleToUInt( programObject ), binaryKey );
 	}
@@ -6044,9 +6053,10 @@ static bool RB_MaterialInteractionLoadProgram( void ) {
 	} else {
 		vertexShader = glCreateShaderObjectARB( GL_VERTEX_SHADER_ARB );
 		fragmentShader = glCreateShaderObjectARB( GL_FRAGMENT_SHADER_ARB );
-		const GLcharARB *vertexSource = (const GLcharARB *)vertexBuffer;
 		const GLcharARB *fragmentSource = (const GLcharARB *)fragmentBuffer;
-		glShaderSourceARB( vertexShader, 1, &vertexSource, NULL );
+		RB_ReceiverShaderSource( vertexShader, vertexBuffer,
+			g_receiverProgramCorridor ? "#version 120\n" : NULL,
+			g_receiverProgramCorridor ? "#define OPENQ4_MODERN_DEPTH 1\ninvariant gl_Position;\n" : NULL, NULL );
 		glShaderSourceARB( fragmentShader, 1, &fragmentSource, NULL );
 		glCompileShaderARB( vertexShader );
 		glCompileShaderARB( fragmentShader );
@@ -13082,7 +13092,9 @@ static bool RB_GLSLMaterial_CreateDrawInteractions( const drawSurf_t *surf, cons
 	}
 	bool submittedInteractions = false;
 
-	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHMASK | backEnd.depthFunc );
+	const int interactionDepthFunc = ( g_shadowMapReceiverOverrideFbo != 0 && backEnd.depthFunc == GLS_DEPTHFUNC_EQUAL && !RB_ShadowMapReceiverDepthExact() )
+		? GLS_DEPTHFUNC_LESS : backEnd.depthFunc;
+	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHMASK | interactionDepthFunc );
 
 	glDisable( GL_VERTEX_PROGRAM_ARB );
 	glDisable( GL_FRAGMENT_PROGRAM_ARB );
@@ -13315,12 +13327,16 @@ static void RB_ShadowMapSwapCorridorPrograms( void ) {
 	const pointShadowMapProgram_t pointReceiver = g_pointShadowMapProgram;
 	g_pointShadowMapProgram = g_pointShadowMapCorridorProgram;
 	g_pointShadowMapCorridorProgram = pointReceiver;
+	const materialInteractionProgram_t material = g_materialInteractionProgram;
+	g_materialInteractionProgram = g_materialInteractionCorridorProgram;
+	g_materialInteractionCorridorProgram = material;
 	g_receiverProgramCorridor = !g_receiverProgramCorridor;
 }
 
 // Puts the corridor's variants in the classic programs' place for one batch.
-// Without both of them the batch draws with the classic programs and the depth
-// tolerance they need.
+// Without both receivers the batch draws with the classic programs and the
+// depth tolerance they need. The material variant loads when a light needs it;
+// without it that light keeps the ARB2 program, which has the same tolerance.
 static bool RB_ShadowMapBeginCorridorPrograms( void ) {
 	RB_ShadowMapSwapCorridorPrograms();
 	if ( RB_ShadowMapLoadProgram() && RB_PointShadowMapLoadProgram() ) {
@@ -20857,6 +20873,7 @@ void R_PrecacheLevelMaterialPrograms( void ) {
 			RB_PointShadowMapLoadCasterProgram();
 			common->LoadingCheckpoint();
 			if ( R_ModernGLExecutor_ModernVisibleRequestedForPost() && RB_ShadowMapBeginCorridorPrograms() ) {
+				RB_MaterialInteractionLoadProgram();
 				RB_ShadowMapSwapCorridorPrograms();
 				common->LoadingCheckpoint();
 			}

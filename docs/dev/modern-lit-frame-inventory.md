@@ -649,6 +649,9 @@ overflows (`ClassicInteractionDomain.h`).
     origin the two round apart, so near surfaces failed the test and stayed unlit
     (region error `5.67/255` in `airdefense1`, now `0.0016`). The corridor builds
     its own variants of the two receiver programs with an invariant position.
+    A receiver no shadow reaches is drawn by ARB2's GLSL material program when
+    its light has a [light profile](photometric-light-profiles.md) or a cel, contact-shadow or
+    enhanced-material effect is on. That program has the same kind of variant.
     Point-shadow taps are compared on the triangle's plane, as in ARB2, instead of
     the smooth normal's.
   - **Shadow sampling state** (shared shadow code). The renderer remembers which
