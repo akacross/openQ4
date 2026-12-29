@@ -1101,48 +1101,58 @@ static void TestCapFadesWithoutAStep() {
 	}
 }
 
-// Surfaces that are not in the set keep their place in the classic order when a
-// fade starts and move behind all primitives until it ends.
+// Surfaces that are not in the set stay where the classic order has them. The
+// primitives that go to the back pass them.
 static void TestFadeKeepsForeignSurfacesInPlace() {
 	float mv[16], mvp[16];
 	transparencySets::BuildCamera( mv, mvp );
 	const std::vector<InputPrimitive_t> prims = transparencySets::MakeEmitters( { 21u, 10, 1200, 180.0f, 900.0f, 30.0f, 90.0f, 60.0f } );
 	const int count = static_cast<int>( prims.size() );
-	const uint32_t breaks[] = { 240u, 240u, 600u, 1100u };
+	const uint32_t breaks[4] = { 240u, 240u, 600u, 1100u };
 	BatchConfig_t cfg = DefaultConfig( false, true );
 	TransparencyBatchWorkspace_t ws;
 	BuildTransparencyBatches( prims.data(), count, mv, mvp, cfg, ws );
 	PrimitiveSet_t set = { ws.inputPositions.data(), ws.inputAttributes.data(), count };
 	set.breaks = breaks;
 	set.breakCount = 4;
-	uint32_t before[4] = { 0u, 0u, 0u, 0u };
+	uint32_t lastBehind = 0u;
+	int doubled = 0;
 	for ( int fade = CAP_FADE_STEPS - 1; fade >= 0; --fade ) {
 		EXPECT_TRUE( BeginTransparencyView( mv, mvp, cfg, count, ws ), "a view with primitives begins" );
 		ProjectTransparencyPrims( set, 0, count, ws );
 		PlanTransparencyBatches( set, 0, count, fade, ws, [&prims]( uint32_t primIndex, BatchVertex_t verts[4] ) {
 			std::memcpy( verts, prims[primIndex].verts, sizeof( prims[primIndex].verts ) );
 		} );
-		uint32_t drawn[5] = { 0u, 0u, 0u, 0u, 0u };		// primitives between the breaks
+		// What the plan draws, run by run, with the breaks that come before it.
+		uint32_t next[2] = { 0u, 0u };
 		uint32_t passed = 0u;
-		uint32_t total = 0u;
-		for ( const BatchRun_t &run : ws.outRuns ) {
+		uint32_t behind = 0u;
+		std::vector<int> strengths( prims.size(), 0 );
+		for ( const detail::FlushedRun_t &run : ws.flushedRuns ) {
 			EXPECT_TRUE( run.breaksBefore >= passed && run.breaksBefore <= 4u, "runs pass the breaks in order" );
 			passed = run.breaksBefore;
-			drawn[std::min( passed, 4u )] += run.sourcePrimCount;
-			total += run.sourcePrimCount;
-		}
-		if ( fade == CAP_FADE_STEPS - 1 ) {
-			EXPECT_TRUE( total == static_cast<uint32_t>( ws.stats.inputPrims - ws.stats.culledOffscreenPrims ), "a fade starts with everything" );
-			const uint32_t places[4] = { drawn[0], drawn[0] + drawn[1], drawn[0] + drawn[1] + drawn[2], total - drawn[4] };
-			for ( int b = 0; b < 4; ++b ) {
-				const double share = static_cast<double>( places[b] ) / total;
-				EXPECT_TRUE( std::fabs( share - static_cast<double>( breaks[b] ) / count ) < 0.05, "a foreign surface starts at its classic place" );
+			for ( uint32_t n = 0; n < run.itemCount; ++n ) {
+				const detail::StreamEmitItem_t &item = ws.streamItems[run.stream][next[run.stream]++];
+				doubled += ( strengths[item.primIndex] != 0 ) ? 1 : 0;
+				strengths[item.primIndex] += static_cast<int>( item.strength );
+				uint32_t classic = 0u;
+				while ( classic < 4u && breaks[classic] <= item.primIndex ) {
+					++classic;
+				}
+				EXPECT_TRUE( passed == 0u || passed == classic, "a primitive is at its classic place or at the back" );
+				behind += ( passed == 0u && classic > 0u ) ? 1u : 0u;
 			}
 		}
-		EXPECT_TRUE( fade > 0 || drawn[0] == total, "the depth order draws foreign surfaces last" );
-		before[0] = std::max( before[0], drawn[0] );
+		for ( const detail::Survivor_t &survivor : ws.survivors ) {
+			EXPECT_TRUE( strengths[survivor.primIndex] == static_cast<int>( survivor.strength ), "both places together have the strength of one" );
+		}
+		if ( fade == CAP_FADE_STEPS - 1 ) {
+			EXPECT_TRUE( passed == 4u && behind < 80u, "a fade starts next to the classic order" );
+		}
+		EXPECT_TRUE( fade > 0 || passed == 0u, "the depth order draws foreign surfaces last" );
+		lastBehind = behind;
 	}
-	EXPECT_TRUE( before[0] > 0u, "primitives were drawn" );
+	EXPECT_TRUE( lastBehind > 0u && doubled > 0, "primitives went to the back in steps" );
 }
 
 // The staged calls an engine front end makes, with projection and vertex output

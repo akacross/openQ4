@@ -348,14 +348,17 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
                   "r_transparencyCapSkip 2", "wait 4", shot(f"{name}_uncapped"), "r_transparencyCapSkip 1"]
         lines += [shot(f"{name}_{i:02d}") for i in range(frames)]
         lines += [f"echo TB_{name}", "rendererTransparencyStatus"]
-        # With this many layers nothing is worth capping, so the cap lets go.
-        lines += ["r_transparencyMaxLayers 64", "wait 150", f"echo TB_{name}_released", "rendererTransparencyStatus",
-                  shot(f"{name}_released")]
     for name, cvars in FADES.items():
         for cap in (0, 1):
             lines += [*RESET, *cvars, "r_transparencyOverdrawCap 1", f"r_transparencyCapSkip {0 if cap else 2}", "g_stopTime 0"]
             for i in range(moving):
                 lines += ["wait 1", shot(f"moving_{name}_{cap}_{i}")]
+    # Capping holds on for a while after the camera left the smoke, then it lets go.
+    for name, cvars in FADES.items():
+        lines += [*RESET, *cvars, "r_transparencyOverdrawCap 1", "r_transparencyCapSkip 1", "g_stopTime 0", ARENA_VIEW, "wait 100",
+                  DISTANT_VIEW, "wait 2", "g_stopTime 1", "wait 4", f"echo TB_{name}_holds", "rendererTransparencyStatus",
+                  "wait 200", f"echo TB_{name}_released", "rendererTransparencyStatus", shot(f"{name}_released"),
+                  "r_transparencyOverdrawCap 0", "wait 4", shot(f"{name}_without")]
     out = args.out / f"fade_{api}"
     text = run_client(args.binary, api, out, lines, size=args.fade_size, cvars=args.device)
     errors += log_errors(text, out.name)
@@ -371,7 +374,8 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
         fading = [step["mean"] for step in steps if step["mean"] > 0.0] or [0.0]
         row = {"frames": len(shots), "one_step": difference(uncapped, capped),
                "ends_capped": sha(shots[-1]) == sha(capped),
-               "released": sha(picture(out, f"{name}_released")) == sha(uncapped), "end_difference": difference(shots[-1], capped),
+               "released": sha(picture(out, f"{name}_released")) == sha(picture(out, f"{name}_without")),
+               "release": [statuses(text).get(f"{name}_{when}", {}).get("capRan") for when in ("holds", "released")], "end_difference": difference(shots[-1], capped),
                "average_step": statistics.mean(fading), "largest_step": max(fading),
                "fade_top": sorted(fading)[-6:],
                **{f"motion_{kind}": {"average": statistics.mean(motion[cap]), "largest": max(motion[cap]),
@@ -381,15 +385,18 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
         report[name] = row
         if row["status"].get("capRan") != "1" or not any(step["changed"] for step in steps):
             errors.append(f"fade {api} {name}: the cap did not fade in, so nothing was measured")
-        elif not row["ends_capped"]:
+            continue
+        if not row["ends_capped"]:
             errors.append(f"fade {api} {name}: the fade does not end on the capped picture")
-        elif not row["released"]:
-            errors.append(f"fade {api} {name}: a cap that lets go does not end on the uncapped picture")
-        elif row["average_step"] > row["motion_uncapped"]["average"]:
+        if row["average_step"] > row["motion_uncapped"]["average"]:
             errors.append(f"fade {api} {name}: the fade changes more than the moving scene does")
         # Batching sorts whole groups, so its picture jumps now and then in any moving scene.
-        elif name == "cap" and row["largest_step"] > row["motion_uncapped"]["largest"]:
+        if name == "cap" and row["largest_step"] > row["motion_uncapped"]["largest"]:
             errors.append(f"fade {api} {name}: a step stands out from the moving scene")
+        if row["release"] != ["1", "0"]:
+            errors.append(f"fade {api} {name}: the cap did not hold on and then let go, so that was not measured")
+        elif not row["released"]:
+            errors.append(f"fade {api} {name}: a cap that let go does not leave the uncapped picture")
 
     report["starts_classic"] = sha(picture(out, "classic")) == sha(picture(out, "cap_uncapped"))
     if not report["starts_classic"]:
@@ -559,7 +566,10 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
 
     errors: list[str] = []
-    report: dict[str, object] = {"binary": str(args.binary), "size": args.size}
+    report: dict[str, object] = {"binary": str(args.binary), "size": args.size, "sha256": {
+        path.name: sha(path) for path in [args.binary, *sorted(args.binary.parent.glob("renderer-*")),
+                                          *sorted((args.binary.parent / "baseoq4").glob("game_*"))]
+        if path.suffix in (".exe", ".dll", ".so", ".dylib", "")}}
     for case in args.case:
         for api in args.api:
             try:

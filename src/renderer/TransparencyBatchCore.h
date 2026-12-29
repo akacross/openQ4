@@ -1419,9 +1419,12 @@ struct FlushedRun_t {
 	uint32_t				breaksBefore;
 };
 
-struct OrderKey_t {
+// One draw of an unbatched fade. The primitives at the back come first in depth
+// order, then those at their classic places.
+struct MixedDraw_t {
 	uint32_t	key;
 	uint32_t	survivor;
+	uint32_t	strength;
 };
 
 struct StreamEmitItem_t {
@@ -1479,9 +1482,10 @@ struct TransparencyBatchWorkspace_t {
 	std::vector<uint8_t>					featherTileClass;
 	std::vector<detail::ClipColumn_t>		clipColumns;
 
-	std::vector<uint32_t>					drawKeys;		// draw order during an unbatched fade, by primitive
-	std::vector<float>						breakPlaces;	// share of the primitives that are drawn before each break
-	std::vector<detail::OrderKey_t>			drawOrder;
+	std::vector<uint32_t>					classicRanks;	// for an unbatched fade, by primitive
+	std::vector<uint32_t>					movedStrengths;	// how much of it is drawn at the back already
+	std::vector<uint32_t>					breakRanks;
+	std::vector<detail::MixedDraw_t>		mixedDraws;
 	std::vector<detail::SchedNode_t>		schedNodes;
 	std::vector<detail::OpenBucket_t>		openBuckets[2];	// by TransparencyStream_t, oldest first
 	std::vector<detail::FlushedRun_t>		flushedRuns;
@@ -1847,6 +1851,13 @@ static inline bool FadesAlphaOnly( TransparencyFadeMode_t fadeMode, Transparency
 	return fadeMode == FADE_ALPHA || ( fadeMode == FADE_AUTO && stream == STREAM_ABSORBING );
 }
 
+static inline void ScaleColor( uint8_t color[4], TransparencyFadeMode_t fadeMode, TransparencyStream_t stream, uint32_t strength ) {
+	const bool alphaOnly = FadesAlphaOnly( fadeMode, stream );
+	for ( int c = alphaOnly ? 3 : 0; c < ( alphaOnly ? 4 : 3 ); ++c ) {
+		color[c] = static_cast<uint8_t>( ( color[c] * strength + FULL_STRENGTH / 2u ) / FULL_STRENGTH );
+	}
+}
+
 // Cuts a large cloud down to its surviving tiles, given one bit per screen tile
 // for the tiles it touches and for those it keeps. Returns the slice index, or
 // NOT_CLIPPED when nothing is left of it.
@@ -2052,19 +2063,29 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 	return static_cast<uint32_t>( ws.clipSlices.size() - 1u );
 }
 
+// An unbatched fade changes the draw order until MIX_MOVE_END and weakens what
+// the cap drops from MIX_FADE_START on.
+static constexpr float MIX_MOVE_END = 0.7f;
+static constexpr float MIX_FADE_START = 0.3f;
+
 // Sets how strongly a fading cap still draws the primitives it is about to
 // drop, which are the ones without a strength, and forgets those that are gone.
 //
 // The farthest leave first, each over a quarter of the fade, in proportion to
 // the pixels they fill. Smoke hides what is behind it, so most of the change
 // comes from its few nearest dropped layers, and these get half of the time.
+//
+// An unbatched fade first has to hide them: the classic order may draw far smoke
+// on top. See MixDrawOrders.
 static inline void FadeBuriedPrims( const PrimitiveSet_t &set, const double buriedPixels[2], double &emittedPixels,
 		TransparencyBatchWorkspace_t &ws ) {
-	static constexpr float RAMP = 0.25f;
+	const bool mixed = !ws.config.enableBatching;
+	const float RAMP = mixed ? 1.0f : 0.25f;
 	static constexpr double NEAR_SMOKE_LAYERS = 4.0;
 	const double screenPixels = 4.0 * static_cast<double>( ws.grid.halfW ) * static_cast<double>( ws.grid.halfH );
 	const double nearSmoke = NEAR_SMOKE_LAYERS * screenPixels / ( buriedPixels[STREAM_ABSORBING] + 1.0 );
-	const float front = ( 1.0f + RAMP ) * static_cast<float>( ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
+	const float left = static_cast<float>( ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
+	const float front = ( 1.0f + RAMP ) * ( mixed ? MinF( left / ( 1.0f - MIX_FADE_START ), 1.0f ) : left );
 	double nearerPixels[2] = { 0.0, 0.0 };
 	size_t drawn = 0u;
 	for ( size_t i = 0; i < ws.survivors.size(); ++i ) {
@@ -2516,71 +2537,117 @@ static inline void ScheduleBatches( const PrimitiveSet_t &set, TransparencyBatch
 	}
 }
 
-// Sets the draw order of an unbatched fade, which starts from the classic order.
+// Prepares the draw order of an unbatched fade, which starts from the classic
+// order.
 //
-// Step by step the nearest primitives leave their classic places and go in front
-// in depth order, in proportion to the pixels they fill, so that every step
-// changes about the same share of the picture. What is still in the classic
-// order is the far part, which the cap fades out at the same time. Every break
-// of the set moves back to front at an even pace, because the depth order draws
-// it last.
+// From the farthest to the nearest the primitives leave their classic places
+// and go to the back in depth order, in proportion to the pixels they fill.
+// Two of them so change places at most once, when the farther one leaves. The
+// surfaces between them never move: the depth order draws those after all
+// primitives, which is where the last one to leave puts them.
+//
+// One sprite in front of a face covers the whole screen, so none may jump.
+// Each is drawn at both places for a while, weaker at the one and stronger at
+// the other. With this MOVE_RAMP a third of them are drawn twice at a time.
 static inline void MixDrawOrders( const PrimitiveSet_t &set, int begin, int end, int visibleCount, double visiblePixels,
 		TransparencyBatchWorkspace_t &ws ) {
-	const int capFade = ws.config.capFade;
-	EnsureSize( ws.drawKeys, static_cast<size_t>( end ) );
-	ws.breakPlaces.clear();
+	static constexpr float MOVE_RAMP = 0.5f;
+	EnsureSize( ws.classicRanks, static_cast<size_t>( end ) );
+	EnsureSize( ws.movedStrengths, static_cast<size_t>( end ) );
+	ws.breakRanks.clear();
 	uint32_t rank = 0u;
 	int nextBreak = 0;
 	for ( int i = begin; i <= end; ++i ) {
 		for ( ; nextBreak < set.breakCount && ( i == end || set.breaks[nextBreak] <= static_cast<uint32_t>( i ) ); ++nextBreak ) {
-			ws.breakPlaces.push_back( ( static_cast<float>( rank ) * static_cast<float>( capFade ) / static_cast<float>( visibleCount )
-				+ static_cast<float>( CAP_FADE_STEPS - capFade ) ) / static_cast<float>( CAP_FADE_STEPS ) );
+			ws.breakRanks.push_back( rank );
 		}
 		if ( i < end && ( ws.prepared[static_cast<size_t>( i )].flags & PRIM_FLAG_VISIBLE ) != 0u ) {
-			ws.drawKeys[static_cast<size_t>( i )] = rank++;
+			ws.classicRanks[static_cast<size_t>( i )] = rank++;
 		}
 	}
-	const double inFront = visiblePixels * static_cast<double>( CAP_FADE_STEPS - capFade ) / static_cast<double>( CAP_FADE_STEPS );
-	double pixels = 0.0;
+	const float done = static_cast<float>( CAP_FADE_STEPS - ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
+	const float front = ( 1.0f + MOVE_RAMP ) * MinF( done / MIX_MOVE_END, 1.0f );
+	double fartherPixels = 0.0;
 	for ( int order = visibleCount - 1; order >= 0; --order ) {
 		const uint32_t primIndex = ws.sortKeys[static_cast<size_t>( order )].primIndex;
-		pixels += ws.prepared[primIndex].uncappedAreaPx;
-		if ( pixels > inFront ) {
-			break;
-		}
-		ws.drawKeys[primIndex] = static_cast<uint32_t>( visibleCount + order );
+		const float place = static_cast<float>( fartherPixels / ( visiblePixels + 1.0 ) );
+		fartherPixels += ws.prepared[primIndex].uncappedAreaPx;
+		const float moved = ClampF( ( front - place ) / MOVE_RAMP, 0.0f, 1.0f );
+		ws.movedStrengths[primIndex] = ( set.attributes[primIndex].fadeMode == FADE_NONE )
+			? ( ( moved >= 0.5f ) ? FULL_STRENGTH : 0u )
+			: static_cast<uint32_t>( moved * static_cast<float>( FULL_STRENGTH ) + 0.5f );
 	}
+}
+
+// Lists what an unbatched fade draws, in draw order.
+static inline void ListMixedDraws( TransparencyBatchWorkspace_t &ws ) {
+	const uint32_t count = static_cast<uint32_t>( ws.survivors.size() );
+	ws.mixedDraws.clear();
+	for ( uint32_t i = count; i-- > 0u; ) {
+		const Survivor_t &survivor = ws.survivors[i];
+		const uint32_t atBack = ( survivor.strength * ws.movedStrengths[survivor.primIndex] + FULL_STRENGTH / 2u ) / FULL_STRENGTH;
+		if ( atBack > 0u ) {
+			ws.mixedDraws.push_back( { count - 1u - i, i, atBack } );
+		}
+	}
+	const std::ptrdiff_t backDraws = static_cast<std::ptrdiff_t>( ws.mixedDraws.size() );
+	for ( uint32_t i = count; i-- > 0u; ) {
+		const Survivor_t &survivor = ws.survivors[i];
+		const uint32_t atBack = ( survivor.strength * ws.movedStrengths[survivor.primIndex] + FULL_STRENGTH / 2u ) / FULL_STRENGTH;
+		if ( atBack < survivor.strength ) {
+			ws.mixedDraws.push_back( { count + ws.classicRanks[survivor.primIndex], i, survivor.strength - atBack } );
+		}
+	}
+	std::sort( ws.mixedDraws.begin() + backDraws, ws.mixedDraws.end(),
+		[]( const MixedDraw_t &a, const MixedDraw_t &b ) {
+			return ( a.key != b.key ) ? ( a.key < b.key ) : ( a.survivor > b.survivor );
+		} );
+}
+
+// A weaker copy of a cut primitive.
+static inline uint32_t CopyClipSlice( TransparencyBatchWorkspace_t &ws, uint32_t clipSlice, TransparencyFadeMode_t fadeMode,
+		TransparencyStream_t stream, uint32_t strength ) {
+	ClipSlice_t slice = ws.clipSlices[clipSlice];
+	const uint32_t source = slice.vertOffset;
+	slice.vertOffset = static_cast<uint32_t>( ws.clipScratchVerts.size() );
+	for ( uint32_t v = 0; v < slice.vertCount; ++v ) {
+		BatchVertex_t vert = ws.clipScratchVerts[source + v];
+		ScaleColor( vert.color, fadeMode, stream, strength );
+		ws.clipScratchVerts.push_back( vert );
+	}
+	ws.clipSlices.push_back( slice );
+	return static_cast<uint32_t>( ws.clipSlices.size() - 1u );
 }
 
 // Without batching the exact order is kept and only neighbours are merged.
 static inline void ScheduleInOrder( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
-	const size_t count = ws.survivors.size();
+	const bool mixed = ws.config.capFade > 0;
+	if ( mixed ) {
+		ListMixedDraws( ws );
+	}
+	const size_t count = mixed ? ws.mixedDraws.size() : ws.survivors.size();
+	const uint32_t survivorCount = static_cast<uint32_t>( ws.survivors.size() );
 	for ( int s = 0; s < 2; ++s ) {
 		ws.streamItems[s].clear();
 		ws.streamItems[s].reserve( count );
 	}
 	ws.flushedRuns.clear();
-	const bool mixed = ws.config.capFade > 0;
-	if ( mixed ) {
-		EnsureSize( ws.drawOrder, count );
-		for ( size_t i = 0; i < count; ++i ) {
-			ws.drawOrder[i] = { ws.drawKeys[ws.survivors[i].primIndex], static_cast<uint32_t>( i ) };
-		}
-		std::sort( ws.drawOrder.begin(), ws.drawOrder.begin() + static_cast<std::ptrdiff_t>( count ),
-			[]( const OrderKey_t &a, const OrderKey_t &b ) {
-				return ( a.key != b.key ) ? ( a.key < b.key ) : ( a.survivor > b.survivor );
-			} );
-	}
 
 	uint32_t breaksBefore = 0u;
 	for ( size_t i = 0; i < count; ++i ) {
-		const Survivor_t &survivor = ws.survivors[mixed ? ws.drawOrder[i].survivor : ( count - 1u - i )];
-		while ( mixed && breaksBefore < ws.breakPlaces.size()
-				&& ws.breakPlaces[breaksBefore] * static_cast<float>( count ) <= static_cast<float>( i ) ) {
-			++breaksBefore;
-		}
+		Survivor_t survivor = ws.survivors[mixed ? ws.mixedDraws[i].survivor : ( count - 1u - i )];
 		const PrimAttributes_t &a = set.attributes[survivor.primIndex];
 		const TransparencyStream_t stream = static_cast<TransparencyStream_t>( ws.prepared[survivor.primIndex].stream );
+		if ( mixed ) {
+			const MixedDraw_t &draw = ws.mixedDraws[i];
+			while ( breaksBefore < ws.breakRanks.size() && survivorCount + ws.breakRanks[breaksBefore] <= draw.key ) {
+				++breaksBefore;
+			}
+			if ( survivor.clipSlice != NOT_CLIPPED && draw.strength != FULL_STRENGTH ) {
+				survivor.clipSlice = CopyClipSlice( ws, survivor.clipSlice, a.fadeMode, stream, draw.strength );
+			}
+			survivor.strength = draw.strength;
+		}
 		std::vector<StreamEmitItem_t> &items = ws.streamItems[stream];
 		if ( ws.flushedRuns.empty() || ws.flushedRuns.back().stream != stream || ws.flushedRuns.back().stateIndex != a.stateIndex
 				|| ws.flushedRuns.back().breaksBefore != breaksBefore ) {
@@ -2792,12 +2859,8 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 // Weakens a corner that a fading cap still draws.
 static inline void ScaleVertexStrength( uint8_t color[4], TransparencyFadeMode_t fadeMode, TransparencyStream_t stream,
 		uint32_t strength ) {
-	if ( strength == detail::FULL_STRENGTH ) {
-		return;
-	}
-	const bool alphaOnly = detail::FadesAlphaOnly( fadeMode, stream );
-	for ( int c = alphaOnly ? 3 : 0; c < ( alphaOnly ? 4 : 3 ); ++c ) {
-		color[c] = static_cast<uint8_t>( ( color[c] * strength + detail::FULL_STRENGTH / 2u ) / detail::FULL_STRENGTH );
+	if ( strength != detail::FULL_STRENGTH ) {
+		detail::ScaleColor( color, fadeMode, stream, strength );
 	}
 }
 

@@ -86,12 +86,15 @@ stage that ignores vertex colour cannot fade: its primitives leave one by one,
 each when its strength passes one half.
 
 Without batching the fade also has to lead from the classic draw order to the
-depth order (`MixDrawOrders`). Step by step the nearest primitives leave their
-classic places and go in front in depth order, in proportion to the pixels they
-fill. The rest is still in the classic order and is what the cap fades out.
-Translucent surfaces that are not batched keep their place between the
-primitives, which `PrimitiveSet_t::breaks` and `BatchRun_t::breaksBefore` tell,
-and move behind all of them at an even pace.
+depth order (`MixDrawOrders`). From the farthest to the nearest the primitives
+leave their classic places and go to the back in depth order, so two of them
+change places at most once, and translucent surfaces that are not batched never
+move. `PrimitiveSet_t::breaks` and `BatchRun_t::breaksBefore` tell where those
+are. A near sprite can cover the whole screen, so none jumps: each is drawn at
+both places for a while, weaker at the one and stronger at the other. That costs
+up to half of the uncapped fill on top for part of the fade. The classic order
+may draw far smoke in front, so what the cap drops starts to weaken only when
+part of it has gone to the back.
 
 A view with no earlier frame, for example after a map load, starts capped.
 
