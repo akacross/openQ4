@@ -1752,7 +1752,9 @@ struct TransparencyCapGovernor_t {
 // Advances one frame. savedNs and costNs are the estimated nanoseconds that
 // capping saves and takes. Returns the capFade to plan this view with, or -1 to
 // leave it uncapped. idleIsClassic says that an uncapped view takes the classic
-// path. Its draw order is another one, so only a whole fade leads there.
+// path. Its draw order is another one, so only a whole fade leads there. Other
+// views can follow the state, so it moves in steps even while this view has
+// nothing to drop.
 static inline int StepTransparencyCapGovernor( TransparencyCapGovernor_t &gov, const CapEstimate_t &estimate,
 		double savedNs, double costNs, bool idleIsClassic ) {
 	const bool onScreen = gov.onScreen;
@@ -1770,7 +1772,7 @@ static inline int StepTransparencyCapGovernor( TransparencyCapGovernor_t &gov, c
 	gov.idleFrames = pays ? 0 : ( gov.idleFrames + 1 );
 	if ( gov.idleFrames >= CAP_RELEASE_FRAMES ) {
 		gov.capFade++;
-		if ( gov.capFade >= CAP_FADE_STEPS || ( !estimate.canDrop && !idleIsClassic ) ) {
+		if ( gov.capFade >= CAP_FADE_STEPS ) {
 			gov.Clear();
 			gov.onScreen = true;
 			return -1;

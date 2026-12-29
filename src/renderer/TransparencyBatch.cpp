@@ -764,6 +764,22 @@ static viewGovernor_t &FindViewGovernor( const viewDef_t *viewDef ) {
 
 /*
 ====================
+StepEmptyViewGovernor
+
+A main view without particles has nothing to cap, but its subviews may have. They
+follow its cap, so it must let go step by step here too.
+====================
+*/
+static void StepEmptyViewGovernor( viewGovernor_t &slot, bool idleIsClassic ) {
+	openq4::transparency::CapEstimate_t nothing;
+	nothing.Clear();
+	slot.savedNs = 0.0;
+	slot.costNs = 0.0;
+	openq4::transparency::StepTransparencyCapGovernor( slot.governor, nothing, 0.0, 0.0, idleIsClassic );
+}
+
+/*
+====================
 WriteCapture
 
 Writes this view's primitives for tools/tests/native/TransparencyBatchBenchmark.cpp.
@@ -1187,6 +1203,8 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 	// drawn costs more than capping them.
 	cfg.exactTileStats = r_showTransparencyOverdraw.GetInteger() != 0;
 
+	const bool showHeatmap = mainView && r_showTransparencyOverdraw.GetInteger() == 1;
+
 	const int tilesX = detail::ClampI( ( vpW + cfg.tileSize - 1 ) / cfg.tileSize, 1, MAX_TILES_X );
 	const int tilesY = detail::ClampI( ( vpH + cfg.tileSize - 1 ) / cfg.tileSize, 1, MAX_TILES_Y );
 	const int numTiles = tilesX * tilesY;
@@ -1219,32 +1237,12 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 	while ( translucentBegin > 0 && surfSort( translucentBegin - 1 ) >= SS_FAR ) {
 		--translucentBegin;
 	}
-	if ( translucentBegin >= translucentEnd ) {
-		if ( mainView ) {
-			g_lastStats = viewStats;
-		}
-		return;
-	}
-	viewStats.totalTranslucentSurfs = translucentEnd - translucentBegin;
-
-	// Optional race-free frame-allocated tile heatmap overlay for r_showTransparencyOverdraw 1.
-	transparencyOverdrawOverlay_t *overlay = NULL;
-	if ( mainView && r_showTransparencyOverdraw.GetInteger() == 1 ) {
-		overlay = static_cast<transparencyOverdrawOverlay_t *>( R_ClearedFrameAlloc( sizeof( *overlay ) ) );
-		overlay->tilesX = tilesX;
-		overlay->tilesY = tilesY;
-		overlay->maxLayers = cfg.maxLayersPerTile;
-		overlay->cappingActive = overdrawCapEnabled;
-		overlay->rawLayers = static_cast<uint8_t *>( R_ClearedFrameAlloc( numTiles ) );
-		overlay->cappedLayers = static_cast<uint8_t *>( R_ClearedFrameAlloc( numTiles ) );
-		viewDef->transparencyOverdrawOverlay = overlay;
-	}
 
 	// Who decides about capping. The second eye and all subviews do what the
 	// first main view of the frame does: only a view that is drawn every frame
 	// can fade the cap.
 	const int capSkip = r_transparencyCapSkip.GetInteger();
-	const bool governed = overdrawCapEnabled && capSkip != 0 && overlay == NULL;
+	const bool governed = overdrawCapEnabled && capSkip != 0 && !showHeatmap;
 	viewGovernor_t *slot = NULL;
 	bool decides = false;
 	bool capping = false;
@@ -1265,9 +1263,34 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 			viewStats.estimatedCostNs = slot->costNs;
 		}
 	}
+	const bool idleIsClassic = governed && !batchingEnabled;
+
+	if ( translucentBegin >= translucentEnd ) {
+		if ( decides ) {
+			StepEmptyViewGovernor( *slot, idleIsClassic );
+		}
+		if ( mainView ) {
+			g_lastStats = viewStats;
+		}
+		return;
+	}
+	viewStats.totalTranslucentSurfs = translucentEnd - translucentBegin;
+
+	// Optional race-free frame-allocated tile heatmap overlay for r_showTransparencyOverdraw 1.
+	transparencyOverdrawOverlay_t *overlay = NULL;
+	if ( showHeatmap ) {
+		overlay = static_cast<transparencyOverdrawOverlay_t *>( R_ClearedFrameAlloc( sizeof( *overlay ) ) );
+		overlay->tilesX = tilesX;
+		overlay->tilesY = tilesY;
+		overlay->maxLayers = cfg.maxLayersPerTile;
+		overlay->cappingActive = overdrawCapEnabled;
+		overlay->rawLayers = static_cast<uint8_t *>( R_ClearedFrameAlloc( numTiles ) );
+		overlay->cappedLayers = static_cast<uint8_t *>( R_ClearedFrameAlloc( numTiles ) );
+		viewDef->transparencyOverdrawOverlay = overlay;
+	}
+
 	// Without batching an uncapped view is left to the classic path. It is still
 	// looked at from time to time, and at once when no earlier frame showed it.
-	const bool idleIsClassic = governed && !batchingEnabled;
 	if ( idleIsClassic && !capping
 			&& ( !decides || ( slot->governor.onScreen && ( tr.frameCount % TRANSPARENCY_PROBE_FRAMES ) != 0 ) ) ) {
 		viewStats.passthroughSurfs = viewStats.totalTranslucentSurfs;
@@ -1309,6 +1332,9 @@ void R_TransparencyBatch_ProcessView( viewDef_t *viewDef ) {
 	myGlMultMatrix( viewDef->worldSpace.modelViewMatrix, viewDef->projectionMatrix, worldViewProj );
 
 	if ( !anyBandToProcess ) {
+		if ( decides ) {
+			StepEmptyViewGovernor( *slot, idleIsClassic );
+		}
 		viewStats.passthroughSurfs = viewStats.totalTranslucentSurfs;
 		if ( mainView ) {
 			RecordViewStats( startUs, viewStats );

@@ -105,7 +105,9 @@ Batching has steps of its own. It draws whole groups in depth order, and a group
 that merges or splits changes the order of overlapping smoke and fire. That
 happens in any moving scene, and a fade can trigger it too.
 
-The second eye and the subviews of a frame follow its first main view.
+The second eye and the subviews of a frame follow its first main view. So the
+decision also moves in steps while that view has no particles or nothing to drop:
+a mirror may still show some.
 
 ## Checks
 
@@ -117,7 +119,8 @@ The second eye and the subviews of a frame follow its first main view.
   `--help` for the cases. `off` and `parity` compare whole captures with those
   of another build, and `fade` compares every frame of a fade with the
   frame-to-frame change of the same scene in motion, and with both ends of the
-  fade.
+  fade, and checks that a mirror fades too when the main view stops
+  capping. A run without active Vulkan validation or OpenGL debug output fails.
 
 A quad twisted into a bow tie can lie outside its own edges in every tile.
 Capping then treats it as off screen, so such a quad disappears while capping

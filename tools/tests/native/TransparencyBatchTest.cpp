@@ -955,14 +955,15 @@ static void TestCapGovernorHysteresis() {
 }
 
 // When the uncapped view is the classic picture, its draw order differs from a
-// capped one, so every way there and back is a whole fade.
-static void TestGovernorReturnsToClassicInSteps() {
+// capped one, so every way there and back is a whole fade. With batching the same
+// holds for the state, which other views follow.
+static void TestGovernorMovesInSteps( bool idleIsClassic ) {
 	CapEstimate_t estimate;
 	estimate.Clear();
 	estimate.canDrop = true;
 	TransparencyCapGovernor_t gov;
 	gov.Clear();
-	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 10.0, 100.0, true ) == -1, "an idle view is classic" );
+	EXPECT_TRUE( StepTransparencyCapGovernor( gov, estimate, 10.0, 100.0, idleIsClassic ) == -1, "an idle view is uncapped" );
 	transparencySets::Random_t rnd( 0x7A11u );
 	int last = CAP_FADE_STEPS;
 	int engaged = 0;
@@ -971,14 +972,16 @@ static void TestGovernorReturnsToClassicInSteps() {
 		const int phase = ( f / 300 ) % 4;
 		estimate.canDrop = phase != 2 && rnd.Below( 5 ) != 0;
 		const double savedNs = ( phase == 0 ) ? 200.0 : ( phase == 1 ? 90.0 : 5.0 );
-		const int step = StepTransparencyCapGovernor( gov, estimate, savedNs, 100.0, true );
-		const int now = ( step < 0 ) ? CAP_FADE_STEPS : step;
+		const int step = StepTransparencyCapGovernor( gov, estimate, savedNs, 100.0, idleIsClassic );
+		const int now = gov.capping ? gov.capFade : CAP_FADE_STEPS;
+		const bool skipped = !idleIsClassic && !estimate.canDrop;
+		EXPECT_TRUE( step == ( ( gov.capping && !skipped ) ? gov.capFade : -1 ), "only a view with nothing to drop leaves the state" );
 		EXPECT_TRUE( now - last <= 1 && last - now <= 1, "the picture never moves by more than one step" );
 		engaged += ( now == 0 ) ? 1 : 0;
 		classic += ( now == CAP_FADE_STEPS ) ? 1 : 0;
 		last = now;
 	}
-	EXPECT_TRUE( engaged > 1000 && classic > 1000, "the view was capped and classic for long times" );
+	EXPECT_TRUE( engaged > 1000 && classic > 1000, "the view was capped and uncapped for long times" );
 }
 
 // A small software rasterizer: soft sprites as a constant share of their opacity.
@@ -1261,7 +1264,8 @@ int main() {
 	TestCappingMatchesDirectModel();
 	TestEstimateIsSafe();
 	TestCapGovernorHysteresis();
-	TestGovernorReturnsToClassicInSteps();
+	TestGovernorMovesInSteps( true );
+	TestGovernorMovesInSteps( false );
 	TestCapFadesWithoutAStep();
 	TestFadeKeepsForeignSurfacesInPlace();
 	TestStagedBandsAcrossThreads();
@@ -1270,6 +1274,6 @@ int main() {
 		std::fprintf( stderr, "TransparencyBatchTest: %d failure(s)\n", g_failures );
 		return EXIT_FAILURE;
 	}
-	std::printf( "TransparencyBatchTest: ALL 19/19 suites PASSED\n" );
+	std::printf( "TransparencyBatchTest: ALL 20/20 suites PASSED\n" );
 	return EXIT_SUCCESS;
 }
