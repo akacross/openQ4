@@ -18,6 +18,10 @@ and engine screenshots; no input is synthesized. Cases:
   timing    GPU cost of the copy and of the split, and of six faces and of the
             dirty ones, A-B-A in one session. Needs a quiet machine.
 
+--modern draws the OpenGL cases through the modern lit path, whose receivers
+test for equal depth: a split receiver with another vertex transform would drop
+surfaces there.
+
 The movers wear a perforated material with r_shadowMapStaticCutouts 0, which
 keeps a caster live while the simulation is frozen: a paused pose can then be
 drawn by each path in turn and the images compared.
@@ -53,6 +57,9 @@ FAILURES = ("VUID-", "Validation Error", "GL_INVALID_", "GL error", "glGetError"
 REPORT = re.compile(
     r"(?:SM|Vulkan shadow) point cubes: split=(\d) tier=(\d) faceCache=(\d) splitPasses=(\d+) moverFaces=(\d+) "
     r"staticCopies=(\d+) declined=(\S+) faceRefreshes=(\d+) facesRendered=(\d+) facesKept=(\d+)")
+MODERN = {name: 1 for name in ("r_rendererModernExecutor", "r_rendererModernSubmit", "r_rendererModernOpaque",
+                              "r_rendererModernDeferred", "r_rendererForwardPlus", "r_rendererModernVisible")}
+MODERN_MAPPED = re.compile(r"Modern classic lighting: ready=1 executed=1 .* shadowMapped=[1-9]")
 FIELDS = ("split", "tier", "faceCache", "splitPasses", "moverFaces", "staticCopies", "declined",
           "faceRefreshes", "facesRendered", "facesKept")
 
@@ -222,7 +229,7 @@ FALLBACKS = (("debugview", "r_shadowMapDebugMode 1", "r_shadowMapDebugMode 0", "
              ("composeoff", "r_shadowMapPointCompose 0", "r_shadowMapPointCompose 1", None))
 
 
-def split_script(vulkan: bool) -> Script:
+def split_script(vulkan: bool, modern: bool = False) -> Script:
     script = Script()
     mover_scene(script)
 
@@ -234,6 +241,8 @@ def split_script(vulkan: bool) -> Script:
         script.add("r_shadowMapPointFaceCache 1", "wait 10", f"echo PSPLIT_BEGIN_{name}_copies", "wait 10",
                    f"echo PSPLIT_END_{name}_copies", "r_shadowMapPointFaceCache 0")
         script.capture(f"{name}_split", f"{SPLIT} 1")
+        if modern:
+            script.add(f"echo PSPLIT_BEGIN_{name}_modern", "gfxInfo", f"echo PSPLIT_END_{name}_modern")
         for tier in (1, 2):
             script.capture(f"{name}_tier{tier}", f"{TIER} {tier}")
         script.capture(f"{name}_off", f"{SPLIT} 0", f"{TIER} 0")
@@ -287,11 +296,11 @@ def judge_pair(problems: list[str], metrics: dict, name: str, a, b, mae: float, 
         problems.append(f"{name}: {metrics[name]}")
 
 
-def case_split(binary: Path, api: str, out: Path) -> dict:
+def case_split(binary: Path, api: str, out: Path, modern: bool = False) -> dict:
     vulkan = api == "vulkan"
-    script = split_script(vulkan)
-    save = out / f"{api}-split"
-    code, text = run_client(binary, api, save, script.finish(), timeout=420)
+    script = split_script(vulkan, modern)
+    save = out / f"{api}{'-modern' if modern else ''}-split"
+    code, text = run_client(binary, api, save, script.finish(), cvars=MODERN if modern else None, timeout=420)
     problems, metrics, counters = log_problems(code, text), {}, {}
     missing = [label for label in script.labels if digest(save, label).startswith("missing")]
     if missing:
@@ -309,6 +318,8 @@ def case_split(binary: Path, api: str, out: Path) -> dict:
         judge_pair(problems, metrics, f"{pose}: fresh repeat", fresh, image(save, f"{pose}_fresh_again"), 0.0, 0.0)
         judge_pair(problems, metrics, f"{pose}: compose/fresh", image(save, f"{pose}_compose"), fresh, 0.02, 0.0005)
         judge_pair(problems, metrics, f"{pose}: split/fresh", image(save, f"{pose}_split"), fresh, 0.02, 0.0005)
+        if modern and not MODERN_MAPPED.search(between(text, f"{pose}_modern")):
+            problems.append(f"{pose}: the modern lit path did not draw the lamp")
         for tier in (1, 2):
             judge_pair(problems, metrics, f"{pose}: tier{tier}/fresh", image(save, f"{pose}_tier{tier}"), fresh,
                        0.12 * tier, 0.01 * tier)
@@ -748,7 +759,10 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "point_shadow_split")
     parser.add_argument("--api", nargs="+", choices=("gl", "vulkan"), default=["gl", "vulkan"])
     parser.add_argument("--case", nargs="+", choices=CASES, default=["split", "faces", "combined", "lifetime"])
+    parser.add_argument("--modern", action="store_true", help="Draw the split case through OpenGL's modern lit path")
     args = parser.parse_args()
+    if args.modern and (args.api != ["gl"] or args.case != ["split"]):
+        parser.error("--modern goes with --api gl --case split")
     if "baseline" in args.case and args.baseline is None:
         parser.error("--case baseline needs --baseline")
     out = args.output.resolve()
@@ -762,7 +776,7 @@ def main() -> int:
                     continue
                 result = case_parity(out)
             elif case == "split":
-                result = case_split(binary, api, out)
+                result = case_split(binary, api, out, args.modern)
             elif case in ("faces", "combined"):
                 result = case_faces(binary, api, out, split=case == "combined")
             elif case == "lifetime":
@@ -772,13 +786,13 @@ def main() -> int:
             else:
                 result = case_timing(binary, api, out)
             failed |= bool(result["problems"])
-            print(f"{'FAIL' if result['problems'] else 'PASS'} {api} {case}")
+            print(f"{'FAIL' if result['problems'] else 'PASS'} {api} {case}{' modern' if args.modern else ''}")
             for problem in result["problems"][:20]:
                 print("  ", problem)
             for key, row in (result["metrics"] if api == "parity" else result.get("timing", {})).items():
                 print("  ", key, json.dumps(row))
             sys.stdout.flush()
-            (out / f"report-{api}-{case}.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
+            (out / f"report-{api}{'-modern' if args.modern else ''}-{case}.json").write_text(json.dumps(result, indent=1), encoding="utf-8")
     return int(failed)
 
 
