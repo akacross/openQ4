@@ -1162,6 +1162,7 @@ def validate_validation_wiring() -> None:
         "renderer_stencil_debug_capture.py",
         "renderer_tiled_capture.py",
         "renderer_modern_lit_frame.py",
+        "renderer_occlusion_culling.py",
         "renderer_view_capture.py",
         "renderer_hdr_stock_fallback.py",
         "renderer_hdr_output.py",

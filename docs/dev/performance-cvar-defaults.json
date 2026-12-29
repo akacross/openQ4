@@ -824,6 +824,7 @@
   "r_testGammaBias": "0",
   "r_testStepGamma": "0",
   "r_transparencyBatching": "0",
+  "r_transparencyCapSkip": "1",
   "r_transparencyMaxLayers": "8",
   "r_transparencyMinTileCoverage": "0.20",
   "r_transparencyOpacityCutoff": "0.96",
