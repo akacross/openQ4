@@ -396,8 +396,14 @@ static void R_ForgetParsedMaterial( idMaterial *material ) {
 	registry.materials.erase( material );
 }
 
-// R_ReparseMaterials is parsing materials again itself.
+// R_ReparseMaterials is parsing materials again itself. An image it loads can
+// end the pass with an error, so the scope clears the flag.
 static bool materialsReparsing = false;
+
+struct materialsReparsingScope_t {
+	materialsReparsingScope_t() { materialsReparsing = true; }
+	~materialsReparsingScope_t() { materialsReparsing = false; }
+};
 
 /*
 =============
@@ -7028,7 +7034,7 @@ static int R_ReparseMaterials( const std::vector<idMaterial *> &parsed, const id
 	std::unordered_set<idImage *> dropped;
 	idList<idImage *> oldImages, newImages;
 	int reparsed = 0;
-	materialsReparsing = true;
+	const materialsReparsingScope_t reparsing;
 	for ( int i = 0; i < stale.Num(); i++ ) {
 		oldImages.SetNum( 0, false );
 		newImages.SetNum( 0, false );
@@ -7065,7 +7071,6 @@ static int R_ReparseMaterials( const std::vector<idMaterial *> &parsed, const id
 			}
 		}
 	}
-	materialsReparsing = false;
 	for ( const auto &replacement : replacements ) {
 		replacement.first->SetLevelLoadLifetime( replacement.second || wasOutside( replacement.first ) );
 	}

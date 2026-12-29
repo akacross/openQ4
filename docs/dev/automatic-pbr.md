@@ -75,7 +75,9 @@ drops the world's interactions. `_orm` is used as it is, `_rmao` through the ima
 `packRMAO`, and `_ao` alone or with one of them through `packAO`, so the shaders
 only ever see the ORM layout. A program longer than an image name (255
 characters) is refused with a warning, because the image manager answers one
-with a fatal error.
+with a fatal error. Beyond that a sidecar is an ordinary image: any size loads,
+and a damaged TGA raises the loader's error, which names the file and ends the
+level.
 
 **Lock.** Materials may be parsed off the main thread, so the rules and the
 cache have a mutex. Nothing under it reads a file or prints: during a level load
