@@ -58,8 +58,21 @@ FIRES = ("effects/fire/column_128.fx", "effects/smoke/slowsmoke_256.fx", "effect
 # out of view skip frames by the global frame number. Comparing two processes
 # needs a run without either. The filter is a substring of the effect name:
 # "effects/fire/..." and "effects/smoke/..." share "e/".
+#
+# Every effect takes from the same random numbers, and how many frames pass before
+# a scene is set up depends on the load of the machine. So a scene that brings its
+# own effects starts with all others silent. Combat then runs with every effect:
+# its explosions are made of many, and its runs repeat less often.
 def repeatable(scene: str) -> dict[str, object]:
-    return {"bse_singleEffect": "explosions/" if scene == "combat" else "e/", "bse_skipCulledLoopService": 0}
+    return {"bse_singleEffect": "e/" if scene == "ordinary" else "none/", "bse_skipCulledLoopService": 0}
+
+
+def repeatable_lines(scene: str) -> list[str]:
+    lines = scene_lines(scene)
+    if scene != "ordinary":
+        first = next(i for i, line in enumerate(lines) if line.startswith("spawn "))
+        lines.insert(first, 'bse_singleEffect ""' if scene == "combat" else "bse_singleEffect e/")
+    return lines
 
 
 BARREL = ("model models/mapobjects/strogg/barrels/medium1_low.lwo burn 0 health 5 "
@@ -295,13 +308,23 @@ def same_in_some_run(args, api: str, name: str, scene: str, lines: list[str], na
     return dirs, hashes, False
 
 
+def particles(out: Path, tag: str, label: str, errors: list[str]) -> int:
+    """How many particles the feature worked on. Without any, two equal pictures prove nothing."""
+    info = statuses((out / "baseoq4" / LOG).read_text(errors="replace"))
+    count = int(info.get(tag, {}).get("inputPrims", 0))
+    if count == 0:
+        errors.append(f"{label}: the scene shows no particles, so nothing was compared")
+    return count
+
+
 def case_off(args, api: str, errors: list[str]) -> dict:
     report = {}
     for scene in args.scenes:
-        lines = [*scene_lines(scene), shot("off"), "r_transparencyBatching 1", "r_transparencyOverdrawCap 1", "wait 30",
-                 *RESET, "wait 6", shot("off_again")]
+        lines = [*repeatable_lines(scene), shot("off"), "r_transparencyBatching 1", "r_transparencyOverdrawCap 1", "wait 30",
+                 "echo TB_on", "rendererTransparencyStatus", *RESET, "wait 6", shot("off_again")]
         dirs, hashes, same = same_in_some_run(args, api, f"off_{scene}", scene, lines, ("off", "off_again"), errors)
-        report[scene] = {"identical": same, "hashes": hashes}
+        report[scene] = {"identical": same, "hashes": hashes,
+                         "particles": particles(dirs["new"], "on", f"off {api} {scene}", errors)}
         for label, runs in hashes.items():
             if any(off != again for off, again in runs):
                 errors.append(f"off {api} {scene} {label}: switching the features on and off again changed the picture")
@@ -324,12 +347,13 @@ MODES = {
 def case_parity(args, api: str, errors: list[str]) -> dict:
     report = {}
     for scene in args.scenes:
-        lines = scene_lines(scene) + [shot("off")]
+        lines = repeatable_lines(scene) + [shot("off")]
         for mode, cvars in MODES.items():
             lines += [*RESET, *cvars, "wait 6", f"echo TB_{mode}", "rendererTransparencyStatus", shot(mode)]
         dirs, hashes, same = same_in_some_run(args, api, f"parity_{scene}", scene, lines, ("off", *MODES), errors)
         info = statuses((dirs["new"] / "baseoq4" / LOG).read_text(errors="replace"))
-        rows: dict[str, object] = {"identical": same, "hashes": hashes}
+        rows: dict[str, object] = {"identical": same, "hashes": hashes,
+                                   "particles": particles(dirs["new"], "both", f"parity {api} {scene}", errors)}
         for mode in ("off", *MODES):
             a, b = picture(dirs["base"], mode), picture(dirs["new"], mode)
             row = {"status": info.get(mode, {})}
