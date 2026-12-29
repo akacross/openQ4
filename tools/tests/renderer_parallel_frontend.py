@@ -599,6 +599,7 @@ def main() -> int:
     report, failures = MODES[options.mode](options)
     report = {"mode": options.mode, "run": tag(options), "set": options.set, **report, "failures": failures}
     path = options.output / f"{options.mode}-{tag(options)}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
     print(f"renderer_parallel_frontend {options.mode} {tag(options)}: {'FAIL' if failures else 'PASS'}")
