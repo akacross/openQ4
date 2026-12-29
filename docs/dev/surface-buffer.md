@@ -148,6 +148,11 @@ environment and light grid terms, and the classic baked light grid. Direct
 light never sees it. The stock game ships no baked light grids and no PBR
 materials, so in stock scenes it changes nothing.
 
+[Automatic PBR materials](automatic-pbr.md) count as native PBR here: the buffer
+holds the roughness and metalness they are lit with, and their ambient light
+follows the bent normals. Only their occlusion stays with the finished frame,
+like a stock surface's.
+
 `r_gtaoTemporal` averages up to eight frames. Each turns the slices by a golden
 fraction of all sixteen patterns, so a texel sees directions far apart. A texel
 keeps its history only while all of this holds:

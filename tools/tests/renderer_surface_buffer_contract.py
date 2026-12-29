@@ -79,7 +79,11 @@ def validate_agreed_numbers() -> None:
     require(read(RENDERER / "Vulkan" / "vk_GuiExecutor.cpp"), "static const vkPostSpecInfo_t vkBentNormalSpec = { 1, { 1, 0, 0, 0 } };",
             "vk_GuiExecutor.cpp")
     require(read(RENDERER / "Vulkan" / "vk_Interactions.cpp"),
-            "const bool bentNormals = screenAOUsed && VK_PostProcess_SSAOFieldBent( viewDef );", "vk_Interactions.cpp")
+            "const bool bentNormals = screenAOField && VK_PostProcess_SSAOFieldBent( viewDef );", "vk_Interactions.cpp")
+    # Automatic materials light their surfaces too: the buffer holds them, on both backends.
+    require(read(RENDERER / "Vulkan" / "vk_SurfaceBuffer.cpp"), "const bool native = VK_PBR_LitOpaqueSurface( surf );", "vk_SurfaceBuffer.cpp")
+    require(read(RENDERER / "draw_surfacebuffer.cpp"), "const bool native = material->HasPBR() && RB_GLPBR_SurfaceOwned( surf );",
+            "draw_surfacebuffer.cpp")
     hooks = read(RENDERER / "Vulkan" / "vk_ExecutorHooks.h")
     bases = sorted(int(value) for value in re.findall(r"VK_EXTRA_KIND_\w+_BASE\s*=\s*(\d+)", hooks))
     assert bases and all(b - a >= 16 for a, b in zip(bases, bases[1:])) and bases[-1] == 112, \

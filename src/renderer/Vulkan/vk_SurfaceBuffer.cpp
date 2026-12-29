@@ -35,8 +35,8 @@
 
 using namespace openq4::surface_buffer;
 
-// vk_Interactions.cpp: an opaque or perforated surface native PBR owns.
-bool VK_PBR_NativeOpaqueSurface( const drawSurf_t *surf );
+// vk_Interactions.cpp: an opaque or perforated surface native PBR lights.
+bool VK_PBR_LitOpaqueSurface( const drawSurf_t *surf );
 
 enum vkSurfaceModule_t {
 	VK_SURFACE_MODULE_VERTEX,
@@ -454,17 +454,18 @@ static void VK_SurfaceBuffer_BindDraw( VkCommandBuffer cmd, VkPipeline pipeline,
 
 // The material of a surface; true when native PBR lights it.
 static bool VK_SurfaceBuffer_Material( const drawSurf_t *surf, surfaceBufferDraw_t &draw, idImage *&albedo ) {
-	const bool native = VK_PBR_NativeOpaqueSurface( surf );
+	const bool native = VK_PBR_LitOpaqueSurface( surf );
 	R_SurfaceBuffer_Material( surf, native, draw );
 	albedo = VK_PBR_DepthCoverage( surf ) ? surf->material->GetPBRInfo().albedo.image : NULL;
 	return native;
 }
 
-static void VK_SurfaceBuffer_Count( const surfaceBufferDraw_t &draw, bool native ) {
+static void VK_SurfaceBuffer_Count( const drawSurf_t *surf, const surfaceBufferDraw_t &draw, bool native ) {
 	const int kind = static_cast<int>( draw.block.layerInfo[ 2 ] );
 	surfaceBufferStatus_t &status = vkSurface.status;
 	status.surfaces += kind != SURFACE_KIND_NONE ? 1 : 0;
 	status.nativePBR += native ? 1 : 0;
+	status.authoredPBR += native && surf->material->HasAuthoredPBR() ? 1 : 0;
 	status.moving += kind == SURFACE_KIND_MOVING ? 1 : 0;
 }
 
@@ -515,7 +516,7 @@ static bool VK_SurfaceBuffer_FillSurfaces( const viewDef_t *viewDef, drawSurf_t 
 			// The scene's depth already holds covered texels alone.
 			draw.block.alphaInfo[ 0 ] = 0.0f;
 		}
-		VK_SurfaceBuffer_Count( draw, native );
+		VK_SurfaceBuffer_Count( surf, draw, native );
 		vkSurfaceWinding_t winding( cmd, surf );
 		VK_Exec_SetSurfScissor( cmd, viewDef, surf, fbHeight );
 		if ( surf->space != currentSpace ) {
@@ -663,7 +664,7 @@ void VK_SurfaceBuffer_BindPrepassDraw( VkCommandBuffer cmd, const drawSurf_t *su
 		// Past its uniforms a draw keeps its shape, not its coverage: rather a
 		// solid leaf than a missing wall.
 	}
-	VK_SurfaceBuffer_Count( draw, native );
+	VK_SurfaceBuffer_Count( surf, draw, native );
 	VK_SurfaceBuffer_BindDraw( cmd, vkSurface.prepassPipeline, surf, draw, mvp );
 }
 
@@ -954,7 +955,7 @@ static bool VK_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	if ( classicDepth != NULL ) {
 		sets[ 4 ] = VK_SurfaceBuffer_Descriptor( classicDepth );
 		block.bentInfo[ 2 ] = 1.0f;
-	} else if ( status.nativePBR > 0 ) {
+	} else if ( status.authoredPBR > 0 ) {
 		// The whole finished frame takes one factor (cel shading's world ink).
 		block.bentInfo[ 2 ] = -1.0f;
 	}

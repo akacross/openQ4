@@ -332,6 +332,7 @@ static void RB_SurfaceBuffer_DrawSurface( const rbSurfaceProgram_t *program, con
 
 	rbSurface.status.surfaces++;
 	rbSurface.status.nativePBR += native ? 1 : 0;
+	rbSurface.status.authoredPBR += native && material->HasAuthoredPBR() ? 1 : 0;
 	rbSurface.status.moving += draw.block.layerInfo[2] == static_cast<float>( SURFACE_KIND_MOVING ) ? 1 : 0;
 
 	idImage *albedo = NULL;
@@ -567,7 +568,7 @@ static bool RB_SurfaceBuffer_DrawOcclusion( const viewDef_t *viewDef, idImage *f
 	if ( classicDepth != NULL ) {
 		RB_SurfaceBuffer_BindDepthTexture( classicDepth, RB_UNIT_CLASSIC_DEPTH );
 		block.bentInfo[2] = 1.0f;
-	} else if ( status.nativePBR > 0 ) {
+	} else if ( status.authoredPBR > 0 ) {
 		// The whole finished frame takes one factor (cel shading's world ink).
 		block.bentInfo[2] = -1.0f;
 	}

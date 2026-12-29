@@ -167,6 +167,7 @@ typedef struct surfaceBufferStatus_s {
 	int			surfaces;			// drawn into the buffer
 	int			moving;
 	int			nativePBR;
+	int			authoredPBR;		// of those, not automatic: they take occlusion while they are lit
 	bool		merged;				// filled inside the depth prepass
 	bool		ownDepth;			// tested against its own depth, not the scene's
 	bool		occlusion;			// GTAO read it

@@ -1848,14 +1848,14 @@ static void RB_GLPBR_SetMaterialUniforms( const glPBRReceiverUniforms_t &uniform
 	}
 	if ( uniforms.screenAO >= 0 ) {
 		// The field describes the opaque surface in front: a translucent or
-		// coverage draw never reads it. An automatic material leaves it to
-		// the classic composite, which occludes its surface (RB_SSAONativePBRSurface).
+		// coverage draw never reads it. An automatic material leaves its
+		// occlusion to the classic composite (RB_SSAONativePBRSurface). Its
+		// ambient light still follows the bent normals, as a stock surface's does.
 		idImage *field = NULL;
 		float invSize[2] = { 0.0f, 0.0f };
 		const bool screenAO = alphaScale <= 0.0f && !coverageOnly && RB_SSAOIndirectField( &field, invSize );
-		const bool occluded = screenAO && !material.automatic;
-		glUniform4fARB( uniforms.screenAO, occluded ? 1.0f : 0.0f, invSize[0], invSize[1],
-			occluded && RB_SSAOBentNormalField( &field, invSize ) ? 1.0f : 0.0f );
+		glUniform4fARB( uniforms.screenAO, screenAO && !material.automatic ? 1.0f : 0.0f, invSize[0], invSize[1],
+			screenAO && RB_SSAOBentNormalField( &field, invSize ) ? 1.0f : 0.0f );
 		RB_GLPBR_BindRawUnit( GL_PBR_UNIT_SCREEN_AO, GL_TEXTURE_2D,
 			( screenAO ? field : globalImages->whiteImage )->GetDeviceHandle() );
 	}

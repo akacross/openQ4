@@ -18,6 +18,10 @@ stock map (hidden window, frozen game time, no synthesized input):
   a camera step and baked room cubes; the two backends against each other;
 - lifecycle: resize, vid_restart, multisampling, half resolution, resolution
   scale and a map change with everything on, back to the first frame;
+- automatic: with automatic PBR materials (r_pbrInferFromLegacyMaterials) the
+  buffer holds the material that lights the surface, alike on both backends,
+  the occlusion view still shows occlusion and bent normals reach the ambient
+  light;
 - cost: GPU time without the buffer, with it, without the depth levels, in a
   pass of its own and with history. Run it alone on the machine.
 
@@ -137,6 +141,17 @@ REFLECTIONS = [
     ('surface-norooms', {'r_screenReflectionMaxRoughness': '0.6'}, False),
     ('tail-again', method(0, QUALITY, NO_AO, SSR), False),
     ('plain-again', method(0, QUALITY, NO_AO), False),
+]
+
+AUTOMATIC = {'r_pbrInferFromLegacyMaterials': '1'}
+AUTOMATIC_CASES = [
+    *[(name, method(0, QUALITY, NO_AO, ON, SSR, {'r_pbrInferFromLegacyMaterials': infer, 'r_surfaceBufferDebug': view}), False)
+      for name, infer, view in (('stock-roughness', '0', '2'), ('stock-metalness', '0', '3'), ('roughness', '1', '2'), ('metalness', '1', '3'))],
+    ('reflections', {'r_surfaceBufferDebug': '0'}, False),
+    ('occlusion', method(2, QUALITY, ON, LIT, AUTOMATIC, {'r_surfaceBufferDebug': '6'}), False),
+    # Stock maps have no baked light grid: the analytic environment stands in for the ambient light that bends.
+    ('bent', method(2, QUALITY, ON, LIT, AUTOMATIC, {'r_pbrIBL': '1', 'r_pbrAnalyticEnvironment': '1'}), False),
+    ('straight', {'r_gtaoBentNormals': '0'}, False),
 ]
 
 # Frames between the settings and the capture where the default would hide what
@@ -465,6 +480,39 @@ def compare_reflections(gl: dict, vk: dict) -> dict:
                                             for name in ('surface', 'surface-full', 'surface-rooms') if report[name]['mean'] > limit]}
 
 
+def run_automatic(args, backend: str, pose_name: str) -> dict:
+    result = launch(args, args.runtime_root, backend, pose_name, f'automatic-{backend}-{pose_name}',
+                    captures(AUTOMATIC_CASES, POSES[pose_name][1], 24), {'g_autoExecAfterMapLoadDelayMs': '0'})
+    failures = list(result['failures'])
+    images = {name: load(result, name, 'RGB') for name, _, _ in AUTOMATIC_CASES}
+    missing = [name for name, image in images.items() if image is None]
+    if missing:
+        return {'failures': failures + [f'missing captures: {", ".join(missing)}']}
+    native = {name: int((re.search(r'native PBR (\d+)', state(result, name)) or [0, -1])[1]) for name in images}
+    changed = {name: int((np.abs(images[a] - images[b]).max(axis=2) > 0).sum())
+               for name, a, b in (('roughness', 'roughness', 'stock-roughness'), ('metalness', 'metalness', 'stock-metalness'),
+                                  ('bent normals', 'bent', 'straight'))}
+    occluded = float((images['occlusion'] < 250).any(axis=2).mean())
+    if native['roughness'] <= native['stock-roughness']:
+        failures.append(f'the buffer knows no automatic material: {native}')
+    failures += [f'automatic materials leave the {name} alone' for name, pixels in changed.items() if not pixels]
+    if occluded < 0.01:
+        failures.append('the occlusion view shows no occlusion')
+    return {'seconds': result['seconds'], 'metrics': {'native surfaces': native, 'changed pixels': changed, 'occluded share': round(occluded, 4)},
+            'failures': failures, 'images': images}
+
+
+def compare_automatic(gl: dict, vk: dict) -> dict:
+    """The stored material must not depend on the backend: automatic ones differ no more than stock ones."""
+    report = {}
+    for name in ('stock-roughness', 'roughness', 'stock-metalness', 'metalness', 'reflections', 'occlusion', 'bent', 'straight'):
+        difference = np.abs(gl['images'][name] - vk['images'][name]).max(axis=2)
+        report[name] = {'mean': round(float(difference.mean()), 3), 'share past 4 levels': round(float((difference > 4).mean()), 5)}
+    return {'metrics': report, 'failures': [
+        f'{name}: the backends store {report[name]["mean"]} levels apart, {report["stock-" + name]["mean"]} without automatic materials'
+        for name in ('roughness', 'metalness') if report[name]['mean'] > report['stock-' + name]['mean'] + 0.5]}
+
+
 def run_lifecycle(args, backend: str, pose_name: str) -> dict:
     pose = POSES[pose_name][1]
     body = assign(SURFACE)
@@ -541,7 +589,7 @@ def main() -> int:
     parser.add_argument('--baseline-launches', type=int, default=5, help='most launches of the unmodified runtime per pose')
     parser.add_argument('--basepath', type=Path, help='Quake 4 install; the engine finds its own when omitted')
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--case', choices=('identity', 'quality', 'reflections', 'lifecycle', 'cost'), required=True)
+    parser.add_argument('--case', choices=('identity', 'quality', 'reflections', 'automatic', 'lifecycle', 'cost'), required=True)
     parser.add_argument('--api', choices=('gl', 'vk'), nargs='+', default=['gl', 'vk'])
     parser.add_argument('--pose', choices=tuple(POSES), nargs='+', default=['storage2'])
     parser.add_argument('--render-thread', default='0', help='r_vkRenderThread')
@@ -556,15 +604,16 @@ def main() -> int:
     if args.baseline_root:
         args.baseline_root = args.baseline_root.resolve()
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    run = {'identity': run_identity, 'quality': run_quality, 'reflections': run_reflections, 'lifecycle': run_lifecycle,
-           'cost': run_cost}[args.case]
+    run = {'identity': run_identity, 'quality': run_quality, 'reflections': run_reflections,
+           'automatic': run_automatic, 'lifecycle': run_lifecycle, 'cost': run_cost}[args.case]
     report, failures = {}, []
     for pose in args.pose:
         verdicts = {}
         for api in args.api:
             verdicts[api] = run(args, {'gl': 'gl', 'vk': 'vulkan'}[api], pose)
-        if args.case == 'reflections' and all('images' in verdicts.get(api, {}) for api in ('gl', 'vk')):
-            verdicts['gl against vk'] = compare_reflections(verdicts['gl'], verdicts['vk'])
+        compare = {'reflections': compare_reflections, 'automatic': compare_automatic}.get(args.case)
+        if compare and all('images' in verdicts.get(api, {}) for api in ('gl', 'vk')):
+            verdicts['gl against vk'] = compare(verdicts['gl'], verdicts['vk'])
         for api, verdict in verdicts.items():
             verdict.pop('images', None)
             report[f'{args.case}/{pose}/{api}'] = verdict

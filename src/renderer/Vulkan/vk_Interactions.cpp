@@ -2986,13 +2986,15 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	const bool blendLayer = !classicBaked && material.blend.enabled;
 	// SSAO occludes indirect light: its field takes slot 0 when no separate
 	// metallic map needs it (flag 32, 64 with flipped rows). An automatic
-	// material (flag 8192) leaves it to the classic composite.
+	// material (flag 8192) leaves that to the classic composite. Its ambient
+	// light still follows the field's bent normals, as a stock surface's does.
 	idImage *screenAO = NULL;
 	bool screenAOFlip = false;
-	const bool screenAOUsed = !transparent && !diagnostic && material.metallicImage == NULL
-		&& ( material.dataFlags & 8192 ) == 0
+	const bool screenAOField = !transparent && !diagnostic && material.metallicImage == NULL
 		&& VK_PostProcess_SSAOField( viewDef, &screenAO, &screenAOFlip );
-	const bool bentNormals = screenAOUsed && VK_PostProcess_SSAOFieldBent( viewDef );
+	const bool bentNormals = screenAOField && VK_PostProcess_SSAOFieldBent( viewDef );
+	const bool screenAOUsed = screenAOField && ( material.dataFlags & 8192 ) == 0;
+	const bool screenAOBound = screenAOUsed || bentNormals;
 	const VkPipeline pipeline = baked != NULL ? VK_NULL_HANDLE
 		: blendLayer ? ( authored ? VK_Exec_PBRBlendProbeEnvironmentPipeline( bentNormals )
 			: VK_Exec_PBRBlendInteractionPipeline( 0, bentNormals ) )
@@ -3015,13 +3017,13 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 		return VK_PBRPrepareFailed( "environment-image" );
 	}
 	idImage *images[6] = { material.metallicImage != NULL ? material.metallicImage
-			: screenAOUsed ? screenAO : globalImages->whiteImage,
+			: screenAOBound ? screenAO : globalImages->whiteImage,
 		material.normalImage, atlas, ( !blendLayer && ( illuminated || diagnostic || baked != NULL ) && info.ao.present ) ? info.ao.image : globalImages->whiteImage,
 		material.albedoImage, material.dataImage };
 	VkDescriptorSet *sets = prepared.sets;
 	if ( blendLayer ) {
 		idImage *blendImages[4] = {
-			screenAOUsed ? screenAO : globalImages->whiteImage,
+			screenAOBound ? screenAO : globalImages->whiteImage,
 			material.blend.albedoImage,
 			material.blend.normalImage,
 			material.blend.dataImage,
@@ -3109,7 +3111,7 @@ static bool VK_PBR_PrepareEnvironment( VkCommandBuffer cmd, const viewDef_t *vie
 	// laboratory mode only. Classic draws use b.y for their ambient direction.
 	push.b[1] = r_pbrAnalyticEnvironment.GetBool() ? 1.0f : 0.0f;
 	push.c[0] = float( material.dataFlags | ( !blendLayer && info.ao.present ? 8 : 0 )
-		| ( screenAOUsed ? 32 | ( screenAOFlip ? 64 : 0 ) : 0 )
+		| ( screenAOUsed ? 32 : 0 ) | ( screenAOBound && screenAOFlip ? 64 : 0 )
 		| VK_PBRBlendDataFlags( material ) );
 	push.c[1] = float( material.normalFormat );
 	push.c[2] = diagnostic ? float( debugMode )
@@ -3290,13 +3292,19 @@ static void VK_PBR_SubmitPrepared( VkCommandBuffer cmd, const vkPBRPreparedDraw_
 	vkCmdDrawIndexed( cmd, VK_Device_DrawIndexCount( prepared.geo->numIndexes ), 1, 0, 0, 0 );
 }
 
+// The surface buffer asks this: it holds the material that lights the surface,
+// automatic ones included.
+bool VK_PBR_LitOpaqueSurface( const drawSurf_t *surf ) {
+	vkPBRDirectInteraction_t material;
+	return surf != NULL && surf->material != NULL && surf->material->Coverage() != MC_TRANSLUCENT
+		&& VK_PBRDirectMaterial( surf, material );
+}
+
 // The split SSAO capture asks this. A surface shaded from an automatic
 // material keeps the classic composite: it stands in for a stock surface, and
 // stock surfaces lose direct light to SSAO too.
 bool VK_PBR_NativeOpaqueSurface( const drawSurf_t *surf ) {
-	vkPBRDirectInteraction_t material;
-	return surf != NULL && surf->material != NULL && surf->material->HasAuthoredPBR()
-		&& surf->material->Coverage() != MC_TRANSLUCENT && VK_PBRDirectMaterial( surf, material );
+	return VK_PBR_LitOpaqueSurface( surf ) && surf->material->HasAuthoredPBR();
 }
 
 bool VK_PBR_GridOwned( const viewDef_t *view, const drawSurf_t *surf ) {

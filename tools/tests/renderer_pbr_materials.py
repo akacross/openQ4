@@ -1622,7 +1622,8 @@ def test_pbr_ssao_indirect_contract() -> None:
         require(post, token, "Vulkan SSAO field")
     interactions = read(ROOT / "src/renderer/Vulkan/vk_Interactions.cpp")
     for token in ("if ( nativePBR && din->ambientLight && pbr.metallicImage == NULL",
-                  "const bool screenAOUsed = !transparent && !diagnostic && material.metallicImage == NULL"):
+                  "const bool screenAOField = !transparent && !diagnostic && material.metallicImage == NULL",
+                  "const bool screenAOUsed = screenAOField && ( material.dataFlags & 8192 ) == 0;"):
         require(interactions, token, "Vulkan binds the field for indirect light only")
     executor = read(ROOT / "src/renderer/Vulkan/vk_GuiExecutor.cpp")
     require(executor, "if ( !ssaoFieldPrepared && worldDepthCaptures != 0 && VK_PostProcess_PrepareSSAOField( viewDef ) ) {",
