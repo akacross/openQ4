@@ -21,7 +21,6 @@ version.
 #include "TemporalPresentation.h"
 #include "../framework/ParallelBatchPlan.h"
 
-#include "FrontEndTimersTemp.h"
 #include <atomic>
 #include <chrono>
 
@@ -203,13 +202,12 @@ void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same, uint64 
 	}
 }
 
-feTimer_t feTimers[FT_COUNT];
-int R_FeTimerMode( void ) { return r_parallelFrontEnd.GetBool() ? 1 + r_parallelFrontEndStages.GetInteger() : 0; }
+/*
+===============
+R_FrontEndPrepStatus_f
+===============
+*/
 void R_FrontEndPrepStatus_f( const idCmdArgs &args ) {
-	static const char *names[] = { "portals", "portalEnt", "portalLight", "lightSurf", "lightSurfWave", "scissor", "md5", "md5Joints", "md5Skin", "ambient", "walk", "pending", "models", "occ", "calAmbient", "calInter", "vTest", "vFrustum", "vProj", "vLight", "vPbr", "vVol" };
-	for ( int t = 0; t < FT_COUNT; ++t ) { for ( int m = 0; m < 5; ++m ) { if ( feTimers[t].n[m] ) {
-		common->Printf( "FETIMER %s mode=%d n=%lld us=%.1f items=%.1f nsPerItem=%.1f\n", names[t], m, feTimers[t].n[m], feTimers[t].ns[m] / 1000.0 / feTimers[t].n[m], (double)feTimers[t].items[m] / feTimers[t].n[m], feTimers[t].items[m] ? (double)feTimers[t].ns[m] / feTimers[t].items[m] : 0.0 ); } } }
-	if ( args.Argc() > 1 ) { memset( feTimers, 0, sizeof( feTimers ) ); }
 	for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
 		const frontEndPrepStats_t &stats = frontEndPrepStats[i];
 		common->Printf( "frontEndPrep %s: waves=%lld batches=%lld items=%lld used=%lld keptSerial=%lld verified=%lld mismatched=%lld "

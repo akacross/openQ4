@@ -32,7 +32,6 @@ If you have questions concerning this license or the applicable additional terms
 #include "tr_local.h"
 #include "ShadowMapClassification.h"
 #include "FrontEndPrep.h"
-#include "FrontEndTimersTemp.h"
 #include "FrameMemoryArena.h"
 
 #include <new>
@@ -1582,7 +1581,7 @@ static void R_VerifySurfacePrep( const idRenderEntityLocal *ent, const idRenderL
 	if ( wantLight ) {
 		lightTrisGeo_t geo;
 		uint64 start = R_FrontEndPrep_Nanoseconds();
-		{ feScope_t v( FT_V_LIGHT, prep.tri->numIndexes ); R_BuildLightTrisGeo( ent, prep.tri, light, prep.shader, cullInfo, false, prep.hasPBR, scratch.selected, geo ); }
+		R_BuildLightTrisGeo( ent, prep.tri, light, prep.shader, cullInfo, false, prep.hasPBR, scratch.selected, geo );
 		R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, R_SameLightTrisGeo( prep.light, geo ), start );
 		if ( prep.hasPBR && geo.exists && geo.numIndexes != prep.tri->numIndexes ) {
 			start = R_FrontEndPrep_Nanoseconds();
@@ -1593,7 +1592,7 @@ static void R_VerifySurfacePrep( const idRenderEntityLocal *ent, const idRenderL
 	if ( wantVolume ) {
 		turboShadowGeo_t geo;
 		const uint64 start = R_FrontEndPrep_Nanoseconds();
-		{ feScope_t v( FT_V_VOL, prep.tri->numIndexes ); R_BuildTurboShadowGeo( ent, prep.tri, light, cullInfo, scratch.sides, geo ); }
+		R_BuildTurboShadowGeo( ent, prep.tri, light, cullInfo, scratch.sides, geo );
 		R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS,
 			prep.volume.numShadowingFaces == geo.numShadowingFaces
 			&& prep.volume.numSideIndexes == geo.numSideIndexes && prep.volume.numIndexes == geo.numIndexes
@@ -2683,7 +2682,7 @@ idScreenRect idInteraction::CalcInteractionScissorRectangle( const idFrustum &vi
 		if ( r_parallelFrontEndVerify.GetBool() ) {
 			idBounds serialBounds;
 			const uint64 start = R_FrontEndPrep_Nanoseconds();
-			{ feScope_t v( FT_V_PROJ ); R_ProjectInteractionFrustum( viewFrustum, frustum, lightDef, serialBounds ); }
+			R_ProjectInteractionFrustum( viewFrustum, frustum, lightDef, serialBounds );
 			R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS,
 				memcmp( &projectionBounds, &serialBounds, sizeof( serialBounds ) ) == 0, start );
 		}
@@ -2736,7 +2735,7 @@ bool idInteraction::CullInteractionByViewFrustum( const idFrustum &viewFrustum )
 			if ( r_parallelFrontEndVerify.GetBool() ) {
 				idFrustum serialFrustum;
 				const uint64 start = R_FrontEndPrep_Nanoseconds();
-				bool serialValid; { feScope_t v( FT_V_FRUSTUM ); serialValid = R_BuildInteractionFrustum( entityDef, lightDef, serialFrustum ); }
+				const bool serialValid = R_BuildInteractionFrustum( entityDef, lightDef, serialFrustum );
 				R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, valid == serialValid && ( !valid || R_SameFrustum( frustum, serialFrustum ) ), start );
 			}
 		} else {
@@ -2757,7 +2756,7 @@ bool idInteraction::CullInteractionByViewFrustum( const idFrustum &viewFrustum )
 		r_interactionPrepUsed++;
 		if ( r_parallelFrontEndVerify.GetBool() ) {
 			const uint64 start = R_FrontEndPrep_Nanoseconds();
-			bool serialIntersects; { feScope_t v( FT_V_TEST ); serialIntersects = viewFrustum.IntersectsFrustum( frustum ); }
+			const bool serialIntersects = viewFrustum.IntersectsFrustum( frustum );
 			R_FrontEndPrep_CountVerified( FRONTEND_PREP_INTERACTIONS, intersectsView == serialIntersects, start );
 		}
 	} else {

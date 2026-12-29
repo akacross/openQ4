@@ -420,7 +420,7 @@ bool rvBSE::CanParallelRender(const idRenderModel* model)
 
 int rvBSE::EstimateRenderCost(void) const
 {
-	int cost = 400;
+	int cost = 250;
 	for (int i = 0; i < mSegments.Num(); ++i) {
 		cost += mSegments[i].EstimateRenderCost();
 	}

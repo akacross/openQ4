@@ -29,7 +29,6 @@ If you have questions concerning this license or the applicable additional terms
 
 
 
-#include "FrontEndTimersTemp.h"
 #include "tr_local.h"
 #include "FrontEndPrep.h"
 #include "../sound/sound.h"
@@ -1328,7 +1327,6 @@ void idRenderWorldLocal::FindViewLightsAndEntities( void ) {
 		// note that the center of projection for flowing through portals may
 		// be a different point than initialViewAreaOrigin for subviews that
 		// may have the viewOrigin in a solid/invalid area
-		feScope_t tp( FT_PORTALS );
 		r_portalCullWork = 0;
 		if ( R_FrontEndWave_WorthSharing( r_portalCullExpected ) ) {
 			static thread_local std::vector<portalAreaVisit_t> scratchVisits;
@@ -1440,7 +1438,6 @@ void idRenderWorldLocal::FindViewLightsAndEntities( void ) {
 				batch.items = entityJobs.data();
 				batch.cullMode = r_useCulling.GetInteger();
 				batch.disableCulling = R_ShouldDisableEntityCullingForLevelshot() || !r_useEntityCulling.GetBool();
-				feScope_t te( FT_PORTAL_ENT, numEntityJobs );
 				const int64 work = static_cast<int64>( numEntityJobs ) * PORTAL_ENTITY_CULL_NANOSECONDS;
 				r_portalCullWork += work;
 				if ( batch.disableCulling
@@ -1457,7 +1454,6 @@ void idRenderWorldLocal::FindViewLightsAndEntities( void ) {
 				batch.items = lightJobs.data();
 				batch.viewOrigin = tr.viewDef->renderView.vieworg;
 				batch.lightCullMode = r_useLightCulling.GetInteger();
-				feScope_t tl( FT_PORTAL_LIGHT, numLightJobs );
 				const int64 work = static_cast<int64>( numLightJobs ) * PORTAL_LIGHT_CULL_NANOSECONDS;
 				r_portalCullWork += work;
 				if ( batch.lightCullMode <= 0

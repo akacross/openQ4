@@ -2876,6 +2876,19 @@ idRenderModel *idRenderModelMD5::InstantiateDynamicModelInternal( const struct r
 
 /*
 ====================
+idRenderModelMD5::NumMeshVerts
+====================
+*/
+int idRenderModelMD5::NumMeshVerts( void ) const {
+	int numVerts = 0;
+	for ( int i = 0; i < meshes.Num(); ++i ) {
+		numVerts += meshes[i].NumVerts();
+	}
+	return numVerts;
+}
+
+/*
+====================
 idRenderModelMD5::PrepareParallelSurfaces
 
 Main-thread surface allocation, LOD check, temporal history capture, and GPU
