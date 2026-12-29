@@ -8,7 +8,9 @@ writable files under .tmp/, and checks in each mode:
           every parallel stage forced on (no minimum cost) and serially again,
           and every interaction is made anew for each. The three captures must
           have one SHA-256, and the draw lists and counters of the front end
-          (r_showFrontEndDigest) must agree.
+          (r_showFrontEndDigest) must agree. That goes for a frame in which the
+          monsters stand still and for the very frame that poses them, the only
+          one drawn from the vertex streams that workers wrote.
   jobs    Two processes, jobs_enable 0 and jobs_enable 1 with every stage
           forced on, play the same fixed-step game and stop its time at the
           same moments, where every interaction is made anew. The draw lists of
@@ -70,6 +72,9 @@ STATUS = re.compile(r"frontEndPrep (\w+): (.*)")
 FORCED = ("r_parallelFrontEnd 1", "r_parallelFrontEndStages 3", "r_parallelFrontEndMinCost 0",
           "r_parallelFrontEndVerify 1", "bse_parallelMinCost 0")
 SERIAL = ("r_parallelFrontEnd 0", "bse_parallelMinCost 100000")
+# what players run: each view decides by its cost which waves are worth it
+SHIPPED = ("reset r_parallelFrontEnd", "reset r_parallelFrontEndStages", "reset r_parallelFrontEndMinCost",
+           "r_parallelFrontEndVerify 1", "reset bse_parallelMinCost")
 
 # What makes one process's game differ from the next one's, apart from the
 # renderer: effects and interpolation follow the wall clock, and physics solved
@@ -126,6 +131,7 @@ CASES = {
 SUBVIEW_CASE = "subviews"
 SKINNED_CASES = ("combat_airdefense1", "crowd_airdefense1")
 DECAL_CASE = "decals"
+CROWD_CASE = "crowd_airdefense1"
 
 
 def write_subview_fixtures(game: Path) -> None:
@@ -265,9 +271,18 @@ def regenerate(options: argparse.Namespace) -> list[str]:
     return [] if options.case == DECAL_CASE else ["regenerateWorld"]
 
 
+def capture(options: argparse.Namespace, name: str) -> list[str]:
+    # A screenshot draws a frame of its own. Right after the models are gone it is
+    # the frame that poses them, drawn from the vertex streams the workers wrote; a
+    # frame later a monster that stands still has streams the main thread made.
+    return [*regenerate(options), f"screenshot screenshots/{name}.tga"]
+
+
 def needed_stages(options: argparse.Namespace) -> tuple[str, ...]:
     if options.case == DECAL_CASE:
         return ("surfaces",)
+    if options.shipped and options.case != CROWD_CASE:
+        return ()
     # monsters are posed anew, and with that their vertex streams written
     skinning = ("skinning",) if options.case in SKINNED_CASES else ()
     return ("interactions", *skinning, "surfaces") if options.need_surfaces else ("interactions", *skinning)
@@ -284,40 +299,42 @@ def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
     # A shadow map draws a caster that moved within the last quarter second from its
     # list of live casters, by the wall clock; after the wait all of them are still.
     script += ["g_stopTime 1", "waitMsec 500", "wait 20", "rendererFrontEndPrepStatus reset"]
-    passes = (("serial", SERIAL), ("parallel", SERIAL if options.control else FORCED), ("serial2", SERIAL))
+    passes = (("serial", SERIAL), ("parallel", SERIAL if options.control else SHIPPED if options.shipped else FORCED), ("serial2", SERIAL))
     for index, view in enumerate(views):
         script += [view] if view else []
         script += ["wait 5"]
         for label, settings in passes:
             script += [*settings, *regenerate(options), "wait 4", *regenerate(options),
                        f"echo FRONTEND_PASS {index} {label}", f"r_showFrontEndDigest {options.digest}", "wait 1", "r_showFrontEndDigest 0",
-                       f"screenshot screenshots/fe_{index}_{label}.tga", "wait 2"]
+                       f"screenshot screenshots/fe_{index}_{label}.tga", "wait 2", *capture(options, f"fe_{index}_{label}_posed"), "wait 2"]
     script += ["rendererFrontEndPrepStatus"]
     game, text, failures = run_client(options, options.binary, f"toggle-{tag(options)}", map_name, script)
     status, more = (last_status(text), []) if options.control else check_status("toggle", text, needed_stages(options))
     failures += more
     report: dict = {"control": options.control, "status": status, "views": []}
     for index in range(len(views)):
-        shots = {label: game / f"screenshots/fe_{index}_{label}.tga" for label, _ in passes}
-        missing = [label for label, path in shots.items() if not path.is_file()]
-        if missing:
-            failures.append(f"view {index}: no capture from {missing}")
-            continue
-        hashes = {label: sha256(path) for label, path in shots.items()}
+        view: dict = {"captures": {}}
+        report["views"].append(view)
+        for moment, suffix in (("standing", ""), ("posed", "_posed")):
+            shots = {label: game / f"screenshots/fe_{index}_{label}{suffix}.tga" for label, _ in passes}
+            missing = [label for label, path in shots.items() if not path.is_file()]
+            if missing:
+                failures.append(f"view {index} {moment}: no capture from {missing}")
+                continue
+            hashes = view["captures"][moment] = {label: sha256(path) for label, path in shots.items()}
+            if hashes["serial"] != hashes["serial2"]:
+                view[f"{moment} control"] = compare_images(shots["serial"], shots["serial2"])
+                failures.append(f"view {index} {moment}: the serial front end does not repeat its own capture ({view[f'{moment} control']})")
+            if hashes["serial"] != hashes["parallel"]:
+                view[f"{moment} difference"] = compare_images(shots["serial"], shots["parallel"])
+                failures.append(f"view {index} {moment}: the parallel capture differs ({view[f'{moment} difference']})")
         sections = {}
         for label, _ in passes:
             section = re.search(rf"FRONTEND_PASS {index} {label}\s*\n(.*?)(?=FRONTEND_PASS|\Z)", text, re.S)
             sections[label] = digests(section.group(1)) if section else []
             failures += check_decals(options, f"view {index} {label}", sections[label])
         first = {label: [drawn(row) for row in rows] for label, rows in sections.items()}
-        view = {"captures": hashes, "digest": {label: rows[-1] if rows else None for label, rows in sections.items()}}
-        report["views"].append(view)
-        if hashes["serial"] != hashes["serial2"]:
-            view["control"] = compare_images(shots["serial"], shots["serial2"])
-            failures.append(f"view {index}: the serial front end does not repeat its own capture ({view['control']})")
-        if hashes["serial"] != hashes["parallel"]:
-            view["difference"] = compare_images(shots["serial"], shots["parallel"])
-            failures.append(f"view {index}: the parallel capture differs ({view['difference']})")
+        view["digest"] = {label: rows[-1] if rows else None for label, rows in sections.items()}
         if first["serial"] != first["serial2"]:
             failures.append(f"view {index}: the serial front end does not repeat its own draw lists: {first['serial']} and {first['serial2']}")
         if not first["serial"] or first["serial"] != first["parallel"]:
@@ -333,7 +350,7 @@ def jobs_script(options: argparse.Namespace, settings: tuple[str, ...]) -> tuple
         script += [view] if view else []
         for _ in range(options.shots):
             script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", *regenerate(options), f"r_showFrontEndDigest {options.digest}", "wait 2",
-                       "r_showFrontEndDigest 0", f"screenshot screenshots/fe_{shots}.tga", "g_stopTime 0"]
+                       "r_showFrontEndDigest 0", *capture(options, f"fe_{shots}"), "g_stopTime 0"]
             shots += 1
     return map_name, script + ["wait 1", "rendererFrontEndPrepStatus"], shots
 
@@ -404,7 +421,7 @@ def mode_soak(options: argparse.Namespace) -> tuple[dict, list[str]]:
                        *window_size(options.width, options.height), "wait 20", f"echo FRONTEND_LAP {lap} {name}",
                        "rendererFrontEndPrepStatus"]
     game, text, failures = run_client(options, options.binary, f"soak-{tag(options)}", maps[0], script)
-    status, more = check_status("soak", text)
+    status, more = check_status("soak", text, ("interactions", "skinning"))
     failures += more
     laps = text.count("FRONTEND_LAP ")
     if laps < options.laps * len(maps):
@@ -617,6 +634,8 @@ def main() -> int:
     parser.add_argument("--tries", type=int, default=4, help="jobs: pairs of processes to find the same moments in")
     parser.add_argument("--digest", type=int, default=1, help="jobs, toggle: 2 also lists every surface")
     parser.add_argument("--control", action="store_true", help="toggle: draw the parallel pass serially as well, to see what the scene does by itself")
+    parser.add_argument("--shipped", action="store_true",
+                        help="toggle: the parallel pass runs with the default settings, where only a crowd has to use the waves")
     parser.add_argument("--laps", type=int, default=2, help="soak: times through the maps")
     parser.add_argument("--start-wave", type=int, default=12, help="horde: first wave")
     parser.add_argument("--wave-seconds", type=int, default=30)
