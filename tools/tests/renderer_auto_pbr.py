@@ -646,14 +646,17 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
         def smooth() -> None:
             write(folder / "packed_orm.tga", tga(SIZE, lambda x, y: (255, 40, 255)))
 
-        def remove() -> None:
+        def remove(target: Path = folder) -> None:
             for name in maps:
-                (folder / f"{name}.tga").unlink()
+                (target / f"{name}.tga").unlink()
+
+        def spare_material(save: Path) -> None:
+            """A material no surface uses, with the diffuse map of one that has a sidecar map."""
+            with (save / "baseoq4/materials/openq4_autopbr_fixture.mtr").open("a", encoding="utf-8", newline="") as decls:
+                decls.write(fixture_material("packed").replace(f"{PREFIX}/packed\n", f"{PREFIX}/spare\n", 1))
 
         save = room_save(out, compiled, f"{label}/live", {})
-        # a material the map does not use, with the diffuse map of one it does and that gets a map later
-        with (save / "baseoq4/materials/openq4_autopbr_fixture.mtr").open("a", encoding="utf-8", newline="") as decls:
-            decls.write(fixture_material("packed").replace(f"{PREFIX}/packed\n", f"{PREFIX}/spare\n", 1))
+        spare_material(save)
         lines = [*ROOM_START, "pbrAuto status", *front("empty"),
                  # a file added under a running game changes nothing until something asks again,
                  # and the first use of another material with that diffuse map does not ask
@@ -699,15 +702,25 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
         save = room_save(out, compiled, f"{label}/maps", {})
         for built in list((save / "baseoq4/maps/tools").glob("openq4_autopbr.*")):
             shutil.copyfile(built, built.with_name(f"openq4_autopbr_b{built.suffix}"))
+        # The first map alone references the spare material, so loading the second purges it. Its first use there
+        # is no reload: the maps, whose files are gone by then, stay as the level found them.
+        spare_material(save)
+        first = save / f"baseoq4/{FIXTURE_MAP}.map"
+        write(first, first.read_text(encoding="utf-8").replace(
+            '"classname" "worldspawn"\n', f'"classname" "worldspawn"\n"mtr_spare" "{PREFIX}/spare"\n', 1))
         write(save / "baseoq4/autopbr_second.cfg",
-              "\n".join([*ROOM_START, "pbrAuto status", *front("second"), "quit"]) + "\n")
+              "\n".join([*ROOM_START, "pbrAuto status", *front("second"), "echo AUTOPBR_REMOVE", hold,
+                         f"pbrAuto show {PREFIX}/spare", "wait 8", "pbrAuto status", *front("used"), "quit"]) + "\n")
         lines = [*ROOM_START, "pbrAuto status", *front("first"), "echo AUTOPBR_ADD", hold,
                  "set g_autoExecAfterMapLoad autopbr_second.cfg", "g_stopTime 0", f"map {fixture_name}_b"]
         code, text = run_client(args, save, api, fixture_name, lines, cvars=both_on, helper=step_helper(
-            {"AUTOPBR_ADD": lambda target=save / "baseoq4" / PREFIX: add(target)}))
+            {"AUTOPBR_ADD": lambda target=save / "baseoq4" / PREFIX: add(target),
+             "AUTOPBR_REMOVE": lambda target=save / "baseoq4" / PREFIX: remove(target)}))
         clean(failures, f"{label} map change", code, text)
         counts = [(c["packedMaps"], c["aoMaps"]) for c in statuses(text)]
-        failures.check(counts == [(0, 0), (2, 1)], f"{label}: a map change looks again", counts)
+        failures.check(counts[:2] == [(0, 0), (2, 1)], f"{label}: a map change looks again", counts)
+        failures.check(counts[2:] == [(3, 1)] and digest(picture(save, "used")) == digest(picture(save, "second")) != "missing",
+                       f"{label}: a material of the last map, first used during play, is not taken for a reload", counts)
         failures.check(digest(picture(save, "second")) == shots["added"], f"{label}: the next map draws the maps")
 
         for thread in (0, 1, 2) if api == "vk" else ():
