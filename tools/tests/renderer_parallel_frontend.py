@@ -75,6 +75,11 @@ SERIAL = ("r_parallelFrontEnd 0", "bse_parallelMinCost 100000")
 SAME_GAME = {"bse_enabled": 0, "g_presentationInterpolation": 0, "g_parallelPhysics": 0, "r_lod_shadows": 0}
 
 
+# A shadow map draws a caster that moved within the last quarter second from its
+# list of live casters, by the wall clock; after this wait all of them are still.
+STOP_TIME = ("g_stopTime 1", "waitMsec 500")
+
+
 def combat_wave() -> list[str]:
     from performance_suite import AD1_ARENA_VIEW, _combat_wave
     return ["killMonsters", "killRagdolls", "killMoveables", "wait 10", AD1_ARENA_VIEW, *_combat_wave("fe")]
@@ -237,7 +242,7 @@ def scene_script(options: argparse.Namespace) -> tuple[str, list[str], list[str]
 
 def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
     map_name, script, views = scene_script(options)
-    script += ["g_stopTime 1", "wait 20", "rendererFrontEndPrepStatus reset"]
+    script += [*STOP_TIME, "wait 20", "rendererFrontEndPrepStatus reset"]
     passes = (("serial", SERIAL), ("parallel", SERIAL if options.control else FORCED), ("serial2", SERIAL))
     for index, view in enumerate(views):
         script += [view] if view else []
@@ -286,7 +291,7 @@ def jobs_script(options: argparse.Namespace, settings: tuple[str, ...]) -> tuple
     for view in views:
         script += [view] if view else []
         for _ in range(options.shots):
-            script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", "regenerateWorld", f"r_showFrontEndDigest {options.digest}", "wait 2",
+            script += [f"wait {options.frames}", *STOP_TIME, "wait 4", "regenerateWorld", f"r_showFrontEndDigest {options.digest}", "wait 2",
                        "r_showFrontEndDigest 0", f"screenshot screenshots/fe_{shots}.tga", "g_stopTime 0"]
             shots += 1
     return map_name, script + ["wait 1", "rendererFrontEndPrepStatus"], shots
