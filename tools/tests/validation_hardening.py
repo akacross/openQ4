@@ -874,6 +874,7 @@ def validate_validation_wiring() -> None:
         "light_profile_reference.py",
         "renderer_parallax_occlusion.py",
         "renderer_pbr_showcase.py",
+        "renderer_transparency_batch.py",
         # The update core's committed fixtures, and the helper test the
         # openq4-updater-helper-apply Meson test runs against the built helper.
         "update_core_fixtures.py",

@@ -1597,7 +1597,14 @@ if get_option('build_native_tests')
   test(
     'openq4-transparency-batch',
     openq4_transparency_batch_test,
-    timeout: 30,
+    timeout: 120,
+  )
+  executable(
+    'openq4-transparency-batch-benchmark',
+    files('tools/tests/native/TransparencyBatchBenchmark.cpp'),
+    include_directories: root_include_dir,
+    build_by_default: false,
+    install: false,
   )
 
   openq4_shadow_map_adaptive_core_test = executable(

@@ -103,6 +103,7 @@ jobs:
             tools/tests/mp_mvd_quota_smoke.py \
             tools/tests/mp_mvd_seek_smoke.py \
             tools/tests/performance_presets_smoke.py \
+            tools/tests/renderer_transparency_batch.py \
             tools/tests/rendering_selection_smoke.py \
             tools/build/android_cross.py \
             tools/build/android_elf.py \
