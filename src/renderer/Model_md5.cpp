@@ -1752,6 +1752,11 @@ void idMD5Mesh::SkinPreparedSurface( md5MeshSkinWork_t &work ) const {
 		R_DeriveTangents( tri, false );
 	}
 
+	if ( work.deriveFacePlanes && !tri->facePlanesCalculated
+			&& ( tri->tangentsCalculated || work.gpuSkinningContractAttached ) ) {
+		R_DeriveFacePlanes( tri );
+	}
+
 	if ( work.backTri != NULL ) {
 		srfTriangles_t *backTri = work.backTri;
 		backTri->bounds = tri->bounds;
@@ -2871,6 +2876,19 @@ idRenderModel *idRenderModelMD5::InstantiateDynamicModelInternal( const struct r
 
 /*
 ====================
+idRenderModelMD5::NumMeshVerts
+====================
+*/
+int idRenderModelMD5::NumMeshVerts( void ) const {
+	int numVerts = 0;
+	for ( int i = 0; i < meshes.Num(); ++i ) {
+		numVerts += meshes[i].NumVerts();
+	}
+	return numVerts;
+}
+
+/*
+====================
 idRenderModelMD5::PrepareParallelSurfaces
 
 Main-thread surface allocation, LOD check, temporal history capture, and GPU
@@ -3061,6 +3079,8 @@ bool idRenderModelMD5::PrepareParallelSurfaces( const struct renderEntity_s *ent
 			work.entJoints = entJoints;
 			work.tri = frontTri;
 			work.backTri = backTri;
+			work.shader = mesh->shader;
+			work.deriveFacePlanes = false;
 			work.calculateTangents = true;
 			work.gpuSkinningContractAttached = gpuContractAttached;
 			work.useNewSkinning = useNewSkinning;

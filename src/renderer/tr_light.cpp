@@ -33,6 +33,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "Model_local.h"
 #include "ShadowMapClassification.h"
 #include "LightProfiles.h"
+#include "FrontEndPrep.h"
 #include "../sound/sound.h"
 #include <atomic>
 #include <vector>
@@ -67,6 +68,25 @@ static int R_QsortViewEntitiesByModel( const void *lhs, const void *rhs ) {
 	return 0;
 }
 
+// The same grouping for r_stableViewOrder, with nothing in it that depends on
+// where this run of the game put its models.
+static int R_QsortViewEntitiesByModelName( const void *lhs, const void *rhs ) {
+	const idRenderEntityLocal *const left = ( *reinterpret_cast<const viewEntity_t *const *>( lhs ) )->entityDef;
+	const idRenderEntityLocal *const right = ( *reinterpret_cast<const viewEntity_t *const *>( rhs ) )->entityDef;
+	if ( left == NULL || right == NULL ) {
+		return ( left != NULL ) - ( right != NULL );
+	}
+	const idRenderModel *const leftModel = left->parms.hModel;
+	const idRenderModel *const rightModel = right->parms.hModel;
+	if ( leftModel != rightModel ) {
+		const int order = idStr::Cmp( leftModel != NULL ? leftModel->Name() : "", rightModel != NULL ? rightModel->Name() : "" );
+		if ( order != 0 ) {
+			return order;
+		}
+	}
+	return left->index - right->index;
+}
+
 static unsigned int R_SortViewEntities( viewEntity_t ***array ) {
 	unsigned int count = 0;
 	for ( viewEntity_t *vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next ) {
@@ -75,6 +95,15 @@ static unsigned int R_SortViewEntities( viewEntity_t ***array ) {
 
 	viewEntity_t **sortedEntities = (viewEntity_t **)R_FrameAlloc( count * sizeof( *sortedEntities ) );
 	*array = sortedEntities;
+
+	if ( r_stableViewOrder.GetBool() ) {
+		viewEntity_t **nextSortedEntity = sortedEntities;
+		for ( viewEntity_t *vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next ) {
+			*nextSortedEntity++ = vEntity;
+		}
+		qsort( sortedEntities, count, sizeof( sortedEntities[0] ), R_QsortViewEntitiesByModelName );
+		return count;
+	}
 
 	// Retail Quake 4 clusters view entities by source model before ambient/light
 	// submission so repeated dynamic-model work stays hot in cache.
@@ -3161,6 +3190,17 @@ static void R_ParallelPrepLightSurfacesJob( const idFrameJobContext &ctx ) {
 	}
 }
 
+// What preparing one takes on one thread, for R_FrontEndWave_Run: a view's
+// light, an animated entity's joints, a vertex to skin, an entity's scissor,
+// and the registers of one whose materials change. Few entities have such
+// materials: an entity of the view needs ENTITY_SHADERS_SHARE on average.
+static const int LIGHT_SURFACE_PREP_NANOSECONDS = 300;
+static const int MD5_JOINTS_NANOSECONDS = 600;
+static const int MD5_SKIN_VERTEX_NANOSECONDS = 8;
+static const int ENTITY_SCISSOR_NANOSECONDS = 60;
+static const int ENTITY_SHADERS_NANOSECONDS = 2500;
+static const int ENTITY_SHADERS_SHARE = 100;
+
 void R_AddLightSurfaces( void ) {
 	viewLight_t		*vLight;
 	idRenderLightLocal *light;
@@ -3171,7 +3211,7 @@ void R_AddLightSurfaces( void ) {
 		for ( vLight = tr.viewDef->viewLights; vLight != NULL; vLight = vLight->next ) {
 			viewLightCount++;
 		}
-		if ( viewLightCount >= 32 ) {
+		if ( R_FrontEndWave_WorthSharing( static_cast<int64>( viewLightCount ) * LIGHT_SURFACE_PREP_NANOSECONDS ) ) {
 			static thread_local std::vector<lightSurfacePrepItem_t> items;
 			items.clear();
 			items.reserve( static_cast<size_t>( viewLightCount ) );
@@ -3232,14 +3272,12 @@ void R_AddLightSurfaces( void ) {
 			}
 
 			const int numItems = static_cast<int>( items.size() );
-			if ( numItems >= 32 ) {
-				R_RenderThread_SyncFrontEnd( "frame memory" );
-				lightSurfacePrepBatch_t batch;
-				batch.items = items.data();
-				batch.useLightScissors = r_useLightScissors.GetBool();
-				batch.useDepthBoundsTest = r_useDepthBoundsTest.GetBool();
-				common->RunFrameParallelForNamed( numItems, R_ParallelPrepLightSurfacesJob, &batch, 16, JOB_LANE_FOREGROUND, "LightSurfPrep", JOB_TRACE_CAT_RENDER );
-
+			lightSurfacePrepBatch_t batch;
+			batch.items = items.data();
+			batch.useLightScissors = r_useLightScissors.GetBool();
+			batch.useDepthBoundsTest = r_useDepthBoundsTest.GetBool();
+			if ( R_FrontEndWave_Run( "LightSurfPrep", numItems, static_cast<int64>( numItems ) * LIGHT_SURFACE_PREP_NANOSECONDS,
+					R_ParallelPrepLightSurfacesJob, &batch ) ) {
 				const bool showLightScissors = r_showLightScissors.GetBool();
 				ptr = &tr.viewDef->viewLights;
 				for ( int idx = 0; idx < numItems; ++idx ) {
@@ -4007,11 +4045,16 @@ void R_AddDrawSurf( const srfTriangles_t *tri, const viewEntity_t *space, const 
 	drawSurf->shaderRegisters = R_SetupDrawSurfShaderRegisters( space, renderEntity, shader );
 	drawSurf->area = tr.viewDef->skipDrawSurfAreaResolve ? R_FallbackDrawSurfArea( space ) : R_ResolveDrawSurfArea( tri, space );
 
-	R_FinalizeDrawSurf( drawSurf );
+	const bool geometryPending = R_PendingSurfaces_Active() && R_DeformCanBuildParallel( drawSurf );
+	if ( geometryPending ) {
+		R_PendingSurfaces_AddDeform( drawSurf );
+	} else {
+		R_FinalizeDrawSurf( drawSurf );
+	}
 
 	// A material deform replaces geo with new frame geometry; only the posed
 	// surface itself matches its captured previous positions.
-	if ( drawSurf->geo == tri ) {
+	if ( !geometryPending && drawSurf->geo == tri ) {
 		drawSurf->previousPositionCache = R_TemporalPresentation_PreviousPositionCache( drawSurf );
 	}
 
@@ -5329,7 +5372,31 @@ static void R_ParallelMd5SkinJob( const idFrameJobContext &ctx ) {
 	}
 }
 
-static void R_PrewarmDynamicMD5ModelsParallel( viewEntity_t **sortedEntities, int numViewEntities,
+/*
+===============
+R_ExpectedSkinningWork
+
+Nanoseconds, by estimate, of animating the view's models that are not ready yet.
+===============
+*/
+static int64 R_ExpectedSkinningWork( viewEntity_t **sortedEntities, int numViewEntities ) {
+	int64 work = 0;
+	for ( int i = 0; i < numViewEntities; ++i ) {
+		const idRenderEntityLocal *def = sortedEntities[i]->entityDef;
+		if ( sortedEntities[i]->scissorRect.IsEmpty() || sortedEntities[i]->occluded || def->parms.hModel == NULL
+				|| def->parms.hModel->IsDynamicModel() == DM_STATIC
+				|| ( def->dynamicModel != NULL && def->dynamicModelFrameCount == tr.frameCount ) ) {
+			continue;
+		}
+		const idRenderModelMD5 *md5Model = dynamic_cast<const idRenderModelMD5 *>( def->parms.hModel );
+		if ( md5Model != NULL ) {
+			work += MD5_JOINTS_NANOSECONDS + static_cast<int64>( md5Model->NumMeshVerts() ) * MD5_SKIN_VERTEX_NANOSECONDS;
+		}
+	}
+	return work;
+}
+
+static void R_PrewarmDynamicMD5ModelsParallel( viewEntity_t **sortedEntities, int numViewEntities, bool prepareInteractions,
 		std::vector<idRenderModel *> &prewarmedModels, std::vector<byte> &prewarmedHandled ) {
 	if ( numViewEntities <= 0 || r_showSkel.GetInteger() != 0 ) {
 		return;
@@ -5546,9 +5613,8 @@ static void R_PrewarmDynamicMD5ModelsParallel( viewEntity_t **sortedEntities, in
 	}
 
 	// Stage 2 (Parallel Wave 1): multiply joint palettes & hash joints per entity.
-	if ( numPrep >= 16 ) {
-		common->RunFrameParallelForNamed( numPrep, R_ParallelMd5JointsJob, prepEntities.data(), 4, JOB_LANE_FOREGROUND, "MD5Joints", JOB_TRACE_CAT_RENDER );
-	} else {
+	if ( !R_FrontEndWave_Run( "MD5Joints", numPrep, static_cast<int64>( numPrep ) * MD5_JOINTS_NANOSECONDS,
+			R_ParallelMd5JointsJob, prepEntities.data() ) ) {
 		idFrameJobContext inlineCtx = { prepEntities.data(), 0, numPrep, 0, 0 };
 		R_ParallelMd5JointsJob( inlineCtx );
 	}
@@ -5572,13 +5638,35 @@ static void R_PrewarmDynamicMD5ModelsParallel( viewEntity_t **sortedEntities, in
 	for ( int wi = 0; wi < numMeshWork; ++wi ) {
 		totalSkinVerts += meshWork[wi].tri->numVerts;
 	}
-	if ( numMeshWork >= 4 && totalSkinVerts >= 4096 ) {
+	const int64 skinWork = static_cast<int64>( totalSkinVerts ) * MD5_SKIN_VERTEX_NANOSECONDS;
+	if ( numMeshWork > 0 ) {
 		R_RenderThread_SyncFrontEnd( "frame memory" );
-		common->RunFrameParallelForNamed( numMeshWork, R_ParallelMd5SkinJob, meshWork.Ptr(), 2, JOB_LANE_FOREGROUND, "MD5Skin", JOB_TRACE_CAT_RENDER );
-	} else if ( numMeshWork > 0 ) {
-		R_RenderThread_SyncFrontEnd( "frame memory" );
-		idFrameJobContext inlineCtx = { meshWork.Ptr(), 0, numMeshWork, 0, 0 };
-		R_ParallelMd5SkinJob( inlineCtx );
+		if ( prepareInteractions ) {
+			// Interactions prepared on workers read face planes, which the walk
+			// would derive when it lights the surface. Only the memory for them
+			// has to come from here.
+			for ( int e = 0; e < numPrep; ++e ) {
+				const md5ParallelEntityPrep_t &entry = prepEntities[e];
+				if ( !R_EntityHasViewInteractions( entry.def ) ) {
+					continue;
+				}
+				for ( int wi = entry.firstMeshWork; wi < entry.firstMeshWork + entry.numMeshWork; ++wi ) {
+					srfTriangles_t *tri = meshWork[wi].tri;
+					if ( tri->numIndexes <= 0 || !R_SurfaceWantsInteractionFacePlanes( entry.def,
+							R_RemapShaderBySkin( meshWork[wi].shader, entry.def->parms.customSkin, entry.def->parms.customShader ) ) ) {
+						continue;
+					}
+					if ( tri->facePlanes == NULL ) {
+						R_AllocStaticTriSurfPlanes( tri, tri->numIndexes );
+					}
+					meshWork[wi].deriveFacePlanes = true;
+				}
+			}
+		}
+		if ( !R_FrontEndWave_Run( "MD5Skin", numMeshWork, skinWork, R_ParallelMd5SkinJob, meshWork.Ptr() ) ) {
+			idFrameJobContext inlineCtx = { meshWork.Ptr(), 0, numMeshWork, 0, 0 };
+			R_ParallelMd5SkinJob( inlineCtx );
+		}
 	}
 	R_FlushParallelTangentIndexCount();
 
@@ -5634,91 +5722,110 @@ static void R_PrewarmDynamicMD5ModelsParallel( viewEntity_t **sortedEntities, in
 	}
 }
 
-struct ambientShaderPreEvalBatch_t {
-	viewEntity_t **			entities;
+typedef struct {
+	viewEntity_t *			vEntity;
+	bool					ambientShaders;		// evaluate the registers of its surfaces
+	bool					interactions;		// prepare what lights will want of it
+} viewEntityPrep_t;
+
+struct viewEntityPrepBatch_t {
+	const viewEntityPrep_t *items;
 	const idMaterial *		globalOverrideMaterial;
 	int						cullMode;
 	int						singleSurface;
 	bool					disableEntityCulling;
 };
 
-static void R_ParallelAmbientShaderEvalJob( const idFrameJobContext &ctx ) {
-	idScopedFrameAllocWorker workerAlloc( ctx.workerIndex );
-	ambientShaderPreEvalBatch_t *batch = static_cast<ambientShaderPreEvalBatch_t *>( ctx.data );
+static void R_PreEvalAmbientShaders( const viewEntityPrepBatch_t *batch, viewEntity_t *vEntity ) {
 	const int maxMemos = static_cast<int>( sizeof( ( (viewEntity_t *)0 )->shaderRegisterMemoMaterials )
 		/ sizeof( ( (viewEntity_t *)0 )->shaderRegisterMemoMaterials[0] ) );
 
-	for ( int e = ctx.rangeStart; e < ctx.rangeEnd; ++e ) {
-		viewEntity_t *vEntity = batch->entities[e];
-		idRenderEntityLocal *def = vEntity->entityDef;
-		const idRenderModel *model = def->dynamicModel != NULL ? def->dynamicModel : def->parms.hModel;
-		if ( model == NULL ) {
+	idRenderEntityLocal *def = vEntity->entityDef;
+	const idRenderModel *model = def->dynamicModel != NULL ? def->dynamicModel : def->parms.hModel;
+	if ( model == NULL ) {
+		return;
+	}
+	const int total = model->NumSurfaces();
+	for ( int i = 0; i < total && vEntity->numShaderRegisterMemos < maxMemos; ++i ) {
+		const modelSurface_t *surf = model->Surface( i );
+		if ( surf == NULL || surf->geometry == NULL || surf->geometry->numIndexes <= 0 ) {
 			continue;
 		}
-		const int total = model->NumSurfaces();
-		for ( int i = 0; i < total && vEntity->numShaderRegisterMemos < maxMemos; ++i ) {
-			const modelSurface_t *surf = model->Surface( i );
-			if ( surf == NULL || surf->geometry == NULL || surf->geometry->numIndexes <= 0 ) {
-				continue;
-			}
-			if ( surf->id >= 0 && surf->id < static_cast<int>( sizeof( unsigned int ) * 8 )
-					&& ( static_cast<unsigned int>( def->parms.suppressSurfaceMask ) & ( 1u << surf->id ) ) != 0 ) {
-				continue;
-			}
-			if ( batch->singleSurface >= 0 && i != batch->singleSurface ) {
-				continue;
-			}
-			if ( vEntity->occludedSurfaceMask != NULL && i < vEntity->occludedSurfaceCount
-					&& vEntity->occludedSurfaceMask[ i ] != 0 ) {
-				continue;
-			}
+		if ( surf->id >= 0 && surf->id < static_cast<int>( sizeof( unsigned int ) * 8 )
+				&& ( static_cast<unsigned int>( def->parms.suppressSurfaceMask ) & ( 1u << surf->id ) ) != 0 ) {
+			continue;
+		}
+		if ( batch->singleSurface >= 0 && i != batch->singleSurface ) {
+			continue;
+		}
+		if ( vEntity->occludedSurfaceMask != NULL && i < vEntity->occludedSurfaceCount
+				&& vEntity->occludedSurfaceMask[ i ] != 0 ) {
+			continue;
+		}
 
-			const idMaterial *shader = R_RemapShaderBySkin( surf->shader, def->parms.customSkin, def->parms.customShader );
-			if ( shader == NULL || !shader->IsDrawn() ) {
+		const idMaterial *shader = R_RemapShaderBySkin( surf->shader, def->parms.customSkin, def->parms.customShader );
+		if ( shader == NULL || !shader->IsDrawn() ) {
+			continue;
+		}
+		if ( batch->globalOverrideMaterial != NULL ) {
+			shader = batch->globalOverrideMaterial;
+			if ( !shader->IsDrawn() ) {
 				continue;
-			}
-			if ( batch->globalOverrideMaterial != NULL ) {
-				shader = batch->globalOverrideMaterial;
-				if ( !shader->IsDrawn() ) {
-					continue;
-				}
-			}
-
-			int dummyIn = 0, dummyOut = 0;
-			if ( !batch->disableEntityCulling
-					&& R_CullLocalBoxNoStats( surf->geometry->bounds, vEntity->modelMatrix, 5, tr.viewDef->frustum,
-						batch->cullMode, dummyIn, dummyOut ) ) {
-				continue;
-			}
-
-			const auto preEvalShader = [&]( const idMaterial *mat ) {
-				if ( mat == NULL || mat->ConstantRegisters() != NULL || vEntity->numShaderRegisterMemos >= maxMemos ) {
-					return;
-				}
-				for ( int m = 0; m < vEntity->numShaderRegisterMemos; ++m ) {
-					if ( vEntity->shaderRegisterMemoMaterials[m] == mat ) {
-						return;
-					}
-				}
-				float *regs = (float *)R_FrameAlloc( mat->GetNumRegisters() * sizeof( float ) );
-				mat->EvaluateRegisters( regs, def->parms.shaderParms, tr.viewDef, NULL );
-				vEntity->shaderRegisterMemoMaterials[vEntity->numShaderRegisterMemos] = mat;
-				vEntity->shaderRegisterMemoRegs[vEntity->numShaderRegisterMemos] = regs;
-				vEntity->numShaderRegisterMemos++;
-			};
-
-			preEvalShader( shader );
-
-			const idMaterial *overlayShader = def->parms.overlayShader;
-			if ( overlayShader != NULL && !shader->HasGui() && shader->AllowOverlays() ) {
-				if ( batch->globalOverrideMaterial != NULL && overlayShader->IsDrawn() ) {
-					overlayShader = batch->globalOverrideMaterial;
-				}
-				if ( overlayShader != NULL && overlayShader->IsDrawn() ) {
-					preEvalShader( overlayShader );
-				}
 			}
 		}
+
+		int dummyIn = 0, dummyOut = 0;
+		if ( !batch->disableEntityCulling
+				&& R_CullLocalBoxNoStats( surf->geometry->bounds, vEntity->modelMatrix, 5, tr.viewDef->frustum,
+					batch->cullMode, dummyIn, dummyOut ) ) {
+			continue;
+		}
+
+		const auto preEvalShader = [&]( const idMaterial *mat ) {
+			if ( mat == NULL || mat->ConstantRegisters() != NULL || vEntity->numShaderRegisterMemos >= maxMemos ) {
+				return;
+			}
+			for ( int m = 0; m < vEntity->numShaderRegisterMemos; ++m ) {
+				if ( vEntity->shaderRegisterMemoMaterials[m] == mat ) {
+					return;
+				}
+			}
+			float *regs = (float *)R_FrameAlloc( mat->GetNumRegisters() * sizeof( float ) );
+			mat->EvaluateRegisters( regs, def->parms.shaderParms, tr.viewDef, NULL );
+			vEntity->shaderRegisterMemoMaterials[vEntity->numShaderRegisterMemos] = mat;
+			vEntity->shaderRegisterMemoRegs[vEntity->numShaderRegisterMemos] = regs;
+			vEntity->numShaderRegisterMemos++;
+		};
+
+		preEvalShader( shader );
+
+		const idMaterial *overlayShader = def->parms.overlayShader;
+		if ( overlayShader != NULL && !shader->HasGui() && shader->AllowOverlays() ) {
+			if ( batch->globalOverrideMaterial != NULL && overlayShader->IsDrawn() ) {
+				overlayShader = batch->globalOverrideMaterial;
+			}
+			if ( overlayShader != NULL && overlayShader->IsDrawn() ) {
+				preEvalShader( overlayShader );
+			}
+		}
+	}
+}
+
+static void R_PrepareViewEntity( void *data, int item, int workerSlot ) {
+	const viewEntityPrepBatch_t *batch = static_cast<const viewEntityPrepBatch_t *>( data );
+	const viewEntityPrep_t &prep = batch->items[item];
+	if ( prep.ambientShaders ) {
+		R_PreEvalAmbientShaders( batch, prep.vEntity );
+	}
+	if ( prep.interactions ) {
+		R_PrepareEntityInteractions( prep.vEntity, workerSlot );
+	}
+}
+
+static void R_ParallelAmbientShaderEvalJob( const idFrameJobContext &ctx ) {
+	idScopedFrameAllocWorker workerAlloc( ctx.workerIndex );
+	for ( int i = ctx.rangeStart; i < ctx.rangeEnd; ++i ) {
+		R_PrepareViewEntity( ctx.data, i, static_cast<int>( ctx.workerIndex ) );
 	}
 }
 
@@ -5739,24 +5846,42 @@ void R_AddModelSurfaces( void ) {
 	tr.viewDef->numDrawSurfs = 0;
 	tr.viewDef->maxDrawSurfs = 0;	// will be set to INITIAL_DRAWSURFS on R_AddDrawSurf
 
-	// Pass 1 (REN-31): parallel entity scissor projection & coverage LOD.
-	const bool didParallelScissors = parallelFrontEnd && numViewEntities >= 256;
-	if ( didParallelScissors ) {
-		entityScissorBatch_t scissorBatch;
-		scissorBatch.sortedEntities = sortedEntities;
-		scissorBatch.useEntityScissors = useEntityScissors;
-		scissorBatch.lodEntities = lodEntities;
-		scissorBatch.lodEntitiesPercent = lodEntitiesPercent;
-		scissorBatch.viewW = viewW;
-		scissorBatch.viewH = viewH;
-		common->RunFrameParallelForNamed( static_cast<int>( numViewEntities ), R_ParallelEntityScissorJob,
-			&scissorBatch, 64, JOB_LANE_FOREGROUND, "EntScissor", JOB_TRACE_CAT_RENDER );
+	// What the waves below would take on one thread. Work that is not worth
+	// waking workers for is done by the walk itself.
+	int64 interactionWork = 0;
+	if ( numViewEntities >= 2 && R_FrontEndPrep_StageEnabled( FRONTEND_PREP_INTERACTIONS ) ) {
+		for ( unsigned int i = 0; i < numViewEntities; ++i ) {
+			interactionWork += R_ExpectedInteractionWork( sortedEntities[i]->entityDef );
+		}
+	}
+	const bool prepareInteractions = R_FrontEndPrep_WorthSharing( FRONTEND_PREP_INTERACTIONS, interactionWork );
+	const bool preEvaluateShaders = parallelFrontEnd && numViewEntities >= 2 && r_useRedundantStateFiltering.GetBool()
+		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( static_cast<int64>( numViewEntities ) * ENTITY_SHADERS_SHARE ) );
+	// Interactions are prepared for animated models that are ready. A view that is
+	// drawn from inside another one's walk leaves these lists to that walk.
+	const bool prewarmModels = parallelFrontEnd && numViewEntities >= 2 && tr.guiRecursionLevel == 0
+		&& ( prepareInteractions || R_FrontEndWave_WorthSharing( R_ExpectedSkinningWork( sortedEntities, static_cast<int>( numViewEntities ) ) ) );
 
-		if ( showEntityScissors && useEntityScissors ) {
-			for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
-				if ( !sortedEntities[i]->scissorRect.IsEmpty() ) {
-					R_ShowColoredScreenRect( sortedEntities[i]->scissorRect, sortedEntities[i]->entityDef->index );
-				}
+	// Pass 1 (REN-31): parallel entity scissor projection & coverage LOD.
+	entityScissorBatch_t scissorBatch;
+	scissorBatch.sortedEntities = sortedEntities;
+	scissorBatch.useEntityScissors = useEntityScissors;
+	scissorBatch.lodEntities = lodEntities;
+	scissorBatch.lodEntitiesPercent = lodEntitiesPercent;
+	scissorBatch.viewW = viewW;
+	scissorBatch.viewH = viewH;
+	bool scissorsAlreadyComputed = R_FrontEndWave_Run( "EntScissor", static_cast<int>( numViewEntities ),
+		static_cast<int64>( numViewEntities ) * ENTITY_SCISSOR_NANOSECONDS, R_ParallelEntityScissorJob, &scissorBatch );
+	if ( !scissorsAlreadyComputed && ( prepareInteractions || preEvaluateShaders || prewarmModels ) ) {
+		// the other waves leave out entities that scissor or LOD culling drops
+		idFrameJobContext inlineCtx = { &scissorBatch, 0, static_cast<int>( numViewEntities ), 0, 0 };
+		R_ParallelEntityScissorJob( inlineCtx );
+		scissorsAlreadyComputed = true;
+	}
+	if ( scissorsAlreadyComputed && showEntityScissors && useEntityScissors ) {
+		for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
+			if ( !sortedEntities[i]->scissorRect.IsEmpty() ) {
+				R_ShowColoredScreenRect( sortedEntities[i]->scissorRect, sortedEntities[i]->entityDef->index );
 			}
 		}
 	}
@@ -5766,61 +5891,64 @@ void R_AddModelSurfaces( void ) {
 	static thread_local std::vector<byte> prewarmedHandled;
 	prewarmedModels.clear();
 	prewarmedHandled.clear();
-	if ( parallelFrontEnd && numViewEntities >= 2 ) {
-		if ( !didParallelScissors ) {
-			// Compute scissors first so MD5 prewarm only skins entities that survive scissor/LOD culling.
-			for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
-				viewEntity_t *vEntity = sortedEntities[i];
-				if ( useEntityScissors && !vEntity->scissorRect.IsEmpty() ) {
-					idScreenRect scissorRect = R_CalcEntityScissorRectangle( vEntity );
-					vEntity->scissorRect.Intersect( scissorRect );
-					if ( showEntityScissors ) {
-						R_ShowColoredScreenRect( vEntity->scissorRect, vEntity->entityDef->index );
-					}
-				}
-				R_FinishEntityScissor( vEntity, viewW, viewH, lodEntities, lodEntitiesPercent );
-			}
-		}
-		R_PrewarmDynamicMD5ModelsParallel( sortedEntities, static_cast<int>( numViewEntities ),
+	if ( prewarmModels ) {
+		R_PrewarmDynamicMD5ModelsParallel( sortedEntities, static_cast<int>( numViewEntities ), prepareInteractions,
 			prewarmedModels, prewarmedHandled );
 	}
-	const bool scissorsAlreadyComputed = didParallelScissors || ( parallelFrontEnd && numViewEntities >= 2 );
 
-	// Pass 3 (REN-31): parallel ambient shader register evaluation into
-	// viewEntity_t memos using lock-free per-worker R_FrameAlloc slabs.
-	if ( parallelFrontEnd && r_useRedundantStateFiltering.GetBool() && numViewEntities >= 64 ) {
-		static thread_local std::vector<viewEntity_t *> preEvalEntities;
-		preEvalEntities.clear();
-		preEvalEntities.reserve( numViewEntities );
-		for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
-			viewEntity_t *vEntity = sortedEntities[i];
-			if ( vEntity->scissorRect.IsEmpty() ) {
-				continue;
-			}
-			idRenderEntityLocal *def = vEntity->entityDef;
-			if ( def->parms.referenceSoundHandle != 0 || def->parms.referenceShader != NULL ) {
-				continue;
-			}
-			if ( def->dynamicModel != NULL || ( def->parms.hModel != NULL && def->parms.hModel->IsDynamicModel() == DM_STATIC ) ) {
-				preEvalEntities.push_back( vEntity );
-			}
+	struct surfaceWalkScope_t {
+		surfaceWalkScope_t() {
+			R_BeginViewInteractions();
 		}
-		if ( preEvalEntities.size() >= 64 ) {
-			R_RenderThread_SyncFrontEnd( "frame memory" );
-			const idMaterial *globalOverride = tr.primaryRenderView.globalMaterial;
-			if ( globalOverride == NULL && r_materialOverride.GetString()[0] != '\0' ) {
-				globalOverride = declManager->FindMaterial( r_materialOverride.GetString() );
+		~surfaceWalkScope_t() {
+			R_FinishViewInteractions();
+		}
+	} surfaceWalkScope;
+
+	// Pass 3 (REN-31): the walk below takes registers of ambient shaders from
+	// viewEntity_t memos and the geometry of light interactions from what was
+	// prepared for them. One wave does both for an entity.
+	if ( preEvaluateShaders || prepareInteractions ) {
+		static thread_local std::vector<viewEntityPrep_t> entityPreps;
+		static thread_local std::vector<int> entityPrepCosts;
+		entityPreps.clear();
+		entityPrepCosts.clear();
+		int64 totalWork = 0;
+		for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
+			viewEntityPrep_t prep;
+			prep.vEntity = sortedEntities[i];
+			const idRenderEntityLocal *def = prep.vEntity->entityDef;
+			prep.ambientShaders = preEvaluateShaders && !prep.vEntity->scissorRect.IsEmpty()
+				&& def->parms.referenceSoundHandle == 0 && def->parms.referenceShader == NULL
+				&& ( def->dynamicModel != NULL || ( def->parms.hModel != NULL && def->parms.hModel->IsDynamicModel() == DM_STATIC ) );
+			const int work = prepareInteractions ? R_ExpectedInteractionWork( def ) : 0;
+			prep.interactions = work > 0;
+			if ( !prep.ambientShaders && !prep.interactions ) {
+				continue;
 			}
-			ambientShaderPreEvalBatch_t evalBatch;
-			evalBatch.entities = preEvalEntities.data();
-			evalBatch.globalOverrideMaterial = globalOverride;
-			evalBatch.cullMode = r_useCulling.GetInteger();
-			evalBatch.singleSurface = r_singleSurface.GetInteger();
-			evalBatch.disableEntityCulling = R_ShouldDisableEntityCullingForLevelshot();
-			common->RunFrameParallelForNamed( static_cast<int>( preEvalEntities.size() ),
-				R_ParallelAmbientShaderEvalJob, &evalBatch, 16, JOB_LANE_FOREGROUND, "AmbientEval", JOB_TRACE_CAT_RENDER );
+			const int cost = work + ( prep.ambientShaders ? ENTITY_SHADERS_NANOSECONDS : 0 );
+			entityPreps.push_back( prep );
+			entityPrepCosts.push_back( cost );
+			totalWork += cost;
+		}
+		viewEntityPrepBatch_t batch;
+		batch.items = entityPreps.data();
+		batch.globalOverrideMaterial = tr.primaryRenderView.globalMaterial;
+		if ( batch.globalOverrideMaterial == NULL && r_materialOverride.GetString()[0] != '\0' ) {
+			batch.globalOverrideMaterial = declManager->FindMaterial( r_materialOverride.GetString() );
+		}
+		batch.cullMode = r_useCulling.GetInteger();
+		batch.singleSurface = r_singleSurface.GetInteger();
+		batch.disableEntityCulling = R_ShouldDisableEntityCullingForLevelshot();
+		const int numPreps = static_cast<int>( entityPreps.size() );
+		if ( prepareInteractions ) {
+			R_FrontEndPrep_Run( FRONTEND_PREP_INTERACTIONS, entityPrepCosts.data(), numPreps, R_PrepareViewEntity, &batch );
+		} else {
+			R_FrontEndWave_Run( "AmbientEval", numPreps, totalWork, R_ParallelAmbientShaderEvalJob, &batch );
 		}
 	}
+
+	idPendingSurfaceScope pendingSurfaceScope;
 
 	for ( int i = static_cast<int>( numViewEntities ) - 1; i >= 0; --i ) {
 		viewEntity_t *vEntity = sortedEntities[i];
@@ -5876,7 +6004,12 @@ void R_AddModelSurfaces( void ) {
 			}
 			inter->AddActiveInteraction();
 		}
+		if ( vEntity->entityDef->firstInteraction != NULL ) {
+			R_EndEntityInteractions( vEntity->entityDef );
+		}
 	}
+
+	pendingSurfaceScope.Finish();
 }
 
 /*

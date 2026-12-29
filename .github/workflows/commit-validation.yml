@@ -875,6 +875,7 @@ jobs:
             tools/tests/core09_fast_map_contract.py \
             tools/tests/keyboard_international_contract.py \
             tools/tests/renderer_cinematic_dof.py \
+            tools/tests/renderer_parallel_frontend.py \
             tools/tests/renderer_shadow_adaptive_tiers.py \
             tools/tests/renderer_auto_pbr.py \
             tools/tests/renderer_shadow_vogel_pcf.py \
@@ -2123,6 +2124,7 @@ jobs:
             openq4-job-system-test \
             openq4-timeline-profiler-test \
             openq4-frame-memory-arena-test \
+            openq4-front-end-prep-test \
             openq4-bse-parallel-emit-test \
             openq4-collision-parallel-test \
             openq4-cm-real-parallel-test \
@@ -2139,6 +2141,7 @@ jobs:
             openq4-job-system \
             openq4-timeline-profiler \
             openq4-frame-memory-arena \
+            openq4-front-end-prep \
             openq4-bse-parallel-emit \
             openq4-collision-parallel \
             openq4-cm-real-parallel \

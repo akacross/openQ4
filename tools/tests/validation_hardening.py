@@ -1179,6 +1179,7 @@ def validate_validation_wiring() -> None:
         "renderer_vulkan_pipeline_pressure.py",
         "renderer_vulkan_uniform_pressure.py",
         "renderer_cinematic_dof.py",
+        "renderer_parallel_frontend.py",
         "renderer_shadow_adaptive_tiers.py",
         "renderer_shadow_vogel_pcf.py",
         "renderer_vk07_diagnostics_capture.py",

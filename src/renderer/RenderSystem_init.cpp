@@ -34,6 +34,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "EmissiveFillLights.h"
 #include "LightProfiles.h"
 #include "OcclusionCulling.h"
+#include "FrontEndPrep.h"
 #include "MaterialLightingHelpers.h"
 #include "RasterSmoke.h"
 #include "TransparencyBatch.h"
@@ -7464,6 +7465,7 @@ void R_InitCommands( void ) {
 	cmdSystem->AddCommand( "rendererLightProfileSelfTest", R_LightProfiles_SelfTest_f, CMD_FL_RENDERER, "run the openQ4LightProfile material parser self test" );
 	cmdSystem->AddCommand( "rendererSmokeLightingStatus", R_RasterSmoke_Status_f, CMD_FL_RENDERER, "prints status and active smoke surface diagnostics for REN-24 raster smoke lighting (pass 'verbose' for per-surface details)" );
 	cmdSystem->AddCommand( "rendererTransparencyStatus", R_TransparencyBatch_Status_f, CMD_FL_RENDERER, "prints status, draw-call reduction, and tile overdraw capping telemetry for REN-29 transparency batching (pass 'verbose' for per-material details)" );
+	cmdSystem->AddCommand( "rendererFrontEndPrepStatus", R_FrontEndPrepStatus_f, CMD_FL_RENDERER, "prints what the front end has prepared on worker threads; reset starts the counts again" );
 	cmdSystem->AddCommand( "rendererOcclusionStatus", R_Occlusion_Status_f, CMD_FL_RENDERER, "prints status and culling/indirect draw-reduction stats for REN-16 occlusion culling (pass 'reset' to clear counters)" );
 	cmdSystem->AddCommand( "modulateLights", R_ModulateLights_f, CMD_FL_RENDERER | CMD_FL_CHEAT, "modifies shader parms on all lights" );
 	cmdSystem->AddCommand( "testImage", R_TestImage_f, CMD_FL_RENDERER | CMD_FL_CHEAT, "displays the given image centered on screen", idCmdSystem::ArgCompletion_ImageName );

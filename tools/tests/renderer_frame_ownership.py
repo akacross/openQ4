@@ -49,6 +49,7 @@ bool R_RenderThread_InFlight(){return inFlight;}
 bool R_RenderThread_OnRenderThread(){return backEndFrameData!=nullptr;}
 void R_RenderThread_Sync(const char*){assert(!inFlight);}
 void R_RenderThread_SyncFrontEnd(const char*){}
+void R_FrontEndPrep_Shutdown(){}
 struct Cvar {bool GetBool(){return false;}} r_lockSurfaces;
 static int retiredSurfaces=0;
 static bool requireCombinedRetirement=false;
@@ -100,13 +101,18 @@ int main(){
  smpFrames[1]->firstDeferredFreeTriSurf=smpFrames[1]->lastDeferredFreeTriSurf=&interaction;
  requireCombinedRetirement=true;
  std::mutex mutex;std::condition_variable wake;bool release=false;
- byte* consumerBytes=nullptr;
+ byte* consumerBytes=nullptr;byte* helpedBytes=nullptr;
  inFlight=true;
  std::thread worker([&]{
   R_SetBackEndFrameData(old);
   std::unique_lock<std::mutex> lock(mutex);wake.wait(lock,[&]{return release;});
   consumerBytes=static_cast<byte*>(R_FrameAlloc(64));std::memset(consumerBytes,0x42,64);
   assert(Contains(old,consumerBytes));
+  // A front-end job the consumer runs while it waits for jobs of its own
+  // belongs to the frame being built.
+  r_frameAllocWorkerSlot=7;
+  helpedBytes=static_cast<byte*>(R_FrameAlloc(64));
+  r_frameAllocWorkerSlot=-1;
   R_SetBackEndFrameData(nullptr);
  });
  R_AdvanceFrameData();assert(frameData==smpFrames[1] && retiredSurfaces==0);
@@ -135,6 +141,8 @@ int main(){
  }
  {std::lock_guard<std::mutex> lock(mutex);release=true;wake.notify_all();}
  worker.join();inFlight=false;
+ assert(frameData->workerArenas->Contains(helpedBytes));
+ assert(!Contains(old,helpedBytes) && !old->workerArenas->Contains(helpedBytes));
  for(int i=0;i<1000;++i)assert(first[i]==0x5a);
  for(int i=0;i<64;++i)assert(consumerBytes[i]==0x42);
  assert(large[0]==0x69 && large[3*MEMORY_BLOCK_SIZE-1]==0x69);
@@ -180,8 +188,11 @@ def main():
         for name, source, expected in (
             ("production", bodies, True),
             ("shared-arena", bodies.replace("frame = R_BackEndFrameData();", "frame = frameData;"), False),
+            ("helped-job-in-consumed-frame", bodies.replace("if ( workerSlot >= 0 ) {", "if ( workerSlot >= 0 && !R_RenderThread_OnRenderThread() ) {"), False),
             ("split-tri-retirement", bodies.replace("deferred.lastDeferredFreeTriSurf->nextDeferredFree = frame->firstDeferredFreeTriSurf;", "R_FreeDeferredTriSurfs( &deferred );\n            deferred.firstDeferredFreeTriSurf = frame->firstDeferredFreeTriSurf;"), False),
         ):
+            if not expected and source == bodies:
+                raise AssertionError(f"{name}: the control changes nothing")
             cpp = temp / f"{name}.cpp"
             exe = temp / (f"{name}.exe" if os.name == "nt" else name)
             cpp.write_text(SUPPORT + source + CASES, encoding="utf-8")
@@ -189,7 +200,7 @@ def main():
             result = subprocess.run([str(exe)], capture_output=True, timeout=20)
             if (result.returncode == 0) != expected:
                 raise AssertionError(f"{name}: unexpected exit {result.returncode}: {result.stderr.decode(errors='replace')}")
-    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, teardown/reinit and 2 negative controls passed")
+    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, teardown/reinit and 3 negative controls passed")
 
 
 if __name__ == "__main__":
