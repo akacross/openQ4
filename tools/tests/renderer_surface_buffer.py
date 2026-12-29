@@ -115,7 +115,9 @@ REFLECT = method(0, QUALITY, NO_AO, ON, SSR)
 REFLECTIONS = [
     ('plain', method(0, QUALITY, NO_AO), False),
     ('tail', method(0, QUALITY, NO_AO, SSR), False),
-    ('surface', REFLECT, False),
+    # The presentation r_rendererSSR brings with it, without a reflection.
+    ('tail-none', {'r_screenReflectionIntensity': '0'}, False),
+    ('surface', {**REFLECT, 'r_screenReflectionIntensity': '0.35'}, False),
     ('surface-next', REFLECT, False),
     ('surface-full', {**REFLECT, 'r_screenReflectionResolution': '1'}, False),
     ('surface-frame', {**REFLECT, 'r_screenReflectionResolution': '2', 'r_screenReflectionTemporal': '0'}, False),
@@ -129,7 +131,10 @@ REFLECTIONS = [
     ('surface-gtao', method(2, QUALITY, ON, LIT, SSR), False),
     ('surface-rooms', {**REFLECT, 'r_screenReflectionRoomCubes': '1'}, False),
     ('alone-rooms', {'r_surfaceBufferDebug': '12'}, False),
-    ('surface-norooms', {'r_surfaceBufferDebug': '0', 'r_screenReflectionRoomCubes': '0'}, False),
+    # With no surface smooth enough only glass knows the room's cube.
+    ('glass-rooms', {'r_surfaceBufferDebug': '0', 'r_screenReflectionMaxRoughness': '0.1'}, False),
+    ('glass', {'r_screenReflectionRoomCubes': '0'}, False),
+    ('surface-norooms', {'r_screenReflectionMaxRoughness': '0.6'}, False),
     ('tail-again', method(0, QUALITY, NO_AO, SSR), False),
     ('plain-again', method(0, QUALITY, NO_AO), False),
 ]
@@ -407,6 +412,7 @@ def run_reflections(args, backend: str, pose_name: str) -> dict:
     # The gun, the sky and what is as rough as the limit; two levels either way are rounding.
     matte = ~world | (roughness > limit + 2)
     past = ~world | (roughness > 0.42 * 255.0 + 2)
+    everywhere = np.ones_like(world)
     glossy = world & (roughness < 0.36 * 255.0 - 2)
 
     def change(name: str, against: str, where: np.ndarray) -> dict:
@@ -417,7 +423,7 @@ def run_reflections(args, backend: str, pose_name: str) -> dict:
                 'max': int(difference.max())}
 
     metrics = {'surface, matte': change('surface', 'plain', matte), 'only polished ones, the rest': change('surface-polished', 'surface-none', past),
-               'nothing smooth enough, against no buffer': change('surface-none', 'plain', world),
+               'nothing smooth enough, against no reflections': change('surface-none', 'tail-none', everywhere),
                'surface, glossy': change('surface', 'plain', glossy),
                'tail, matte': change('tail', 'plain', matte), 'tail, glossy': change('tail', 'plain', glossy),
                'full against half size': change('surface-full', 'surface', world),
@@ -426,15 +432,19 @@ def run_reflections(args, backend: str, pose_name: str) -> dict:
                'after a step': change('surface-step', 'surface-frame-moved', world),
                'settled after a step': change('surface-moved', 'surface-frame-moved', world),
                'room cubes': change('surface-rooms', 'surface-norooms', world),
+               'glass with a room cube': change('glass-rooms', 'glass', everywhere),
                'reflecting pixels, screen only': int((images['alone'].max(axis=2) > 0).sum()),
                'reflecting pixels, with a room cube': int((images['alone-rooms'].max(axis=2) > 0).sum())}
-    for name in ('surface, matte', 'only polished ones, the rest'):
+    for name in ('surface, matte', 'only polished ones, the rest', 'nothing smooth enough, against no reflections'):
         if metrics[name].get('changed'):
             failures.append(f'reflections on matte surfaces: {name}: {metrics[name]}')
     if not metrics['surface, glossy'].get('changed'):
         failures.append('polished surfaces reflect nothing')
     if metrics['room cubes'].get('changed') is None or metrics['room cubes']['changed'] == 0:
         failures.append('the room cube shows nowhere')
+    # The windows on the left of storage2; the other views have no such glass.
+    if pose_name == 'storage2' and not metrics['glass with a room cube']['changed']:
+        failures.append('glass does not take the room cube')
     for name in ('tail', 'plain'):
         if digest(result, name) != digest(result, f'{name}-again'):
             failures.append(f'{name} after the reflections is not byte-identical to {name} before')

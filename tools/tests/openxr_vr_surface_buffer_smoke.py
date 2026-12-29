@@ -11,7 +11,9 @@ without it again, and requires for each eye:
   as in the other (the eyes are off-axis, so they see different walls);
 - the history leaves it as it is without one: eyes that read each other's
   history, from a camera 6.4 cm away, would drift apart or reject every texel;
-- turning the buffer off gives the first picture back.
+- turning the buffer off gives the first picture back;
+- the reflections alone (r_surfaceBufferDebug 12) show in both eyes, and their
+  history leaves them as one frame has them.
 
 `surfaceBufferInfo` must report the buffer and its history on, and the log no
 OpenGL error or Vulkan validation message.
@@ -34,6 +36,9 @@ STEPS = (
     ("surface", ("r_surfaceBuffer 1",)),
     ("history", ("r_gtaoTemporal 1",)),
     ("again", ("r_surfaceBuffer 0", "r_gtaoTemporal 0")),
+    ("one_frame", ("r_surfaceBuffer 1", "r_ssao 0", "r_ssaoDebug 0", "r_rendererSSR 1", "r_surfaceBufferDebug 12",
+                   "r_screenReflectionTemporal 0")),
+    ("reflections", ("r_screenReflectionTemporal 1",)),
 )
 ERRORS = re.compile(r"Validation Error|VUID-|GL_INVALID_|GL_OUT_OF_MEMORY|^ERROR:|failed to link", re.IGNORECASE)
 
@@ -109,19 +114,23 @@ def main() -> None:
     state = text.partition("VR_SURFACE_history")[2][:900]
     assert re.search(r"surface buffer: \w+: drawn", state) and "history on" in state, f"no buffer with a history:\n{state}"
 
+    state = text.partition("VR_SURFACE_reflections")[2][:900]
+    assert re.search(r"reflection drawn \d+x\d+, history on", state), f"no reflections with a history:\n{state}"
+
     def eye(name: str, side: str):
         with Image.open(profile / f"xr_{name}_{side}.tga") as image:
             return np.asarray(image.convert("L"), dtype=np.float64)
 
     report = {}
     for side in ("left", "right"):
-        gtao, surface, history, again = (eye(name, side) for name, _ in STEPS)
+        gtao, surface, history, again, frame, reflections = (eye(name, side) for name, _ in STEPS)
         assert gtao.mean() > 64.0, f"the {side} eye shows no occlusion view"
         open_level = float(np.median(gtao))
         occluded = np.minimum(surface, gtao) < open_level - 2.0
         report[side] = {"occluded": float(occluded.mean()), "changedOccluded": float(np.abs(surface - gtao)[occluded].mean()),
                         "changed": float(np.abs(surface - gtao).mean()), "history": float(np.abs(history - surface).mean()),
-                        "restored": float(np.abs(again - gtao).mean())}
+                        "restored": float(np.abs(again - gtao).mean()), "reflections": float(frame.mean()),
+                        "reflectionHistory": float(np.abs(reflections - frame).mean())}
     print(json.dumps(report, indent=1))
     (profile / "report.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     left, right = report["left"], report["right"]
@@ -129,6 +138,8 @@ def main() -> None:
         assert row["changed"] > 0.5, f"the buffer changed nothing in the {side} eye"
         assert row["restored"] < 0.05, f"the {side} eye did not return to the picture without the buffer"
         assert row["history"] < 0.5 * row["changed"], f"the {side} eye's history moved its occlusion"
+        assert row["reflections"] > 0.5, f"the {side} eye shows no reflections"
+        assert row["reflectionHistory"] < 0.25 * row["reflections"], f"the {side} eye's history moved its reflections"
     assert max(left["changedOccluded"], right["changedOccluded"]) < 1.5 * min(left["changedOccluded"], right["changedOccluded"]), \
         "the eyes disagree on the buffer"
     print(f"OpenXR VR surface buffer smoke ({options.render_api}): PASS; evidence={profile}")
