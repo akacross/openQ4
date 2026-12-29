@@ -20131,8 +20131,9 @@ static void VK_Exec_DrawAmbientStages( const viewDef_t *viewDef, const drawSurf_
 		} else {
 			// PBR color storage performs sRGB decode before filtering. The
 			// conventional glow stage is replaced, never replayed per light.
-			stageImage = nativePBREmission != NULL ? nativePBREmission
-				: R_SurfaceBuffer_StageCube( viewDef, &pStage->texture, pStage->texture.image );
+			stageImage = nativePBREmission != NULL ? nativePBREmission : pStage->texture.image;
+			// Glass with the room's cube, in a view that has one.
+			stageImage = R_SurfaceBuffer_StageCube( viewDef, &pStage->texture, stageImage );
 		}
 		if ( stageImage == NULL ) {
 			continue;
