@@ -63,6 +63,46 @@ def read_point_receiver() -> str:
     return head + tail
 
 
+def select_point_kernel(source: str, kernel: int) -> str:
+    """The OpenGL point receiver as built with this OPENQ4_POINT_SHADOW_KERNEL:
+    0 is the ordinary one, which holds every kernel. Other conditions stay."""
+    lines: list[str] = []
+    blocks: list[list[bool] | None] = []  # [taken now, taken before], None for a condition that stays
+    for line in source.replace("\r\n", "\n").split("\n"):
+        directive = line.strip()
+        if directive.startswith("#if"):
+            if directive.startswith("#if ") and "OPENQ4_POINT_SHADOW_KERNEL" in directive:
+                taken = point_kernel_condition(directive[4:], kernel)
+                blocks.append([taken, taken])
+                continue
+            blocks.append(None)
+        elif directive.startswith(("#elif ", "#else", "#endif")) and blocks[-1] is not None:
+            block = blocks[-1]
+            if directive == "#endif":
+                blocks.pop()
+            else:
+                block[0] = not block[1] and (directive == "#else" or point_kernel_condition(directive[6:], kernel))
+                block[1] = block[1] or block[0]
+            continue
+        elif directive == "#endif":
+            blocks.pop()
+            if all(block is None or block[0] for block in blocks):
+                lines.append(line)
+            continue
+        if all(block is None or block[0] for block in blocks):
+            lines.append(line)
+    if blocks:
+        raise AssertionError("unbalanced OpenGL point receiver conditions")
+    return "\n".join(lines)
+
+
+def point_kernel_condition(text: str, kernel: int) -> bool:
+    terms = [re.fullmatch(r"OPENQ4_POINT_SHADOW_KERNEL (==|!=) (\d+)", term.strip()) for term in text.split("||")]
+    if not all(terms):
+        raise AssertionError(f"unexpected OpenGL point kernel condition: {text!r}")
+    return any((kernel == int(term[2])) == (term[1] == "==") for term in terms)
+
+
 def compact(value: str) -> str:
     """Ignore indentation and line wrapping while retaining source semantics."""
     return " ".join(value.split())
@@ -2958,12 +2998,35 @@ def validate_shadow_filtering_contract() -> None:
         "OpenGL exact projected filter tiers",
     )
 
-    gl_point = read("content/baseoq4/pak0/glprogs/shadow_point_interaction.fs")
+    gl_point_source = read("content/baseoq4/pak0/glprogs/shadow_point_interaction.fs")
+    gl_point = select_point_kernel(gl_point_source, 0)
     gl_point_samples = braced_body(
         gl_point,
         "float SamplePointShadow()",
         "OpenGL point tangent-disc shadow filter",
     )
+    # The split receiver holds one kernel and walks its taps in a loop: the
+    # same taps, in the same order.
+    ordinary_taps = [
+        (float(x), float(y))
+        for x, y in re.findall(r"rotation \* vec2\( (-?[0-9.]+), (-?[0-9.]+) \)", gl_point_samples)
+    ]
+    ring = [
+        tuple(map(float, re.search(rf"const vec2 {name} = vec2\( (-?[0-9.]+), (-?[0-9.]+) \);", gl_point).groups()))
+        for name in ("kShadowFiveTapRingA", "kShadowFiveTapRingB")
+    ]
+    for kernel, taps in ((5, [*ring, *((-x, -y) for x, y in ring)]), (9, ordinary_taps), (13, ordinary_taps)):
+        split = select_point_kernel(gl_point_source, kernel)
+        table = split.partition("const vec2 kPointShadowTaps[")[2].partition(";")[0]
+        if [(float(x), float(y)) for x, y in re.findall(r"vec2\( (-?[0-9.]+), (-?[0-9.]+) \)", table)] != taps:
+            raise AssertionError(f"the split point receiver's {kernel}-tap kernel differs from the ordinary one")
+        body = braced_body(split, "float SamplePointShadow()", f"OpenGL split {kernel}-tap receiver")
+        if body.count("PointShadowFilteredCompare(") != 2 or body.count("for (") != 1:
+            raise AssertionError(f"the split {kernel}-tap receiver must hold one centre compare and one tap loop")
+    for kernel, call in ((1, "SamplePointShadowCompare( direction, depth )"), (2, "SamplePointShadowGrid( direction, depth )")):
+        body = braced_body(select_point_kernel(gl_point_source, kernel), "float SamplePointShadow()", "OpenGL split receiver")
+        if call not in body or "PointShadowFilteredCompare(" in body:
+            raise AssertionError(f"the split receiver's kernel {kernel} must be {call} alone")
     if gl_point_samples.count("SamplePointShadowCompare(") != 1:
         # One early unfiltered return; the tiered kernel compares with the
         # same inputs, hoisted.

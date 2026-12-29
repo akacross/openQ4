@@ -2268,11 +2268,13 @@ static bool		g_pointShadowMapPBRAttemptCompare = false;
 static bool		g_shadowMapPBRAttemptParallax = false;
 static bool		g_pointShadowMapPBRAttemptParallax = false;
 // r_shadowMapPointSplit: the point receivers built to read the resident static
-// cube and the movers cube together, [0] classic and [1] native PBR.
+// cube and the movers cube together, [0] classic and [1] native PBR. Each holds
+// the one filter kernel in use and is built again when the settings change it.
 typedef struct {
 	pointShadowMapProgram_t	program;
 	glPBRReceiverUniforms_t	pbrUniforms;
 	bool					attempted;
+	int						attemptKernel;
 	int						attemptGeneration;
 	bool					attemptParallax;
 } pointShadowSplitProgram_t;
@@ -13471,10 +13473,13 @@ static bool RB_ShadowMapLoadPBRVariant( bool point ) {
 static bool RB_PointShadowMapLoadSplitVariant( const bool pbr ) {
 	pointShadowSplitProgram_t &split = g_pointShadowSplitPrograms[ pbr ? 1 : 0 ];
 	const bool parallax = pbr && RB_GLPBR_ParallaxCompiled();
-	if ( split.attempted && split.attemptGeneration == tr.videoRestartCount && split.attemptParallax == parallax ) {
+	const int kernel = PointShadowSplit_FilterKernel( r_shadowMapPointFilterMode.GetInteger(),
+		r_shadowMapPointFilterTaps.GetInteger(), r_shadowMapPointFilterRadius.GetFloat() );
+	if ( split.attempted && split.attemptGeneration == tr.videoRestartCount
+			&& split.attemptParallax == parallax && split.attemptKernel == kernel ) {
 		return split.program.programValid;
 	}
-	idStr defines = "#define OPENQ4_POINT_SHADOW_SPLIT 1\n";
+	idStr defines = va( "#define OPENQ4_POINT_SHADOW_SPLIT 1\n#define OPENQ4_POINT_SHADOW_KERNEL %d\n", kernel );
 	if ( pbr ) {
 		defines += RB_GLPBR_ReceiverDefines( false );
 		g_receiverProgramVertexLibrary = RB_GLPBR_VertexLibrary();
@@ -13497,6 +13502,7 @@ static bool RB_PointShadowMapLoadSplitVariant( const bool pbr ) {
 	split.attempted = true;
 	split.attemptGeneration = tr.videoRestartCount;
 	split.attemptParallax = parallax;
+	split.attemptKernel = kernel;
 	if ( !split.program.programValid ) {
 		common->Warning( "The split point shadow receiver%s is unavailable; moving casters are composed over a copy of the static cube", pbr ? " for native PBR" : "" );
 		return false;

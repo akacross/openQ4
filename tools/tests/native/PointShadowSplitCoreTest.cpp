@@ -105,6 +105,23 @@ static bool CoversEverything( const packedCones_t packed ) {
 	return Covers( packed, Cube( 0.0, 0.0, 0.0, 1.0 ) );
 }
 
+static void TestFilterKernel( void ) {
+	Expect( PointShadowSplit_FilterKernel( 0, 9, 1.0f ) == POINT_SHADOW_KERNEL_GRID, "the default filter is the grid" );
+	Expect( PointShadowSplit_FilterKernel( 0, 6, 1.0f ) == POINT_SHADOW_KERNEL_GRID, "six taps round up to the grid" );
+	Expect( PointShadowSplit_FilterKernel( 0, 9, 1.5f ) == 9, "another radius takes nine separate taps" );
+	Expect( PointShadowSplit_FilterKernel( 1, 9, 1.0f ) == 9, "a rotated filter takes nine separate taps" );
+	Expect( PointShadowSplit_FilterKernel( 0, 5, 1.0f ) == 5 && PointShadowSplit_FilterKernel( 1, 2, 1.0f ) == 5,
+		"two to five taps are the ring" );
+	Expect( PointShadowSplit_FilterKernel( 0, 13, 1.0f ) == 13 && PointShadowSplit_FilterKernel( 1, 10, 1.0f ) == 13,
+		"ten taps and more are thirteen" );
+	Expect( PointShadowSplit_FilterKernel( 2, 13, 1.0f ) == POINT_SHADOW_KERNEL_VOGEL
+		&& PointShadowSplit_FilterKernel( 2, 2, 2.0f ) == POINT_SHADOW_KERNEL_VOGEL, "mode two is the Vogel disk" );
+	for ( int mode = 0; mode <= 2; ++mode ) {
+		Expect( PointShadowSplit_FilterKernel( mode, 1, 1.0f ) == POINT_SHADOW_KERNEL_SINGLE, "one tap is one comparison" );
+		Expect( PointShadowSplit_FilterKernel( mode, 13, 0.0f ) == POINT_SHADOW_KERNEL_SINGLE, "no radius is one comparison" );
+	}
+}
+
 static void TestConeMerge( void ) {
 	// a cube's near corners are the farthest from its axis
 	const pointShadowCone_t wide = ConeOf( Cube( 100.0, 0.0, 0.0, 30.0 ) );
@@ -283,6 +300,7 @@ static void TestReasonNames( void ) {
 int main( void ) {
 	TestMoversSize();
 	TestReceiverScaling();
+	TestFilterKernel();
 	TestConeMerge();
 	TestCones();
 	TestFaceKeys();

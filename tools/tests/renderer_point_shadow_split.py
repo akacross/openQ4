@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,7 @@ VIEW = "-1000 1568 84 0 -90 0"
 STILL_VIEW = "-940 1510 100 12 178 0"
 LAMP = "168"  # 'lights/round' in the airdefense2 corridor, cube centre (-1000 1504 136)
 LIVE = "textures/terminal/square_hole"
+PBR = "materials/openq4/pbr_test/procedural_packed"
 CRATE = "models/mapobjects/strogg/crates/crate1_small.lwo"
 DOOR = "models/mapobjects/strogg/doors/generic/prison/door_{}.lwo"
 FAILURES = ("VUID-", "Validation Error", "GL_INVALID_", "GL error", "glGetError", "Unknown command",
@@ -54,6 +56,16 @@ FIELDS = ("split", "tier", "faceCache", "splitPasses", "moverFaces", "staticCopi
           "faceRefreshes", "facesRendered", "facesKept")
 
 
+def pbr_fixture() -> dict[str, bytes]:
+    """A material authored for PBR, which no stock one is, by its path in a save."""
+    path = ROOT / "tools" / "validation" / "generate_pbr_fixture.py"
+    spec = importlib.util.spec_from_file_location("generate_pbr_fixture", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.MATERIAL_NAME == PBR
+    return module.fixture_payloads(64)
+
+
 def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: dict | None = None,
                validation: int = 1, size: tuple[int, int] = (960, 540), timeout: int = 240,
                map_name: str = MAP, next_map_lines: list[str] | None = None) -> tuple[int | str, str]:
@@ -62,6 +74,9 @@ def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: d
     game = save / "baseoq4"
     game.mkdir(parents=True)
     (game / "pointsplit.cfg").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for path, payload in pbr_fixture().items():
+        (save / path).parent.mkdir(parents=True, exist_ok=True)
+        (save / path).write_bytes(payload)
     if next_map_lines:
         (game / "pointsplit2.cfg").write_text("\n".join(next_map_lines) + "\n", encoding="utf-8")
     values = {
@@ -152,7 +167,8 @@ class Script:
                       "com_fixedTic 1", "testFlashlight 0",
                       # the first-run preset may turn these on; the cases set what they need
                       "r_rendererFroxelVolumetrics 0", "r_shadowMapAdaptiveResolution 0",
-                      "r_shadowMapTranslucentMoments 0", "r_shadowMapPointFilterMode 0"]
+                      "r_shadowMapTranslucentMoments 0", "r_shadowMapPointFilterMode 0",
+                      "r_shadowMapPointFilterTaps 5"]
         self.labels: list[str] = []
 
     def add(self, *lines: str) -> None:
@@ -181,13 +197,23 @@ def mover_scene(script: Script) -> None:
                # and casters of the resident cube under the movers' shadows
                f'spawn func_static name split_static0 model {CRATE} origin "-940 1420 33"',
                f'spawn func_static name split_static1 model {CRATE} origin "-1060 1400 33"',
+               # and a native PBR receiver among them
+               f'spawn func_static name split_pbr model {CRATE} origin "-1000 1425 33" shader {PBR}',
                "wait 90", "g_stopTime 1", "waitMsec 700")
 
 
 SPLIT = "r_shadowMapPointSplit"
 TIER = "r_shadowMapPointSplitTier"
-FILTERS = (("fixed", "r_shadowMapPointFilterMode 0"), ("poisson", "r_shadowMapPointFilterMode 1"),
-           ("vogel", "r_shadowMapPointFilterMode 2"))
+# Every kernel of the point filter: mode and taps. The split receiver on OpenGL
+# is a program of its own for each.
+FILTERS = (("single", 0, 1), ("fixed", 0, 5), ("grid", 0, 9), ("poisson", 1, 9), ("thirteen", 1, 13), ("vogel", 2, 9))
+
+
+def filter_command(mode: int, taps: int) -> str:
+    return f"r_shadowMapPointFilterMode {mode}; r_shadowMapPointFilterTaps {taps}"
+
+
+FILTER_RESET = "r_shadowMapPointFilterMode 0; r_shadowMapPointFilterTaps 5"
 # Settings that need every caster in the one cube, and the reason each reports.
 FALLBACKS = (("debugview", "r_shadowMapDebugMode 1", "r_shadowMapDebugMode 0", "debugView"),
              ("compare", "r_shadowMapPointDepthCompare 0", "r_shadowMapPointDepthCompare 1", "noDepthCompare"),
@@ -213,13 +239,14 @@ def split_script(vulkan: bool) -> Script:
         script.add("r_shadows 1", "wait 10")
         if not full:
             return
-        for mode, command in FILTERS:
-            script.capture(f"{name}_{mode}_compose", command, f"{SPLIT} 0")
+        for mode, *kernel in FILTERS:
+            script.capture(f"{name}_{mode}_compose", filter_command(*kernel), f"{SPLIT} 0")
             script.capture(f"{name}_{mode}_split", f"{SPLIT} 1")
             script.capture(f"{name}_{mode}_tier1", f"{TIER} 1")
             script.add(f"{TIER} 0")
-        script.add("reset r_shadowMapPointFilterMode")
-        script.capture(f"{name}_unlayered", "r_shadowMapPointLayered 0", f"{SPLIT} 1")
+        script.add(FILTER_RESET)
+        script.capture(f"{name}_classic", "r_pbrMaterials 0", f"{SPLIT} 1")
+        script.capture(f"{name}_unlayered", "r_pbrMaterials 1", "r_shadowMapPointLayered 0", f"{SPLIT} 1")
         script.capture(f"{name}_adaptive", "r_shadowMapPointLayered 1", "r_shadowMapAdaptiveResolution 1", settle=30)
         script.capture(f"{name}_adaptive_compose", f"{SPLIT} 0")
         script.add("r_shadowMapAdaptiveResolution 0", "wait 20")
@@ -292,12 +319,15 @@ def case_split(binary: Path, api: str, out: Path) -> dict:
         row = last(f"{pose}_copies")
         if not row or row["splitPasses"] or not row["staticCopies"]:
             problems.append(f"{pose}: expected the composed path to copy the static cube: {row or 'no report'}")
-    for mode, _ in FILTERS:
+    for mode, *_ in FILTERS:
         base = image(save, f"closed_{mode}_compose")
         judge_pair(problems, metrics, f"{mode}: split/compose", image(save, f"closed_{mode}_split"), base, 0.02, 0.0005)
         judge_pair(problems, metrics, f"{mode}: tier1/compose", image(save, f"closed_{mode}_tier1"), base, 0.12, 0.01)
         if last(f"closed_{mode}_split").get("splitPasses", 0) < 1:
             problems.append(f"{mode}: the split was not used")
+    # the crate stands in the lamp's light, so its material shows in the image
+    if difference(image(save, "closed_classic"), image(save, "closed_split"))["changed"] < 0.001:
+        problems.append("no native PBR receiver was drawn")
     if digest(save, "closed_unlayered") != digest(save, "closed_split"):
         problems.append(f"layered and per-face movers differ: "
                         f"{difference(image(save, 'closed_unlayered'), image(save, 'closed_split'))}")
@@ -474,9 +504,9 @@ def case_baseline(binary: Path, api: str, out: Path, baseline: Path) -> dict:
                crate("base_live0", "-1040 1530 33") + f" shader {LIVE}",
                crate("base_live1", "-1050 1490 90") + f" noselfshadows 1 shader {LIVE}",
                "wait 90", "g_stopTime 1", "waitMsec 700")
-    for mode, command in FILTERS:
-        script.capture(f"point_{mode}", command)
-    script.add("reset r_shadowMapPointFilterMode")
+    for mode, *kernel in FILTERS:
+        script.capture(f"point_{mode}", filter_command(*kernel))
+    script.add(FILTER_RESET)
     script.capture("point_unshadowed", "r_shadows 0")
     script.add("r_shadows 1", "r_singleLight -1", "wait 20")
     script.capture("whole_view", settle=30)
@@ -563,7 +593,10 @@ def case_timing(binary: Path, api: str, out: Path) -> dict:
             script.add("g_stopTime 1", "waitMsec 700")
             phases = (("compose", f"{SPLIT} 0", f"{TIER} 0"), ("split", f"{SPLIT} 1", f"{TIER} 0"),
                       ("tier1", f"{SPLIT} 1", f"{TIER} 1"), ("tier2", f"{SPLIT} 1", f"{TIER} 2"),
-                      ("compose_again", f"{SPLIT} 0", f"{TIER} 0"))
+                      ("compose_again", f"{SPLIT} 0", f"{TIER} 0"),
+                      # the default filter; the rest of the phases use five taps
+                      ("compose_grid", f"{SPLIT} 0", filter_command(0, 9)), ("split_grid", f"{SPLIT} 1"),
+                      ("tier1_grid", f"{TIER} 1"), ("compose_grid_again", f"{SPLIT} 0", f"{TIER} 0"))
         else:
             phases = (("six", "r_shadowMapPointFaceCache 0"), ("dirty", "r_shadowMapPointFaceCache 1"),
                       ("six_again", "r_shadowMapPointFaceCache 0"))
@@ -585,7 +618,7 @@ def case_timing(binary: Path, api: str, out: Path) -> dict:
                            *(f"remove turn{index}" for index in range(8)), "waitMsec 200", "wait 5",
                            f"echo PSPLIT_END_{phase}{turn}")
         if live:
-            script.capture("view_split", f"{SPLIT} 1")
+            script.capture("view_split", FILTER_RESET, f"{SPLIT} 1")
             script.capture("view_compose", f"{SPLIT} 0")
         save = out / f"{api}-timing-{name}"
         code, text = run_client(binary, api, save, script.finish(), validation=0, size=(1280, 720),

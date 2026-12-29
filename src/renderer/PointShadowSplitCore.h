@@ -102,6 +102,30 @@ static inline pointShadowSplitReceiver_t PointShadowSplit_Receiver(
 	return receiver;
 }
 
+// The kernels of glprogs/shadow_point_interaction.fs, by the number it knows
+// each by as OPENQ4_POINT_SHADOW_KERNEL. Tap kernels are named by their count.
+static const int POINT_SHADOW_KERNEL_SINGLE = 1;
+static const int POINT_SHADOW_KERNEL_GRID = 2;
+static const int POINT_SHADOW_KERNEL_VOGEL = 100;
+
+// The one kernel that program runs for these filter settings, chosen as its
+// uniforms choose it.
+static inline int PointShadowSplit_FilterKernel( int filterMode, int filterTaps, float filterRadius ) {
+	if ( !( filterRadius > 0.0f ) || filterTaps <= 1 ) {
+		return POINT_SHADOW_KERNEL_SINGLE;
+	}
+	if ( filterMode >= 2 ) {
+		return POINT_SHADOW_KERNEL_VOGEL;
+	}
+	if ( filterTaps <= 5 ) {
+		return 5;
+	}
+	if ( filterTaps > 9 ) {
+		return 13;
+	}
+	return filterMode <= 0 && filterRadius > 0.99f && filterRadius < 1.01f ? POINT_SHADOW_KERNEL_GRID : 9;
+}
+
 // Radians a receiver's filter can reach from its own direction: the radius,
 // two texels of the grid kernel past it and the bilinear footprint. One texel
 // spans at most texelScale radians, at the centre of a face.
