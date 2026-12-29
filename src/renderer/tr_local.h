@@ -2038,8 +2038,8 @@ extern idCVar r_skipAmbient;			// bypasses all non-interaction drawing
 extern idCVar r_skipNewAmbient;			// bypasses all vertex/fragment program ambients
 extern idCVar r_forceAmbient;			// level of the ambient light added over the whole map
 const idMaterial *R_ForcedAmbientLightMaterial( void );	// that light's generated shader (RenderWorld.cpp)
-// Opt-in auto-synthesized emissive-surface and in-world GUI fill lights (REN-25).
 extern idCVar r_lightProfiles;
+// Opt-in auto-synthesized emissive-surface and in-world GUI fill lights (REN-25).
 extern idCVar r_emissiveFillLights;
 extern idCVar r_emissiveFillMaxLights;
 extern idCVar r_emissiveFillRadius;

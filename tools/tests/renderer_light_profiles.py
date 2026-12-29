@@ -170,8 +170,8 @@ class Mode:
     # The walls' specular image. With another one than _black they leave the
     # plain diffuse class, which the modern OpenGL path draws by itself.
     specular: str = "_black"
-    # Whether two pictures of one still room are the same bytes.
-    repeats: bool = True
+    # How many levels a pixel may change by when its light's image is made again.
+    remade: int = 0
 
 
 NAMES = tuple(ROOM)
@@ -193,16 +193,18 @@ MODES = {
     "gl-stencil": Mode({**GL, **STENCIL}),
     "gl-mapped": Mode({**GL, **MAPPED}),
     # The modern visible path draws a mirror surface black, with any light, so
-    # that room says nothing about profiles here.
+    # that room says nothing about profiles here. An image made again gets
+    # another cell of the light image atlas, where filtering rounds otherwise.
     "gl-modern": Mode({**GL, **MODERN, "r_shadows": "0"}, tokens=(r"Modern visible frame:.*exec=1",),
-                      rooms=tuple(name for name in ROOM if name != "mirror")),
+                      rooms=tuple(name for name in ROOM if name != "mirror"), remade=1),
     # The other two ways it draws a classic surface: a single pass over the
     # lights that are looked up by their planes, and the accumulator.
     "gl-modern-pass": Mode({**GL, **MODERN, "r_shadows": "0"}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black", room_tokens={
         name: r" singlePass=1/2\(none\)" if name == "mixed" else
         ACCUMULATED if name.startswith(("point", "absolute")) else r" singlePass=1/1\(none\)" for name in CLASSIC_ROOMS}),
-    "gl-modern-stencil": Mode({**GL, **MODERN, **STENCIL}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black",
-                              room_tokens={name: STENCILLED for name in CLASSIC_ROOMS}),
+    # Nothing casts a shadow in the light of spot-tilted, so the single pass draws that.
+    "gl-modern-stencil": Mode({**GL, **MODERN, **STENCIL}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black", room_tokens={
+        name: r" singlePass=1/1\(none\)" if name == "spot-tilted" else STENCILLED for name in CLASSIC_ROOMS}),
     "gl-modern-mapped": Mode({**GL, **MODERN, **MAPPED}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black",
                              room_tokens={name: SHADOW_MAPPED for name in CLASSIC_ROOMS if name.startswith(("point", "absolute"))}),
     "gl-shared": Mode({**GL, **STENCIL, "r_rendererSharedWorldInteraction": "1"}, rooms=CLASSIC_ROOMS, room_tokens=shared("GL")),
@@ -912,6 +914,7 @@ def run_reuse(args, name: str) -> dict:
     problems = ([f"exit {code}"] if code else []) + diagnostics(text) + backend_problems(text, mode.cvars["r_renderApi"] == "vulkan")
     problems += [f"not in the log: {token}" for token in mode.tokens if not re.search(token, text)]
     result = {"mode": f"{name}-reuse", "seconds": round(seconds, 1), "rooms": {}, "problems": problems}
+    first = {}
     for step, i in shots:
         try:
             rgb = picture(save / f"baseoq4/screenshots/{step}-{i}.tga")
@@ -920,8 +923,13 @@ def run_reuse(args, name: str) -> dict:
             continue
         row = {"sha256": hashlib.sha256(rgb).hexdigest(), **check_prediction(CROWD_ROOMS[i], rgb, mode.cvars.get("r_shadows") == "1")}
         problems += [f"{step}: {problem}" for problem in prediction_problems(CROWD_ROOMS[i], row, mode)]
-        if step == "again" and row["sha256"] != result["rooms"].get(f"first-{i}", {}).get("sha256") and mode.repeats:
-            problems.append(f"crowd-{i} differs after its image was made again")
+        if step == "first":
+            first[i] = rgb
+        elif step == "again":
+            changed = [abs(a - b) for a, b in zip(first.get(i, b"\0" * len(rgb)), rgb) if a != b]
+            row["changed"] = {"samples": len(changed), "largest": max(changed, default=0)}
+            if row["changed"]["largest"] > mode.remade or len(changed) > len(rgb) // 10000:
+                problems.append(f"crowd-{i} differs after its image was made again: {row['changed']}")
         result["rooms"][f"{step}-{i}"] = row
     totals = re.search(r"(\d+) of (\d+) images in use, (\d+) baked, (\d+) reused, (\d+) requests refused, (\d+) of (\d+) candela values held", text)
     if totals is None:
