@@ -11789,8 +11789,10 @@ static void RB_RestoreAfterSSAOWorldDepthCapture( void ) {
 	backEnd.glState.forceGlState = true;
 }
 
+// A surface shaded from an automatic material keeps the classic composite: it
+// stands in for a stock surface, and stock surfaces lose direct light too.
 static bool RB_SSAONativePBRSurface( const drawSurf_t *surf ) {
-	return surf->material->HasPBR() && RB_GLPBR_SurfaceOwned( surf );
+	return surf->material->HasAuthoredPBR() && RB_GLPBR_SurfaceOwned( surf );
 }
 
 static bool RB_SSAOClassicWorldDepthSurfFilter( const drawSurf_t *surf ) {

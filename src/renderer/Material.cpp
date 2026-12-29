@@ -30,6 +30,7 @@ If you have questions concerning this license or the applicable additional terms
 
 
 #include "tr_local.h"
+#include "AutoPBR.h"
 #include "MaterialLightingHelpers.h"
 #include "RasterSmokeCore.h"
 #include "RendererResourceSettings.h"
@@ -307,6 +308,9 @@ void idMaterial::CommonInit() {
 	hasCustomGLSLLightingStage = false;
 	readsHighQualityHint = false;
 	parsedIgnoringHighQuality = false;
+	autoPBRDecline = static_cast<unsigned char>( openq4::autopbr::DECLINE_UNLIT );
+	autoPBRStageProperties = 0;
+	autoPBRSignature = 0;
 	stages = NULL;
 	editorImage = NULL;
 	lightFalloffImage = NULL;
@@ -391,6 +395,9 @@ static void R_ForgetParsedMaterial( idMaterial *material ) {
 	const std::lock_guard<std::mutex> lock( registry.mutex );
 	registry.materials.erase( material );
 }
+
+// R_ReparseMaterials is parsing materials again itself.
+static bool materialsReparsing = false;
 
 /*
 =============
@@ -4568,6 +4575,166 @@ void idMaterial::SetGui( const char *_gui ) const {
 
 /*
 =========================
+idMaterial::ResolveAutoPBR
+
+Fills in the PBR block of a plain lit material that has none of its own, when
+a rule or a sidecar map says so (AutoPBR.h). The classic stages stay as they
+are and remain the fallback; what the shape of the material rules out is
+recorded either way, so turning the feature on finds its materials without
+parsing every declaration again.
+=========================
+*/
+void idMaterial::ResolveAutoPBR( void ) {
+	namespace autopbr = openq4::autopbr;
+	const auto constantTrue = [this]( int reg ) {
+		return reg >= 0 && reg < numRegisters && !pd->registerIsTemporary[reg] && pd->shaderRegisters[reg] != 0.0f;
+	};
+
+	autopbr::Traits traits;
+	const shaderStage_t *bump = NULL;
+	const shaderStage_t *diffuse = NULL;
+	for ( int i = 0; i < numStages; i++ ) {
+		const shaderStage_t &stage = pd->parseStages[i];
+		const bool lit = stage.lighting != SL_AMBIENT;
+		traits.customProgram |= stage.newStage != NULL;
+		traits.dynamicImage |= stage.texture.cinematic != NULL || stage.texture.dynamic != DI_STATIC;
+		traits.generatedTexCoords |= stage.texture.texgen != TG_EXPLICIT;
+		traits.needsSceneCapture |= R_IsSceneCaptureImage( stage.texture.image );
+		if ( stage.hasAlphaTest || stage.ignoreAlphaTest ) {
+			if ( stage.lighting == SL_DIFFUSE && stage.hasAlphaTest && !stage.ignoreAlphaTest ) {
+				traits.diffuseAlphaTest = true;
+			} else {
+				traits.otherAlphaTest = true;
+			}
+		}
+		if ( !lit ) {
+			const int blendBits = stage.drawStateBits & ( GLS_SRCBLEND_BITS | GLS_DSTBLEND_BITS );
+			if ( blendBits == ( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO ) ) {
+				traits.fullbright = true;
+			} else {
+				traits.glowStages++;
+			}
+			continue;
+		}
+		traits.vertexColor |= stage.vertexColor != SVC_IGNORE;
+		traits.textureMatrix |= stage.texture.hasMatrix;
+		traits.polygonOffset |= stage.privatePolygonOffset != 0.0f;
+		traits.conditional |= !constantTrue( stage.conditionRegister );
+		traits.missingImage |= stage.texture.image == NULL || stage.texture.image == globalImages->defaultImage;
+		if ( stage.lighting == SL_BUMP ) {
+			traits.bumpStages++;
+			bump = &stage;
+		} else if ( stage.lighting == SL_DIFFUSE ) {
+			traits.diffuseStages++;
+			diffuse = &stage;
+			// _white and _black stand in for a map the author left out
+			traits.missingImage |= stage.texture.image != NULL && stage.texture.image->GetName()[0] == '_';
+		} else {
+			traits.specularStages++;
+		}
+	}
+	traits.authoredPBR = pbrInfo.enabled;
+	traits.defaulted = TestMaterialFlag( MF_DEFAULTED );
+	traits.gui = HasGui();
+	traits.translucent = coverage != MC_OPAQUE && coverage != MC_PERFORATED;
+	traits.perforated = coverage == MC_PERFORATED;
+	traits.specialSort = sort != SS_OPAQUE;
+	traits.sky = TestMaterialFlag( MF_SKY ) || portalSky;
+	traits.polygonOffset |= TestMaterialFlag( MF_POLYGONOFFSET );
+	traits.deform = deform != DFRM_NONE;
+	traits.needsSceneCapture |= TestMaterialFlag( MF_NEED_CURRENT_RENDER );
+	traits.twoSided = cullType == CT_TWO_SIDED || shouldCreateBackSides;
+
+	autopbr::Decline eligible = autopbr::Eligible( traits );
+	// one more stage and a handful of constants must still fit
+	if ( eligible == autopbr::DECLINE_NONE
+			&& ( numStages >= MAX_SHADER_STAGES || numRegisters + 16 > MAX_EXPRESSION_REGISTERS ) ) {
+		eligible = autopbr::DECLINE_LIMITS;
+	}
+	autoPBRDecline = static_cast<unsigned char>( eligible );
+	autoPBRStageProperties = static_cast<unsigned char>( autopbr::StageProperties( traits ) );
+	if ( !R_AutoPBR_Active() ) {
+		return;
+	}
+	const char *diffuseName = diffuse != NULL && diffuse->texture.image != NULL ? diffuse->texture.image->GetName() : "";
+	// A level load purges every declaration to its default definition, so the
+	// first use of a material during play is not a reload.
+	if ( !globalImages->insideLevelLoad && !materialsReparsing && parsedOwnText && GetState() == DS_PARSED ) {
+		R_AutoPBR_LiveReload( diffuseName );
+	}
+	if ( eligible != autopbr::DECLINE_NONE ) {
+		return;
+	}
+	autoPBRResult_t result;
+	R_AutoPBR_Decide( *this, eligible, autoPBRStageProperties, diffuseName, result );
+	if ( result.sidecarNamesTooLong ) {
+		common->Warning( "material '%s': the maps beside %s are ignored, their names do not fit one image name", GetName(), diffuseName );
+	}
+	if ( !result.decision.enabled ) {
+		return;
+	}
+
+	const auto sampledLike = []( idImage *image, const idImage *reference ) {
+		pbrMaterialTexture_t texture;
+		memset( &texture, 0, sizeof( texture ) );
+		texture.image = image;
+		texture.present = image != NULL;
+		texture.filter = static_cast<int>( reference->GetFilter() );
+		texture.repeat = static_cast<int>( reference->GetRepeat() );
+		texture.allowPicmip = true;
+		return texture;
+	};
+	idImage *albedo = diffuse->texture.image;
+	idImage *normal = bump->texture.image;
+	idImage *orm = NULL;
+	if ( result.ormProgram[0] != '\0' ) {
+		orm = R_LoadMaterialImage( result.ormProgram, albedo->GetFilter(), albedo->GetRepeat(), TD_MATERIAL_DATA );
+	}
+
+	if ( traits.specularStages == 0 ) {
+		// Every per-light owner recognizes a material by its bump, diffuse and
+		// specular sequence. A black map adds nothing to the classic image.
+		static const char blackSpecular[] = "blend specularmap\nmap _black\n}\n";
+		idLexer generated;
+		generated.LoadMemory( blackSpecular, static_cast<int>( sizeof( blackSpecular ) - 1 ), "autoPBRSpecular" );
+		generated.SetFlags( LEXFL_NOFATALERRORS | LEXFL_NOSTRINGCONCAT | LEXFL_NOSTRINGESCAPECHARS | LEXFL_ALLOWPATHNAMES );
+		ParseStage( generated, TR_REPEAT );
+		generated.FreeSource();
+		pd->parseStages[numStages - 1].drawStateBits |= GLS_DEPTHFUNC_EQUAL | GLS_DEPTHMASK;
+	}
+
+	pbrInfo.enabled = true;
+	pbrInfo.workflow = PBR_WORKFLOW_METALLIC_ROUGHNESS;
+	pbrInfo.albedo = sampledLike( albedo, albedo );
+	if ( normal != globalImages->flatNormalMap ) {
+		pbrInfo.normal = sampledLike( normal, normal );
+		pbrInfo.normalFormat = PBR_NORMAL_QUAKE4_AGB;
+	}
+	pbrInfo.orm = sampledLike( orm, albedo );
+	pbrInfo.hasAuthoredClassicFallback = true;
+	pbrInfo.roughnessRegister = GetExpressionConstant( result.decision.values.roughness );
+	pbrInfo.metallicRegister = GetExpressionConstant( result.decision.values.metalness );
+	pbrInfo.aoRegister = pbrInfo.normalScaleRegister = GetExpressionConstant( 1.0f );
+	for ( int i = 0; i < 3; i++ ) {
+		pbrInfo.emissiveColorRegisters[i] = GetExpressionConstant( 0.0f );
+	}
+	pbrInfo.autoClassified = true;
+	pbrInfo.autoMicroShadow = result.decision.microShadow && orm != NULL;
+	pbrInfo.autoReflection = result.decision.values.reflection;
+	autoPBRSignature = result.signature;
+}
+
+const char *idMaterial::AutoPBRDiffuseName( void ) const {
+	for ( int i = 0; i < numStages; i++ ) {
+		if ( stages[i].lighting == SL_DIFFUSE && stages[i].texture.image != NULL ) {
+			return stages[i].texture.image->GetName();
+		}
+	}
+	return "";
+}
+
+/*
+=========================
 idMaterial::Parse
 
 Parses the current material definition and finds all necessary images.
@@ -4853,6 +5020,8 @@ bool idMaterial::Parse( const char *text, const int textLength ) {
 	}
 */
 
+	ResolveAutoPBR();
+
 	if (numStages) {
 		stages = (shaderStage_t *)R_StaticAlloc( numStages * sizeof( stages[0] ) );
 		memcpy( stages, pd->parseStages, numStages * sizeof( stages[0] ) );
@@ -4908,6 +5077,7 @@ bool idMaterial::Parse( const char *text, const int textLength ) {
 	// materials whose images depended on the answer, and only when it differs
 	readsHighQualityHint = pd->readsHighQualityHint;
 	parsedIgnoringHighQuality = qualityInputs.ignoreHighQuality;
+	parsedOwnText = GetState() == DS_PARSED;
 	{
 		parsedMaterials_t &registry = R_ParsedMaterials();
 		const std::lock_guard<std::mutex> lock( registry.mutex );
@@ -6830,59 +7000,17 @@ bool idMaterial::ReparseForQualityInputs() {
 
 /*
 ===================
-R_CheckMaterialQualityInputs
+R_ReparseMaterials
 
-image_ignoreHighQuality is read while a material is parsed. It decides whether
-a stage that asks for "highquality" or "uncompressed" gets the uncompressed
-image identity, or the ordinary one that the texture reduction settings shrink.
-A level load re-parses only the materials that level owns, so menu and HUD
-materials, the main users of the hint, kept the old answer until the game was
-started again.
-
-Re-parse the materials that read the hint under the other answer. This runs at
-the start of a frame, after the previous frame's back end has finished and
-before any draw surface of the new frame exists, so nothing references the
-stages being rebuilt. Material pointers do not change.
+Parses `stale` again in place and gives the images that come and go the right
+lifetime. For the start of a frame, after the previous frame's back end has
+finished and before any draw surface of the new frame exists, so nothing
+references the stages being rebuilt. Material pointers do not change.
 ===================
 */
-void R_CheckMaterialQualityInputs( void ) {
-	if ( !image_ignoreHighQuality.IsModified() ) {
-		return;
-	}
-	// A level load is re-parsing its materials and has deferred every image
-	// load, and a checked image-policy attempt owns content mutation. The
-	// change stays pending until either is over.
-	if ( globalImages->insideLevelLoad || R_ImagePolicyActive() ) {
-		return;
-	}
-	image_ignoreHighQuality.ClearModified();
-
-	const bool ignoring = image_ignoreHighQuality.GetBool();
-	std::vector<idMaterial *> parsed;
-	{
-		parsedMaterials_t &registry = R_ParsedMaterials();
-		const std::lock_guard<std::mutex> lock( registry.mutex );
-		parsed.assign( registry.materials.begin(), registry.materials.end() );
-	}
-	idList<idMaterial *> stale;
-	int readers = 0;
-	for ( idMaterial *material : parsed ) {
-		if ( material->GetState() != DS_PARSED || !material->ReadsHighQualityHint() ) {
-			continue;
-		}
-		readers++;
-		if ( material->ParsedIgnoringHighQuality() != ignoring ) {
-			stale.Append( material );
-		}
-	}
-	if ( stale.Num() == 0 ) {
-		common->DPrintf( "High-quality texture hints %s: none of %d parsed materials (%d read the hint) needs another parse\n",
-			ignoring ? "ignored" : "honoured", static_cast<int>( parsed.size() ), readers );
-		return;
-	}
-
-	R_RenderThread_Sync( "material quality" );
-	const int startMsec = Sys_Milliseconds();
+static int R_ReparseMaterials( const std::vector<idMaterial *> &parsed, const idList<idMaterial *> &stale,
+		const char *reason, int &released ) {
+	R_RenderThread_Sync( reason );
 
 	// An image first loaded outside a level load is never purged by one. The
 	// images this pass loads stand in for images that already had a lifetime,
@@ -6900,6 +7028,7 @@ void R_CheckMaterialQualityInputs( void ) {
 	std::unordered_set<idImage *> dropped;
 	idList<idImage *> oldImages, newImages;
 	int reparsed = 0;
+	materialsReparsing = true;
 	for ( int i = 0; i < stale.Num(); i++ ) {
 		oldImages.SetNum( 0, false );
 		newImages.SetNum( 0, false );
@@ -6922,7 +7051,21 @@ void R_CheckMaterialQualityInputs( void ) {
 				outside = outside || wasOutside( was );
 			}
 		}
+		// A slot that was empty, or a parse with other stages, has no image to
+		// take after: an image it brings in lives as long as the material's own.
+		bool materialOutside = true;
+		for ( int k = 0; k < oldImages.Num(); k++ ) {
+			materialOutside = materialOutside
+				&& ( oldImages[k] == NULL || !oldImages[k]->IsFileBacked() || wasOutside( oldImages[k] ) );
+		}
+		for ( int k = 0; k < newImages.Num(); k++ ) {
+			if ( newImages[k] != NULL && ( !aligned || oldImages[k] == NULL ) ) {
+				bool &outside = replacements[newImages[k]];
+				outside = outside || ( outsideBefore.find( newImages[k] ) == outsideBefore.end() && materialOutside );
+			}
+		}
 	}
+	materialsReparsing = false;
 	for ( const auto &replacement : replacements ) {
 		replacement.first->SetLevelLoadLifetime( replacement.second || wasOutside( replacement.first ) );
 	}
@@ -6938,14 +7081,92 @@ void R_CheckMaterialQualityInputs( void ) {
 			held.insert( images[k] );
 		}
 	}
-	int released = 0;
+	released = 0;
 	for ( idImage *image : dropped ) {
 		if ( held.find( image ) == held.end() && image->IsLoaded() && image->IsFileBacked() ) {
 			image->PurgeImage();
 			released++;
 		}
 	}
+	return reparsed;
+}
 
+static void R_CopyParsedMaterials( std::vector<idMaterial *> &parsed ) {
+	parsedMaterials_t &registry = R_ParsedMaterials();
+	const std::lock_guard<std::mutex> lock( registry.mutex );
+	parsed.assign( registry.materials.begin(), registry.materials.end() );
+}
+
+/*
+===================
+R_CheckMaterialQualityInputs
+
+image_ignoreHighQuality is read while a material is parsed. It decides whether
+a stage that asks for "highquality" or "uncompressed" gets the uncompressed
+image identity, or the ordinary one that the texture reduction settings shrink.
+A level load re-parses only the materials that level owns, so menu and HUD
+materials, the main users of the hint, kept the old answer until the game was
+started again. Re-parse the materials that read the hint under the other answer.
+===================
+*/
+void R_CheckMaterialQualityInputs( void ) {
+	if ( !image_ignoreHighQuality.IsModified() ) {
+		return;
+	}
+	// A level load is re-parsing its materials and has deferred every image
+	// load, and a checked image-policy attempt owns content mutation. The
+	// change stays pending until either is over.
+	if ( globalImages->insideLevelLoad || R_ImagePolicyActive() ) {
+		return;
+	}
+	image_ignoreHighQuality.ClearModified();
+
+	const bool ignoring = image_ignoreHighQuality.GetBool();
+	std::vector<idMaterial *> parsed;
+	R_CopyParsedMaterials( parsed );
+	idList<idMaterial *> stale;
+	int readers = 0;
+	for ( idMaterial *material : parsed ) {
+		if ( material->GetState() != DS_PARSED || !material->ReadsHighQualityHint() ) {
+			continue;
+		}
+		readers++;
+		if ( material->ParsedIgnoringHighQuality() != ignoring ) {
+			stale.Append( material );
+		}
+	}
+	if ( stale.Num() == 0 ) {
+		common->DPrintf( "High-quality texture hints %s: none of %d parsed materials (%d read the hint) needs another parse\n",
+			ignoring ? "ignored" : "honoured", static_cast<int>( parsed.size() ), readers );
+		return;
+	}
+
+	const int startMsec = Sys_Milliseconds();
+	int released = 0;
+	const int reparsed = R_ReparseMaterials( parsed, stale, "material quality", released );
 	common->Printf( "High-quality texture hints %s: re-parsed %d of %d materials, released %d images (%d msec)\n",
 		ignoring ? "ignored" : "honoured", reparsed, stale.Num(), released, Sys_Milliseconds() - startMsec );
+}
+
+int R_ReparseMaterialsWhere( bool ( *isStale )( const idMaterial &material ), const char *reason ) {
+	std::vector<idMaterial *> parsed;
+	R_CopyParsedMaterials( parsed );
+	idList<idMaterial *> stale;
+	for ( idMaterial *material : parsed ) {
+		if ( material->GetState() == DS_PARSED && isStale( *material ) ) {
+			stale.Append( material );
+		}
+	}
+	int released = 0;
+	return stale.Num() > 0 ? R_ReparseMaterials( parsed, stale, reason, released ) : 0;
+}
+
+void R_ForEachParsedMaterial( void ( *visit )( const idMaterial &material, void *context ), void *context ) {
+	std::vector<idMaterial *> parsed;
+	R_CopyParsedMaterials( parsed );
+	for ( const idMaterial *material : parsed ) {
+		if ( material->GetState() == DS_PARSED ) {
+			visit( *material, context );
+		}
+	}
 }

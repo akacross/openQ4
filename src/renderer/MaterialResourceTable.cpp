@@ -2804,7 +2804,7 @@ int R_MaterialResourceTable_ClassicOverlayStageCount( const idMaterial *material
 	const char *unused = NULL;
 	const char *&why = refusal != NULL ? *refusal : unused;
 	why = NULL;
-	if ( material == NULL || material->HasPBR() ) { why = "material"; return -1; }
+	if ( material == NULL || material->HasAuthoredPBR() ) { why = "material"; return -1; }
 	if ( material->TestMaterialFlag( MF_NEED_CURRENT_RENDER ) ) { why = "current-render"; return -1; }
 	if ( material->Coverage() != MC_OPAQUE && material->Coverage() != MC_PERFORATED ) { why = "coverage"; return -1; }
 	const bool perforated = material->Coverage() == MC_PERFORATED;
@@ -2893,7 +2893,7 @@ bool R_MaterialResourceTable_ClassicOverlayFrameReady( const idMaterial *materia
 }
 
 bool R_MaterialResourceTable_ClassicUnlitAmbientMaterial( const idMaterial *material ) {
-	if ( material == NULL || material->HasPBR() || !material->IsDrawn() ) { return false; }
+	if ( material == NULL || material->HasAuthoredPBR() || !material->IsDrawn() ) { return false; }
 	if ( material->GetNumStages() <= 0 || !material->HasAmbient() ) { return false; }
 	if ( material->GetSort() >= SS_POST_PROCESS || material->GetSort() == SS_SUBVIEW || material->HasSubview() ) { return false; }
 	if ( material->TestMaterialFlag( MF_NEED_CURRENT_RENDER ) || material->IsPortalSky() ) { return false; }
@@ -2958,7 +2958,7 @@ bool R_MaterialResourceTable_ClassicUnlitAmbientModulatesDest( const idMaterial 
 }
 
 bool R_MaterialResourceTable_ClassicTranslucentLitMaterial( const idMaterial *material ) {
-	if ( material == NULL || material->HasPBR() || !material->IsDrawn() ) { return false; }
+	if ( material == NULL || material->HasAuthoredPBR() || !material->IsDrawn() ) { return false; }
 	if ( material->Coverage() != MC_TRANSLUCENT ) { return false; }
 	if ( material->GetSort() >= SS_POST_PROCESS || material->GetSort() == SS_SUBVIEW || material->HasSubview() ) { return false; }
 	if ( material->TestMaterialFlag( MF_NEED_CURRENT_RENDER ) || material->IsPortalSky() ) { return false; }
@@ -2980,7 +2980,7 @@ bool R_MaterialResourceTable_ClassicCorridorOnly( const materialResourceTableRec
 }
 
 bool R_MaterialResourceTable_ClassicFixedMaterialEligible( const idMaterial *material ) {
-	if ( material == NULL || material->HasPBR()
+	if ( material == NULL || material->HasAuthoredPBR()
 			|| ( material->Coverage() != MC_OPAQUE && material->Coverage() != MC_PERFORATED ) ) { return false; }
 	const bool perforated = material->Coverage() == MC_PERFORATED;
 	int counts[3] = {};
@@ -3001,7 +3001,7 @@ bool R_MaterialResourceTable_ClassicFixedMaterialEligible( const idMaterial *mat
 }
 
 bool R_MaterialResourceTable_ClassicDiffuseMaterialEligible( const idMaterial *material ) {
-	if ( material == NULL || material->HasPBR() || globalImages == NULL
+	if ( material == NULL || material->HasAuthoredPBR() || globalImages == NULL
 			|| ( material->Coverage() != MC_OPAQUE && material->Coverage() != MC_PERFORATED ) ) { return false; }
 	const bool perforated = material->Coverage() == MC_PERFORATED;
 	int diffuseStages = 0;

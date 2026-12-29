@@ -337,7 +337,7 @@ void				VK_Interactions_SetDrawInteraction( const shaderStage_t *surfaceStage,
 
 // Complete native baked-lighting admission, before HDR framebuffer ownership.
 bool VK_LightGrid_PrepareModern( const viewDef_t *view, const drawSurf_t *surf,
-    idImage *images[3], float params[7][4] );
+    idImage *images[3], float params[10][4] );
 void VK_PBR_PrepareBakedView( const viewDef_t *view );
 bool VK_PBR_BakedViewReady( const viewDef_t *view );
 bool VK_PBR_RetargetBakedView( const viewDef_t *view );

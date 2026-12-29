@@ -3492,7 +3492,7 @@ VkDescriptorSet VK_Exec_BakedDescriptor( idImage * const images[3], VkDescriptor
 	allocate.descriptorSetCount = 1;
 	allocate.pSetLayouts = &vkBakedLayout;
 	if ( vkAllocateDescriptorSets( vkCtx.device, &allocate, &item.set ) != VK_SUCCESS ) { return VK_NULL_HANDLE; }
-	VkDescriptorBufferInfo buffer = { vkExec.uniformRings[slot].buffer, 0, sizeof( float ) * 28 };
+	VkDescriptorBufferInfo buffer = { vkExec.uniformRings[slot].buffer, 0, sizeof( float ) * 40 };
 	VkWriteDescriptorSet writes[4] = {};
 	for ( int i = 0; i < 4; ++i ) {
 		writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;

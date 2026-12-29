@@ -3412,7 +3412,8 @@ static bool R_ClassicInteractionDomain_PrepareView(
 	// only PBR-authored materials, and ValidateSurfaceMaterial rejects every
 	// PBR receiver, so a view without one stays eligible.
 	if ( r_enhancedMaterials.GetBool()
-			|| r_pbrInferFromLegacyMaterials.GetBool() ) {
+			|| r_pbrInferFromLegacyMaterials.GetBool()
+			|| r_pbrSidecarMaps.GetBool() ) {
 		SetError( error, CLASSIC_INTERACTION_FAILURE_ENHANCED_MATERIAL );
 		return FailView( view, arenaCheckpoint, error );
 	}

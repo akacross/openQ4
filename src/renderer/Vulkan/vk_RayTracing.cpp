@@ -1819,7 +1819,7 @@ uint8_t VK_RT_ClassifyMaterial( const idMaterial *material ) {
 	bool hasMirrorStage = false;
 	bool hasNonMirrorSubview = false;
 	bool hasLiveScreenStage = false;
-	bool hasDiffuseLit = material->HasPBR();
+	bool hasDiffuseLit = material->HasAuthoredPBR();
 	bool hasAlphaTestStage = false;
 	const int numStages = material->GetNumStages();
 	for ( int s = 0; s < numStages; ++s ) {
@@ -1976,7 +1976,7 @@ static void VK_RT_TranslateMaterial( const idMaterial *material, const float *re
 		return img != NULL && ( img->GetOpts().format == FMT_SRGBA8 || img->GetUsage() == TD_PBR_COLOR );
 	};
 	idImage *finalDiffImg = NULL;
-	const bool isPBR = vkRTSnap.pbrMaterials && material->HasPBR()
+	const bool isPBR = vkRTSnap.pbrMaterials && material->HasAuthoredPBR()
 		&& material->GetPBRInfo().workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS;
 	if ( isPBR ) {
 		const pbrMaterialInfo_t &pbr = material->GetPBRInfo();

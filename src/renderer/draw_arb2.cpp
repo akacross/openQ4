@@ -2264,6 +2264,8 @@ static bool		g_pointShadowMapPBRAttemptCompare = false;
 // REN-11: whether the variant was built with parallax occlusion.
 static bool		g_shadowMapPBRAttemptParallax = false;
 static bool		g_pointShadowMapPBRAttemptParallax = false;
+static bool		g_shadowMapPBRAttemptAutomatic = false;
+static bool		g_pointShadowMapPBRAttemptAutomatic = false;
 // Set while a PBR variant runs its receiver pass over the owned surfaces.
 static const glPBRReceiverUniforms_t *g_activeReceiverPBRUniforms = NULL;
 static void RB_ShadowMapFreePBRPrograms( void );
@@ -9674,7 +9676,7 @@ static void RB_ShadowMapRestoreReceiverTarget( void ) {
 }
 
 static bool RB_ShadowMapSurfaceSkippedForModernCorridor( const drawSurf_t *surf ) {
-	return g_shadowMapSkipPBRReceivers && surf != NULL && surf->material != NULL && surf->material->HasPBR();
+	return g_shadowMapSkipPBRReceivers && surf != NULL && surf->material != NULL && surf->material->HasAuthoredPBR();
 }
 
 // Returns the viewport and scissor to the view after a shadow target was
@@ -13273,7 +13275,10 @@ static bool RB_ShadowMapLoadPBRVariant( bool point ) {
 	bool &attemptCompare = point ? g_pointShadowMapPBRAttemptCompare : g_shadowMapPBRAttemptCompare;
 	bool &attemptParallax = point ? g_pointShadowMapPBRAttemptParallax : g_shadowMapPBRAttemptParallax;
 	const bool parallax = RB_GLPBR_ParallaxCompiled();
-	if ( attempt == tr.videoRestartCount && attemptCompare == compare && attemptParallax == parallax ) {
+	bool &attemptAutomatic = point ? g_pointShadowMapPBRAttemptAutomatic : g_shadowMapPBRAttemptAutomatic;
+	const bool automatic = RB_GLPBR_AutomaticCompiled();
+	if ( attempt == tr.videoRestartCount && attemptCompare == compare && attemptParallax == parallax
+			&& attemptAutomatic == automatic ) {
 		return point ? g_pointShadowMapPBRProgram.programValid : g_shadowMapPBRProgram.programValid;
 	}
 	g_receiverProgramDefines = RB_GLPBR_ReceiverDefines( false );
@@ -13307,6 +13312,7 @@ static bool RB_ShadowMapLoadPBRVariant( bool point ) {
 	attempt = tr.videoRestartCount;
 	attemptCompare = compare;
 	attemptParallax = parallax;
+	attemptAutomatic = automatic;
 	return valid;
 }
 
@@ -19276,7 +19282,7 @@ void RB_ARB2_StencilShadowPassForLight( const viewDef_t *viewDef, viewLight_t *v
 
 static bool RB_ChainHasNonPBRSurface( const drawSurf_t *surf ) {
 	for ( ; surf != NULL; surf = surf->nextOnLight ) {
-		if ( surf->material != NULL && !surf->material->HasPBR() ) {
+		if ( surf->material != NULL && !surf->material->HasAuthoredPBR() ) {
 			return true;
 		}
 	}
