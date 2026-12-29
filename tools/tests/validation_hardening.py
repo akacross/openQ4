@@ -1149,6 +1149,7 @@ def validate_validation_wiring() -> None:
         "openxr_vr_detection_smoke.py",
         "openxr_vr_haptics_smoke.py",
         "openxr_vr_hold_closeup.py",
+        "openxr_vr_occlusion_smoke.py",
         "openxr_vr_playspace_smoke.py",
         "openxr_vr_stereo_cost.py",
         "openxr_vr_stereo_share_smoke.py",
