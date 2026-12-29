@@ -391,6 +391,7 @@
   "r_lightGridResidencyFrames": "0",
   "r_lightGridSoftwareDecode": "0",
   "r_lightGridVisibilityFloor": "0.10",
+  "r_lightProfiles": "1",
   "r_lightScale": "2",
   "r_lightSourceRadius": "0",
   "r_limitBatchSize": "0",

@@ -19,6 +19,7 @@
 #include "ModernSpecularProbeAtlas.h"
 #include "ModernShadowMaps.h"
 #include "ModernClassicLightingGLSL.h"
+#include "LightProfiles.h"
 #include "ModernShadowPlanner.h"
 #include "RenderGraphResources.h"
 #include "RendererBootstrap.h"
@@ -876,6 +877,10 @@ static bool R_ModernGLExecutor_IsClassicTranslucentInteractionSurface( const vie
 }
 static GLuint rg_modernClassicProgram = 0, rg_modernClassicTexture = 0, rg_modernClassicFramebuffer = 0;
 static GLint rg_modernClassicMV = -1, rg_modernClassicProj = -1, rg_modernClassicParams = -1;
+// The same for a point light's photometric profile, built when one is drawn.
+static GLuint rg_modernClassicProfileProgram = 0;
+static GLint rg_modernClassicProfileMV = -1, rg_modernClassicProfileProj = -1, rg_modernClassicProfileParams = -1;
+static bool rg_modernClassicProfileTried = false;
 static int rg_modernClassicWidth = 0, rg_modernClassicHeight = 0;
 static GLenum rg_modernClassicFormat = 0;
 static bool rg_modernGLExecutorViewHasPortalSky = false;
@@ -950,7 +955,7 @@ static void R_ModernGLExecutor_ApplyClassicFwdProgram( modernGLSubmitCommand_t &
 
 static void R_ModernGLExecutor_CompileClassicFastPrograms( void );
 static void R_ModernGLExecutor_DeleteClassicFastPrograms( void );
-static GLuint R_ModernGLExecutor_CompileClassicLighting( void );
+static GLuint R_ModernGLExecutor_CompileClassicLighting( const bool byDirection );
 // Forward draws whose classic lighting the corridor supplies: opaque surfaces
 // and cutouts (REN-02), which share the forward shader's classic-lighting fetch.
 static bool R_ModernGLExecutor_ClassicCorridorShaderKind( const int kind ) {
@@ -1066,6 +1071,7 @@ struct modernClassicPrimitiveMemo_t {
 	float	proj[16];
 	GLuint	textures[6];
 	bool	samplersCleared;
+	GLuint	program;
 };
 static modernClassicPrimitiveMemo_t rg_modernClassicPrimitiveMemo;
 // Programs whose uClassicStage is not identity (REN-02). Uniforms persist per
@@ -8694,14 +8700,17 @@ static bool R_ModernGLExecutor_PrepareForwardPlusFBO( const renderGraphResourceH
 	return stats.forwardPlusResourcesReady;
 }
 
-static GLuint R_ModernGLExecutor_CompileClassicLighting( void ) {
+static GLuint R_ModernGLExecutor_CompileClassicLighting( const bool byDirection ) {
 	if ( glCreateProgram == NULL || glAttachShader == NULL || glLinkProgram == NULL
 			|| glGetProgramiv == NULL || glDeleteShader == NULL || glDeleteProgram == NULL
 			|| glGetUniformLocation == NULL || glUniform1i == NULL || glUniform4f == NULL ) {
 		return 0;
 	}
 	GLuint vertex = R_ModernGLExecutor_CompileShaderStage( GL_VERTEX_SHADER, modernClassicLightingVertex, "classic accumulator vertex" );
-	GLuint fragment = R_ModernGLExecutor_CompileShaderStage( GL_FRAGMENT_SHADER, modernClassicLightingFragment, "classic accumulator fragment" );
+	idStr fragmentSource = modernClassicLightingFragmentHead;
+	fragmentSource += byDirection ? modernClassicLightingByDirection : modernClassicLightingByPlane;
+	fragmentSource += modernClassicLightingFragmentTail;
+	GLuint fragment = R_ModernGLExecutor_CompileShaderStage( GL_FRAGMENT_SHADER, fragmentSource.c_str(), "classic accumulator fragment" );
 	GLuint program = vertex != 0 && fragment != 0 ? glCreateProgram() : 0;
 	if ( program != 0 ) {
 		glAttachShader( program, vertex );
@@ -8714,10 +8723,13 @@ static GLuint R_ModernGLExecutor_CompileClassicLighting( void ) {
 	if ( vertex != 0 ) { glDeleteShader( vertex ); }
 	if ( fragment != 0 ) { glDeleteShader( fragment ); }
 	if ( program == 0 ) { common->Warning( "Modern classic lighting accumulator failed to link" ); return 0; }
-	rg_modernClassicMV = glGetUniformLocation( program, "uModelViewMatrix" );
-	rg_modernClassicProj = glGetUniformLocation( program, "uProjectionMatrix" );
-	rg_modernClassicParams = glGetUniformLocation( program, "uClassicParams[0]" );
-	bool complete = rg_modernClassicMV >= 0 && rg_modernClassicProj >= 0 && rg_modernClassicParams >= 0;
+	GLint &modelView = byDirection ? rg_modernClassicProfileMV : rg_modernClassicMV;
+	GLint &projection = byDirection ? rg_modernClassicProfileProj : rg_modernClassicProj;
+	GLint &params = byDirection ? rg_modernClassicProfileParams : rg_modernClassicParams;
+	modelView = glGetUniformLocation( program, "uModelViewMatrix" );
+	projection = glGetUniformLocation( program, "uProjectionMatrix" );
+	params = glGetUniformLocation( program, "uClassicParams[0]" );
+	bool complete = modelView >= 0 && projection >= 0 && params >= 0;
 	R_GLStateCache().UseProgram( program );
 	const char *names[] = { "uBump", "uFalloff", "uProjection", "uDiffuse", "uSpecular", "uNormalizationCube" };
 	for ( int i = 0; i < 6; ++i ) {
@@ -8738,7 +8750,7 @@ static GLuint R_ModernGLExecutor_CompileClassicLighting( void ) {
 		R_GLStateCache().NotifyProgramDeleted( program );
 		return 0;
 	}
-	R_GLDebug_LabelProgram( program, "Modern classic encoded interactions" );
+	R_GLDebug_LabelProgram( program, byDirection ? "Modern classic light profile interactions" : "Modern classic encoded interactions" );
 	return program;
 }
 
@@ -9381,6 +9393,9 @@ static void R_ModernGLExecutor_DeleteClassicLighting( void ) {
 		}
 		R_GLStateCache().NotifyProgramDeleted( rg_modernClassicProgram );
 	}
+	R_ModernGLExecutor_DeleteHelperProgram( rg_modernClassicProfileProgram );
+	rg_modernClassicProfileMV = rg_modernClassicProfileProj = rg_modernClassicProfileParams = -1;
+	rg_modernClassicProfileTried = false;
 	if ( rg_modernClassicTexture != 0 ) {
 		if ( glConfig.isInitialized && glDeleteTextures != NULL ) {
 			glDeleteTextures( 1, &rg_modernClassicTexture );
@@ -10424,7 +10439,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 					ensureLegacyGLSaved();
 					rg_modernClassicCollectCommand = &translucentCommand;
 					rg_modernClassicCollectTranslucent = true;
-					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, rg_modernClassicProfileProgram != 0 );
 					rg_modernClassicCollectTranslucent = false;
 					if ( !rg_modernClassicCollectValid ) { R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() ); }
 					else { rg_modernClassicTranslucentSurfaces.Append( surface ); }
@@ -10449,7 +10464,7 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 				}
 				ensureLegacyGLSaved();
 				rg_modernClassicCollectTranslucent = false;
-				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, rg_modernClassicProfileProgram != 0 );
 				if ( !rg_modernClassicCollectValid ) { R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() ); }
 			}
 		}
@@ -10497,6 +10512,8 @@ static bool R_ModernGLExecutor_LightAtlasCompatibleForSinglePass( const viewLigh
 	const idMaterial *shader = light->lightShader;
 	if ( shader->IsFogLight() || shader->IsBlendLight() || shader->HasSpecularProbe() ) { return false; }
 	if ( light->parallel && !light->pointLight ) { return false; }
+	// The single-pass programs look every light up by its planes.
+	if ( R_LightDrawsByDirection( light ) ) { return false; }
 	if ( light->falloffImage == NULL || !light->falloffImage->IsLoaded() || light->falloffImage->IsDefaulted()
 			|| light->falloffImage->GetOpts().textureType != TT_2D
 			|| light->falloffImage->GetUploadWidth() > 256
@@ -10515,7 +10532,7 @@ static bool R_ModernGLExecutor_LightAtlasCompatibleForSinglePass( const viewLigh
 		const shaderStage_t *stage = shader->GetStage( s );
 		if ( stage == NULL ) { continue; }
 		if ( !lightRegs[stage->conditionRegister] ) { continue; }
-		idImage *img = stage->texture.image;
+		idImage *img = light->profileImage != NULL ? light->profileImage : stage->texture.image;
 		if ( img == NULL || !img->IsLoaded() || img->IsDefaulted()
 				|| img->GetOpts().textureType != TT_2D
 				|| img->GetUploadWidth() > 256
@@ -10675,7 +10692,7 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 					}
 					rg_modernClassicCollectCommand = &translucentCommand;
 					rg_modernClassicCollectTranslucent = true;
-					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+					RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, rg_modernClassicProfileProgram != 0 );
 					rg_modernClassicCollectTranslucent = false;
 					if ( !rg_modernClassicCollectValid ) {
 						R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() );
@@ -10689,7 +10706,7 @@ static void R_ModernGLExecutor_FinalizeClassicSinglePassLights( const idScenePac
 					break;
 				}
 				rg_modernClassicCollectTranslucent = false;
-				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction );
+				RB_CreateSingleDrawInteractions( surface, R_ModernGLExecutor_CollectClassicInteraction, rg_modernClassicProfileProgram != 0 );
 				if ( !rg_modernClassicCollectValid ) {
 					R_ModernGLExecutor_ClassicDecline( "interaction-resource", surface->material->GetName() );
 				}
@@ -10832,6 +10849,16 @@ static bool R_ModernGLExecutor_DrawClassicPrimitive( const modernClassicPrimitiv
 	GLuint indexBuffer = command.indexBuffer;
 	int offset = command.indexCacheOffset;
 	if ( !R_ModernGLExecutor_ResolveCommandIndexBuffer( command, indexBuffer, offset ) ) { return false; }
+	// CollectClassicInteraction leaves drawInteraction_t's mark for a profile
+	// looked up by direction in the light origin's w.
+	const bool byDirection = primitive.params[0][3] > 0.5f;
+	const GLuint program = byDirection ? rg_modernClassicProfileProgram : rg_modernClassicProgram;
+	R_GLStateCache().UseProgram( program );
+	if ( rg_modernClassicPrimitiveMemo.program != program ) {
+		rg_modernClassicPrimitiveMemo.program = program;
+		rg_modernClassicPrimitiveMemo.mvValid = false;
+		rg_modernClassicPrimitiveMemo.projValid = false;
+	}
 	if ( !rg_modernClassicPrimitiveMemo.valid ) {
 		rg_modernClassicPrimitiveMemo.valid = true;
 		rg_modernClassicPrimitiveMemo.mvValid = false;
@@ -10841,17 +10868,17 @@ static bool R_ModernGLExecutor_DrawClassicPrimitive( const modernClassicPrimitiv
 	}
 	if ( !rg_modernClassicPrimitiveMemo.mvValid
 			|| memcmp( rg_modernClassicPrimitiveMemo.mv, command.modelViewMatrix, sizeof( rg_modernClassicPrimitiveMemo.mv ) ) != 0 ) {
-		glUniformMatrix4fv( rg_modernClassicMV, 1, GL_FALSE, command.modelViewMatrix );
+		glUniformMatrix4fv( byDirection ? rg_modernClassicProfileMV : rg_modernClassicMV, 1, GL_FALSE, command.modelViewMatrix );
 		memcpy( rg_modernClassicPrimitiveMemo.mv, command.modelViewMatrix, sizeof( rg_modernClassicPrimitiveMemo.mv ) );
 		rg_modernClassicPrimitiveMemo.mvValid = true;
 	}
 	if ( !rg_modernClassicPrimitiveMemo.projValid
 			|| memcmp( rg_modernClassicPrimitiveMemo.proj, command.projectionMatrix, sizeof( rg_modernClassicPrimitiveMemo.proj ) ) != 0 ) {
-		glUniformMatrix4fv( rg_modernClassicProj, 1, GL_FALSE, command.projectionMatrix );
+		glUniformMatrix4fv( byDirection ? rg_modernClassicProfileProj : rg_modernClassicProj, 1, GL_FALSE, command.projectionMatrix );
 		memcpy( rg_modernClassicPrimitiveMemo.proj, command.projectionMatrix, sizeof( rg_modernClassicPrimitiveMemo.proj ) );
 		rg_modernClassicPrimitiveMemo.projValid = true;
 	}
-	glUniform4fv( rg_modernClassicParams, 15, &primitive.params[0][0] );
+	glUniform4fv( byDirection ? rg_modernClassicProfileParams : rg_modernClassicParams, 15, &primitive.params[0][0] );
 	for ( int unit = 0; unit < 6; ++unit ) {
 		if ( rg_modernClassicPrimitiveMemo.textures[unit] != primitive.textures[unit] ) {
 			R_GLStateCache().BindTexture( unit, unit == 5 ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, primitive.textures[unit] );
@@ -13085,7 +13112,7 @@ void R_ModernGLExecutor_Init( const renderBackendCaps_t &caps, const renderFeatu
 	}
 	rg_modernGLExecutorVisibleCompositeProgram = R_ModernGLExecutor_CompileVisibleCompositeProgram();
 	rg_modernGLLinearFogBlendProgram = R_ModernGLExecutor_CompileLinearFogBlendProgram();
-	rg_modernClassicProgram = R_ModernGLExecutor_CompileClassicLighting();
+	rg_modernClassicProgram = R_ModernGLExecutor_CompileClassicLighting( false );
 	R_ModernGLExecutor_CompileClassicFastPrograms();
 	if ( rg_modernGLExecutorVisibleCompositeProgram != 0 ) {
 		R_GLDebug_LabelProgram( rg_modernGLExecutorVisibleCompositeProgram, "ModernGLExecutor visible composite" );
@@ -13279,6 +13306,51 @@ static const viewDef_t *R_ModernGLExecutor_ShadowCacheOwnerView(
 	return fallback;
 }
 
+static void R_ModernGLExecutor_BuildLightProfiles( const bool loading ) {
+	if ( !rg_modernClassicProfileTried && rg_modernClassicProgram != 0 ) {
+		rg_modernClassicProfileTried = true;
+		rg_modernClassicProfileProgram = R_ModernGLExecutor_CompileClassicLighting( true );
+	}
+	R_ModernGLShaderLibrary_BuildLightProfiles( loading );
+}
+
+/*
+==================
+R_ModernGLExecutor_PrecacheLightProfiles
+
+A driver may take most of a minute over these programs the first time, so a
+level whose lights need them builds them behind its loading screen.
+==================
+*/
+void R_ModernGLExecutor_PrecacheLightProfiles( void ) {
+	if ( rg_modernGLExecutorAvailable && R_ModernGLExecutor_ModernVisibleRequested() && R_LightProfiles_AnyByDirection() ) {
+		R_ModernGLExecutor_BuildLightProfiles( true );
+	}
+}
+
+/*
+==================
+R_ModernGLExecutor_SelectLightProfiles
+
+Point lights with a photometric profile are looked up by direction, by programs
+of their own.  A frame without such a light draws with the ordinary ones.
+Without them the light keeps the images of its own stages.
+==================
+*/
+static void R_ModernGLExecutor_SelectLightProfiles( const idScenePacketFrame &packetFrame ) {
+	bool wanted = false;
+	for ( int i = 0; i < packetFrame.NumScenes() && !wanted; ++i ) {
+		const viewDef_t *viewDef = packetFrame.Scene( i ).viewDef;
+		for ( const viewLight_t *light = viewDef != NULL ? viewDef->viewLights : NULL; light != NULL && !wanted; light = light->next ) {
+			wanted = R_LightDrawsByDirection( light );
+		}
+	}
+	if ( wanted ) {
+		R_ModernGLExecutor_BuildLightProfiles( false );
+	}
+	R_ModernClusteredLighting_SetLightProfileLookup( R_ModernGLShaderLibrary_SelectLightProfiles( wanted ) );
+}
+
 void R_ModernGLExecutor_PrepareFrame( const idScenePacketFrame &packetFrame, const idRenderGraph &graph ) {
 	const long long tPrepStart = R_ModernGLExecutor_NowUs();
 	memset( &rg_modernGLTimingUs, 0, sizeof( rg_modernGLTimingUs ) );
@@ -13363,6 +13435,7 @@ void R_ModernGLExecutor_PrepareFrame( const idScenePacketFrame &packetFrame, con
 		&& rg_modernGLExecutorStats.frameUBOReady
 		&& rg_modernGLExecutorStats.shaderLibraryReady
 		&& preliminaryPlanRequested ) {
+		R_ModernGLExecutor_SelectLightProfiles( packetFrame );
 		const long long tDp0 = R_ModernGLExecutor_NowUs();
 		rg_modernGLDrawPlan.Build( packetFrame, graph );
 		const long long tDp1 = R_ModernGLExecutor_NowUs();

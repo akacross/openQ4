@@ -27,6 +27,7 @@ uniform sampler2D uDecalSurfaceMap;
 uniform vec4 uDecalSurfaceViewport;
 uniform vec4 uDecalSurfaceParams;
 
+uniform vec4 uLocalLightOrigin;
 uniform vec4 uDiffuseColor;
 uniform vec4 uSpecularColor;
 uniform float uMaterialEnhanced;
@@ -74,6 +75,30 @@ varying vec3 vViewVector;
 varying vec3 vPointShadowVector;
 varying vec3 vVertexColor;
 varying float vShadowLightCos;
+
+// A point light with a photometric profile (uLocalLightOrigin.w = 1) finds the
+// profile's value by the direction from the middle of its volume, not by the
+// planes, and the falloff by the distance from it. Both are taken in the
+// light's unit box, as LightProfile_PointImageUV has it, and nothing outside
+// the box's inscribed ellipsoid is lit.
+vec3 SampleLightProfileByDirection() {
+	vec3 box = 2.0 * vec3( vLightProjectionTexCoord.xy / vLightProjectionTexCoord.w, vLightFalloffTexCoord.x ) - 1.0;
+	float radius = length( box );
+	float around = ( box.x != 0.0 || box.y != 0.0 ) ? atan( box.y, box.x ) : 0.0;
+	float down = atan( length( box.xy ), -box.z );
+	vec2 angles = vec2( around * 0.15915494309 + 0.5, down * 0.31830988618 );
+	return texture2D( uLightFalloffMap, vec2( 0.5 + 0.5 * radius, 0.5 ) ).rgb
+		* texture2D( uLightProjectionMap, angles * 0.99609375 + 0.001953125 ).rgb
+		* ( radius < 1.0 ? 1.0 : 0.0 );
+}
+
+vec3 SampleLightAttenuation() {
+	if ( uLocalLightOrigin.w > 0.5 ) {
+		return SampleLightProfileByDirection();
+	}
+	return texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb
+		* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb;
+}
 
 vec3 SafeNormalize( vec3 value ) {
 	return value * inversesqrt( max( dot( value, value ), 1.0e-8 ) );
@@ -886,8 +911,7 @@ void main() {
 	// they are black the result is black whatever the shadow says: outside
 	// the projected image and past the falloff the filter, most of this
 	// shader's cost, has nothing to resolve.
-	vec3 pbrReach = texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb
-		* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb;
+	vec3 pbrReach = SampleLightAttenuation();
 	bool pbrLit = max( pbrReach.r, max( pbrReach.g, pbrReach.b ) ) > 0.0 || ShadowVisualDebugMode();
 	vec3 pbrShadow = vec3( 1.0 );
 	if ( pbrLit ) {
@@ -903,8 +927,7 @@ void main() {
 	bool debugView = ShadowVisualDebugMode();
 	float contactShadow = ( uContactShadowParams0.x > 0.001 && !debugView )
 		? EvaluateContactShadow() : 1.0;
-	vec3 lightAtten = texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb
-		* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb;
+	vec3 lightAtten = SampleLightAttenuation();
 	if ( !debugView && max( lightAtten.r, max( lightAtten.g, lightAtten.b ) ) <= 0.0 ) {
 		discard;
 	}

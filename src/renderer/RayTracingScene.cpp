@@ -7,6 +7,7 @@
 #include "tr_local.h"
 #include "RenderWorld_local.h"
 #include "RayTracingScene.h"
+#include "LightProfiles.h"
 #include "../sound/sound.h"
 
 #include <algorithm>
@@ -565,6 +566,9 @@ void R_RayTracing_BuildSceneSet( viewDef_t *viewDef ) {
 				lrec.lightShader = lshader;
 				lrec.shaderRegisters = lregs;
 				lrec.falloffImage = ldef->falloffImage;
+				if ( lshader->HasLightProfile() ) {
+					R_LightProfiles_Resolve( ldef, lrec.profileImage, lrec.profileByDirection );
+				}
 				lrec.pointLight = ldef->parms.pointLight;
 				lrec.parallel = ldef->parms.parallel;
 				lrec.noShadows = ldef->parms.noShadows || !lshader->LightCastsShadows();

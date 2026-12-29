@@ -46,6 +46,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "MaterialLightingHelpers.h"
 #include "ModernShadowPlanner.h"
 #include "ModernGLShaderLibrary.h"
+#include "ModernGLExecutor.h"
 #include "ModernShadowMaps.h"
 #include "GpuSkinning.h"
 #include "GLPixelTransferScope.h"
@@ -12862,9 +12863,11 @@ static void RB_ARB2_CreateCustomGLSLDrawInteractionsForSurface( const drawSurf_t
 			continue;
 		}
 
-		inter.lightImage = lightStage->texture.image;
+		// A material's own lighting program knows the planar lookup only.
+		idImage *profileImage = R_LightProfileImage( vLight, false );
+		inter.lightImage = profileImage != NULL ? profileImage : lightStage->texture.image;
 		memcpy( inter.lightProjection, lightProject, sizeof( inter.lightProjection ) );
-		if ( lightStage->texture.hasMatrix ) {
+		if ( lightStage->texture.hasMatrix && profileImage == NULL ) {
 			RB_GetShaderTextureMatrix( lightRegs, &lightStage->texture, backEnd.lightTextureMatrix );
 			RB_BakeTextureMatrixIntoTexgen( reinterpret_cast<idPlane *>( inter.lightProjection ), backEnd.lightTextureMatrix );
 		}
@@ -13092,7 +13095,7 @@ static bool RB_GLSLMaterial_CreateDrawInteractions( const drawSurf_t *surf, cons
 
 		RB_SetCelInteractionUniform( g_materialInteractionProgram.celParams, surf );
 		RB_SetInteractionEffectsSurface( g_materialInteractionProgram.fx, surf, contactShadowsActive );
-		RB_CreateSingleDrawInteractions( surf, RB_GLSLMaterial_DrawInteraction );
+		RB_CreateSingleDrawInteractions( surf, RB_GLSLMaterial_DrawInteraction, true );
 		submittedInteractions = true;
 	}
 	depthBounds.End();
@@ -13213,8 +13216,14 @@ static void RB_DrawMaterialInteractions( const drawSurf_t *surf ) {
 		return false;
 	};
 	const bool skinSSSChain = !enhanced && glConfig.GLSLProgramAvailable && chainNeedsSkinSSS( surf );
+	// The ARB program has no lookup by direction. Only a surface the GLSL
+	// program cannot take keeps the authored images of such a light.
+	const bool lightByDirection = glConfig.GLSLProgramAvailable && backEnd.vLight != NULL && R_LightDrawsByDirection( backEnd.vLight );
+	const bool lightByDirectionMixed = lightByDirection
+		&& ( RB_DrawSurfChainHasCustomGLSLLighting( surf ) || !RB_DrawSurfChainEligibleForStockGLSLInteractions( surf ) );
 	if ( glConfig.GLSLProgramAvailable
-		&& ( RB_DrawSurfChainNeedsFlatDiffuseSweep( surf ) || ( !contactShadowsLight && !decalSurfaceActive && skinSSSChain ) ) ) {
+		&& ( RB_DrawSurfChainNeedsFlatDiffuseSweep( surf ) || lightByDirectionMixed
+			|| ( !contactShadowsLight && !decalSurfaceActive && skinSSSChain ) ) ) {
 		for ( const drawSurf_t *chainSurf = surf; chainSurf != NULL; chainSurf = chainSurf->nextOnLight ) {
 			drawSurf_t singleSurf = *chainSurf;
 			singleSurf.nextOnLight = NULL;
@@ -13222,7 +13231,7 @@ static void RB_DrawMaterialInteractions( const drawSurf_t *surf ) {
 			const bool sssSurface = !enhanced && r_skinSubsurface.GetBool()
 				&& !( backEnd.vLight != NULL && backEnd.vLight->lightShader != NULL && backEnd.vLight->lightShader->IsAmbientLight() )
 				&& R_SkinSubsurfaceActiveForMaterial( singleSurf.material );
-			const bool needsGLSL = enhanced || celBandedSurface || contactShadowsLight || decalSurfaceActive || sssSurface
+			const bool needsGLSL = enhanced || celBandedSurface || contactShadowsLight || decalSurfaceActive || sssSurface || lightByDirection
 				|| RB_FlatDiffuseSweepActive( &singleSurf );
 			if ( !RB_SurfaceHasActiveCustomGLSLLighting( &singleSurf )
 				&& needsGLSL
@@ -13240,7 +13249,7 @@ static void RB_DrawMaterialInteractions( const drawSurf_t *surf ) {
 	// the requested effect is the only visible change.
 	const bool celBanded = !enhanced && glConfig.GLSLProgramAvailable && RB_DrawSurfChainNeedsCelBanding( surf );
 
-	if ( ( enhanced || celBanded || contactShadowsLight || decalSurfaceActive )
+	if ( ( enhanced || celBanded || contactShadowsLight || decalSurfaceActive || lightByDirection )
 		&& !RB_DrawSurfChainHasCustomGLSLLighting( surf )
 		&& RB_DrawSurfChainEligibleForStockGLSLInteractions( surf )
 		&& RB_GLSLMaterial_CreateDrawInteractions( surf, !enhanced ) ) {
@@ -13605,7 +13614,7 @@ static bool RB_GLSLShadowMap_CreateDrawInteractions( const drawSurf_t *surf ) {
 		const drawInteractionStageFilter_t stageFilter = ( receiverDebugMode && fallbackReason != SHADOWMAP_RECEIVER_FALLBACK_NONE ) ? NULL : RB_ShadowMapReceiverStageFilter;
 		RB_SetCelInteractionUniform( g_shadowMapProgram.celParams, surf );
 		RB_SetInteractionEffectsSurface( g_shadowMapProgram.fx, surf, contactShadowsActive );
-		RB_CreateSingleDrawInteractionsFiltered( surf, RB_GLSLShadowMap_DrawInteraction, stageFilter );
+		RB_CreateSingleDrawInteractionsFiltered( surf, RB_GLSLShadowMap_DrawInteraction, stageFilter, true );
 	}
 	depthBounds.End();
 
@@ -13922,7 +13931,7 @@ static bool RB_GLSLPointShadowMap_CreateDrawInteractions( const drawSurf_t *surf
 		const drawInteractionStageFilter_t stageFilter = ( pointReceiverDebugMode && fallbackReason != SHADOWMAP_RECEIVER_FALLBACK_NONE ) ? NULL : RB_ShadowMapReceiverStageFilter;
 		RB_SetCelInteractionUniform( g_pointShadowMapProgram.celParams, surf );
 		RB_SetInteractionEffectsSurface( g_pointShadowMapProgram.fx, surf, contactShadowsActive );
-		RB_CreateSingleDrawInteractionsFiltered( surf, RB_GLSLPointShadowMap_DrawInteraction, stageFilter );
+		RB_CreateSingleDrawInteractionsFiltered( surf, RB_GLSLPointShadowMap_DrawInteraction, stageFilter, true );
 	}
 	depthBounds.End();
 
@@ -20756,6 +20765,7 @@ void R_PrecacheLevelMaterialPrograms( void ) {
 	R_GLProgramAsyncCompile_Begin();
 	RB_MaterialInteractionLoadProgram();
 	common->LoadingCheckpoint();
+	R_ModernGLExecutor_PrecacheLightProfiles();
 	if ( r_useShadowMap.GetBool() ) {
 		RB_ShadowMapLoadProgram();
 		common->LoadingCheckpoint();

@@ -10563,8 +10563,10 @@ def validate_pbr_receiver_reach_contract() -> None:
         require_order(
             read(path),
             (
-                "vec3 pbrReach = texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb",
+                "vec3 SampleLightAttenuation() {",
+                "return texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb",
                 "* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb;",
+                "vec3 pbrReach = SampleLightAttenuation();",
                 "bool pbrLit = max( pbrReach.r, max( pbrReach.g, pbrReach.b ) ) > 0.0 || ShadowVisualDebugMode();",
                 "if ( pbrLit ) {",
                 sampler,
@@ -10579,8 +10581,7 @@ def validate_pbr_receiver_reach_contract() -> None:
         require_order(
             read(path),
             (
-                "vec3 reach = textureProj(lightFalloffMap, vLightFalloffTexCoord).rgb",
-                "* textureProj(lightProjectionMap, vLightProjectionTexCoord).rgb;",
+                "vec3 reach = InteractionLightAttenuation();",
                 "bool lit = max(reach.r, max(reach.g, reach.b)) > 0.0 || ShadowVisualDebugMode();",
                 "float shadowFactor = 1.0;",
                 "if (lit) {",
@@ -10591,14 +10592,21 @@ def validate_pbr_receiver_reach_contract() -> None:
             ),
             f"{path}: the PBR branch filters only where the light reaches",
         )
-    # The skip is exact only while the evaluation multiplies by the same two samples.
+    # The skip is exact only while the evaluation multiplies by the same samples.
+    require_order(
+        read("src/renderer/Vulkan/shaders/interaction_light.glsl"),
+        (
+            "vec3 InteractionLightAttenuation() {",
+            "return textureProj(lightFalloffMap, vLightFalloffTexCoord).rgb",
+            "* textureProj(lightProjectionMap, vLightProjectionTexCoord).rgb;",
+        ),
+        "Vulkan's light attenuation is the light's falloff times its projection",
+    )
     require_order(
         read("src/renderer/Vulkan/shaders/pbr_direct.glsl"),
         (
             "vec3 baseRadiance = PBRClassicLightIrradianceColor(",
-            "textureProj(lightFalloffMap, vLightFalloffTexCoord).rgb",
-            "* textureProj(lightProjectionMap, vLightProjectionTexCoord).rgb",
-            "* inter.diffuseColor.rgb);",
+            "InteractionLightAttenuation() * inter.diffuseColor.rgb);",
             "vec3 radiance = baseRadiance * shadowFactor;",
         ),
         "Vulkan PBR radiance is the light's falloff and projection times the shadow",
@@ -10607,9 +10615,7 @@ def validate_pbr_receiver_reach_contract() -> None:
         read("src/renderer/draw_pbr.cpp"),
         (
             "vec3 baseRadiance = PBRClassicLightIrradianceColor(",
-            "texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb",
-            "* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb",
-            "* uDiffuseColor.rgb );",
+            "SampleLightAttenuation() * uDiffuseColor.rgb );",
             "vec3 radiance = baseRadiance * shadow;",
         ),
         "OpenGL PBR radiance is the light's falloff and projection times the shadow",

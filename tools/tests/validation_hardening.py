@@ -850,6 +850,7 @@ def validate_validation_wiring() -> None:
         "awakening_prison_shutters_runtime.py",
         "renderer_auto_pbr.py",
         "renderer_emissive_fill_lights.py",
+        "renderer_light_profiles.py",
         "renderer_filmic_tonemap_dither.py",
         "renderer_raster_smoke.py",
         # Regenerates the reference digests in native/Bc7CodecTest.cpp; needs pip packages.
@@ -869,6 +870,8 @@ def validate_validation_wiring() -> None:
         # Generates PngFixtures.inc and runs the openq4-png-codec native test.
         "png_codec.py",
         "renderer_ao_reference.py",
+        # Compares the images openq4-light-profile-core-test writes with its own.
+        "light_profile_reference.py",
         "renderer_parallax_occlusion.py",
         "renderer_pbr_showcase.py",
         # The update core's committed fixtures, and the helper test the

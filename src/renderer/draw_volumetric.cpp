@@ -194,7 +194,7 @@ static const char *rbVolumetricInjectSource =
 	"uniform vec4 uProjT;\n"
 	"uniform vec4 uProjQ;\n"
 	"uniform vec4 uFalloffS;\n"
-	"uniform vec4 uLightColor;\n"
+	"uniform vec4 uLightColor;\n"	// w: 1 when uProjection is a point light's profile, looked up by direction
 	"uniform vec4 uBoundsMin;\n"
 	"uniform vec4 uBoundsMax;\n"
 	"float VolumeNoise( vec2 p ) {\n"
@@ -342,6 +342,17 @@ static const char *rbVolumetricInjectSource =
 	"		float q = lq0 + t * ldq;\n"
 	"		vec2 projUv = vec2( ls0 + t * lds, lt0 + t * ldt ) / q;\n"
 	"		float fall = lf0 + t * ldf;\n"
+	"		if ( uLightColor.w > 0.5 ) {\n"
+	"			vec3 box = 2.0 * vec3( projUv, fall ) - 1.0;\n"
+	"			float radius = length( box );\n"
+	"			if ( radius >= 1.0 ) {\n"
+	"				continue;\n"
+	"			}\n"
+	"			float around = ( box.x != 0.0 || box.y != 0.0 ) ? atan( box.y, box.x ) : 0.0;\n"
+	"			vec2 angles = vec2( around * 0.15915494309 + 0.5, atan( length( box.xy ), -box.z ) * 0.31830988618 );\n"
+	"			projUv = angles * 0.99609375 + 0.001953125;\n"
+	"			fall = 0.5 + 0.5 * radius;\n"
+	"		}\n"
 	"		vec3 light = textureLod( uProjection, projUv, 0.0 ).rgb * textureLod( uFalloff, vec2( fall, 0.5 ), 0.0 ).rgb;\n"
 	"		if ( light.r + light.g + light.b <= 0.0001 ) continue;\n"
 	"		vec3 p = uEye.xyz + dir * t;\n"
@@ -932,7 +943,7 @@ static void RB_Volumetric_DrawStages( const rbVolumetricProgram_t *program, cons
 	for ( int i = 0; i < record.stageCount; i++ ) {
 		const volumetricLightStage_t &stage = record.stages[i];
 		const float color[4] = { stage.color[0] * colorScale[0], stage.color[1] * colorScale[1],
-			stage.color[2] * colorScale[2], 1.0f };
+			stage.color[2] * colorScale[2], stage.color[3] };
 		const float flags[4] = { fogExtinction, stage.hasMatrix ? 1.0f : 0.0f, 0.0f, 0.0f };
 		RB_Volumetric_BindTexture( 1, stage.image );
 		RB_Volumetric_Uniform4( program, RB_VOL_U_PROJECT_S, stage.projectS );

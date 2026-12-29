@@ -4186,6 +4186,7 @@ receiver behavior without a parallel lighting implementation.
 */
 static void VK_DrawCustomLightingStage( const shaderStage_t *surfaceStage,
 										const float *surfaceRegs,
+										const shaderStage_t *lightStage,
 										const float lightColor[ 4 ],
 										const drawInteraction_t *lightInter ) {
 	if ( surfaceStage == NULL || surfaceStage->newStage == NULL
@@ -4225,6 +4226,15 @@ static void VK_DrawCustomLightingStage( const shaderStage_t *surfaceStage,
 			VK_ResolveCustomLightingTexture( newStage, "LightImage", &customInter );
 		if ( semanticLight != NULL ) {
 			customInter.lightImage = semanticLight;
+		}
+	} else if ( customInter.localLightOrigin[ 3 ] != 0.0f ) {
+		// An authored program knows the planar lookup only, so it keeps the
+		// image and the texture matrix of the light's own stage.
+		customInter.localLightOrigin[ 3 ] = 0.0f;
+		customInter.lightImage = lightStage->texture.image;
+		if ( lightStage->texture.hasMatrix ) {
+			RB_GetShaderTextureMatrix( backEnd.vLight->shaderRegisters, &lightStage->texture, backEnd.lightTextureMatrix );
+			RB_BakeTextureMatrixIntoTexgen( reinterpret_cast<class idPlane *>( customInter.lightProjection ), backEnd.lightTextureMatrix );
 		}
 	}
 
@@ -5507,7 +5517,7 @@ static void VK_CreateSingleDrawInteractions( const drawSurf_t *surf ) {
 	}
 	inter.localLightOrigin.ToVec3() = cachedLocalLightOrigin;
 	inter.localViewOrigin.ToVec3() = cachedLocalViewOrigin;
-	inter.localLightOrigin[3] = 0;
+	inter.localLightOrigin[3] = R_LightDrawsByDirection( vLight ) ? 1.0f : 0.0f;
 	inter.localViewOrigin[3] = 1;
 	inter.ambientLight = lightShader->IsAmbientLight();
 
@@ -5542,11 +5552,11 @@ static void VK_CreateSingleDrawInteractions( const drawSurf_t *surf ) {
 			continue;
 		}
 
-		inter.lightImage = lightStage->texture.image;
+		inter.lightImage = vLight->profileImage != NULL ? vLight->profileImage : lightStage->texture.image;
 
 		memcpy( inter.lightProjection, lightProject, sizeof( inter.lightProjection ) );
 		// now multiply the texgen by the light texture matrix
-		if ( lightStage->texture.hasMatrix ) {
+		if ( lightStage->texture.hasMatrix && vLight->profileImage == NULL ) {
 			RB_GetShaderTextureMatrix( lightRegs, &lightStage->texture, backEnd.lightTextureMatrix );
 			RB_BakeTextureMatrixIntoTexgen( reinterpret_cast<class idPlane *>(inter.lightProjection), backEnd.lightTextureMatrix );
 		}
@@ -5655,7 +5665,7 @@ static void VK_CreateSingleDrawInteractions( const drawSurf_t *surf ) {
 		if ( !preparing ) {
 			for ( int surfaceStageNum = 0 ; surfaceStageNum < surfaceStageCount ; surfaceStageNum++ ) {
 				VK_DrawCustomLightingStage( surfaceShader->GetStage( surfaceStageNum ),
-					surfaceRegs, lightColor, &inter );
+					surfaceRegs, lightStage, lightColor, &inter );
 			}
 		}
 	}

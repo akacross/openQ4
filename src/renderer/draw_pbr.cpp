@@ -408,9 +408,7 @@ static void RB_GLPBR_BuildFragmentLibrary( void ) {
 		"	vec3 data = PBRMaterialData( vSpecularTexCoord, blendW );\n"
 		"	float metallic = data.x;\n"
 		"	vec3 baseRadiance = PBRClassicLightIrradianceColor(\n"
-		"		texture2DProj( uLightFalloffMap, vLightFalloffTexCoord ).rgb\n"
-		"		* texture2DProj( uLightProjectionMap, vLightProjectionTexCoord ).rgb\n"
-		"		* uDiffuseColor.rgb );\n"
+		"		SampleLightAttenuation() * uDiffuseColor.rgb );\n"
 		"	vec3 radiance = baseRadiance * shadow;\n"
 		"	float roughness = PBRRoughness( data.y );\n"
 		// A flat tangent-space normal still varies across a curved surface:
@@ -2105,7 +2103,7 @@ void RB_GLPBR_DrawInteractionChain( const drawSurf_t *chain ) {
 			}
 		}
 		RB_GLPBR_SetSurfaceVertexPointers( ac );
-		RB_CreateSingleDrawInteractions( surf, RB_GLPBR_DrawUnshadowedInteraction );
+		RB_CreateSingleDrawInteractions( surf, RB_GLPBR_DrawUnshadowedInteraction, true );
 	}
 	if ( glConfig.maxTextureImageUnits > 12 ) {
 		RB_GLPBR_BindRawUnit( 12, GL_TEXTURE_2D, 0 );
@@ -2451,7 +2449,7 @@ static void RB_GLPBR_ReplayTransparentLights( const drawSurf_t *surf, float alph
 			}
 			backEnd.vLight = vLight;
 			RB_GLPBR_SetSurfaceVertexPointers( lightVerts );
-			RB_CreateSingleDrawInteractions( lightSurf, RB_GLPBR_DrawUnshadowedInteraction );
+			RB_CreateSingleDrawInteractions( lightSurf, RB_GLPBR_DrawUnshadowedInteraction, true );
 		}
 	}
 	g_glPBRDrawAlphaScale = 0.0f;

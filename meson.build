@@ -1521,6 +1521,19 @@ if get_option('build_native_tests')
     timeout: 30,
   )
 
+  openq4_light_profile_core_test = executable(
+    'openq4-light-profile-core-test',
+    files('tools/tests/native/LightProfileCoreTest.cpp'),
+    include_directories: root_include_dir,
+    install: false,
+  )
+  test(
+    'openq4-light-profile-core',
+    openq4_light_profile_core_test,
+    args: [meson.current_source_dir() / 'tools' / 'tests' / 'data' / 'light_profiles'],
+    timeout: 60,
+  )
+
   openq4_raster_smoke_core_test = executable(
     'openq4-raster-smoke-core-test',
     files('tools/tests/native/RasterSmokeCoreTest.cpp'),
