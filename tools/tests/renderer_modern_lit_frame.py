@@ -119,7 +119,8 @@ WEAPONS: dict[str, tuple[str, tuple[str, ...], tuple[str, ...]]] = {
     "rocketlauncher_fire": ("weapon_rocketlauncher", (), ("openq4_testInput 200 attack", "wait 4")),
     # Its beam is drawn anew every frame, game time or not, so it is only compared idle.
     "lightninggun": ("weapon_lightninggun", (), ()),
-    "dmg": ("weapon_dmg", (), ()),
+    # So are the sparks in its core. freeze_commands() turns the effects on again.
+    "dmg": ("weapon_dmg", ("bse_enabled 0", "wait 30"), ()),
     "gunfov": ("weapon_machinegun", ("cl_gunfov 60",), ()),
 }
 DEFAULT_WEAPONS = {
@@ -277,7 +278,7 @@ def report(name: str) -> list[str]:
 
 def freeze_commands(place: str, weapon: str) -> list[str]:
     entity, raised, last = WEAPONS[weapon]
-    lines = ["g_stopTime 0", "openq4_testInput 0", "testWeaponScope 0", "cl_gunfov 0", "give ammo"]
+    lines = ["g_stopTime 0", "openq4_testInput 0", "testWeaponScope 0", "cl_gunfov 0", "bse_enabled 1", "give ammo"]
     if place:
         lines.append(place)
     return lines + [f"testWeaponScope {entity}", "wait 150", *raised, *last, "g_stopTime 1", "wait 12"]
