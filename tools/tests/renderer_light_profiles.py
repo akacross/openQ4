@@ -178,6 +178,15 @@ CLASSIC_ROOMS = tuple(name for name in ROOM if name != "mirror" and ROOM[name][1
 ACCUMULATED = r"Modern classic lighting: ready=1 executed=1 primitives=[1-9]\d* \S+ lights=1 .* singlePass=0/0\(none\)"
 STENCILLED = r"Modern classic lighting: ready=1 executed=1 primitives=[1-9]\d* \S+ lights=\d stencilLights=[1-9]"
 SHADOW_MAPPED = r"Modern classic lighting: ready=1 executed=1 .* shadowMapped=[1-9]"
+# The backend-neutral interaction stream describes a light by planes. It has to
+# leave a view with any other light to the backend's own path.
+BY_PLANES = ("spot", *FALLBACK_ROOMS)
+
+
+def shared(api: str) -> dict:
+    return {name: rf"Renderer shared interaction:.* {api}={'[1-9]' if name.startswith(BY_PLANES) else '0/'}" for name in CLASSIC_ROOMS}
+
+
 MODES = {
     "gl-stencil": Mode({**GL, **STENCIL}),
     "gl-mapped": Mode({**GL, **MAPPED}),
@@ -194,11 +203,13 @@ MODES = {
                               room_tokens={name: STENCILLED for name in CLASSIC_ROOMS}),
     "gl-modern-mapped": Mode({**GL, **MODERN, **MAPPED}, rooms=CLASSIC_ROOMS, specular=f"{PREFIX}/black",
                              room_tokens={name: SHADOW_MAPPED for name in CLASSIC_ROOMS if name.startswith(("point", "absolute"))}),
+    "gl-shared": Mode({**GL, **STENCIL, "r_rendererSharedWorldInteraction": "1"}, rooms=CLASSIC_ROOMS, room_tokens=shared("GL")),
     "gl-haze": Mode({**GL, **MAPPED, **HAZE}, limits=None),
     "gl-off": Mode({**GL, **STENCIL, "r_lightProfiles": "0"}, limits=None),
     "vk-stencil": Mode({**VK, **STENCIL}),
     "vk-mapped": Mode({**VK, **MAPPED}),
     "vk-clustered": Mode({**VK, **MAPPED, "r_vkClusteredForwardPlus": "1"}, tokens=(r"Clustered Forward\+ active",)),
+    "vk-shared": Mode({**VK, **STENCIL, "r_rendererSharedWorldInteraction": "1"}, rooms=CLASSIC_ROOMS, room_tokens=shared("VK")),
     "vk-haze": Mode({**VK, **MAPPED, **HAZE}, limits=None),
     "vk-off": Mode({**VK, **STENCIL, "r_lightProfiles": "0"}, limits=None),
     "vk-hybrid": Mode({**VK, **MAPPED, **TRACED, "r_rayTracing": "1"}, settle=60,

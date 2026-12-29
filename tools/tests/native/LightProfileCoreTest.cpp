@@ -392,12 +392,45 @@ static void TestImages( const lightProfile_t &profile, const char *name ) {
 	CHECK( !LightProfile_ProjectionRays( planeS, planeS, planeQ, rays ), "coincident planes enclose nothing" );
 }
 
+// Every texel centre is found again from the box direction it was baked for.
+static void TestLookup() {
+	const int size = LIGHT_PROFILE_IMAGE_SIZE;
+	double worst = 0.0;
+	for ( int j = 1; j < size - 1; j++ ) {
+		for ( int i = 1; i < size - 1; i++ ) {
+			const double vertical = LIGHT_PROFILE_PI * j / ( size - 1 );
+			const double horizontal = LIGHT_PROFILE_PI * ( 2.0 * i / ( size - 1 ) - 1.0 );
+			const double box[3] = { 0.7 * std::sin( vertical ) * std::cos( horizontal ),
+				0.7 * std::sin( vertical ) * std::sin( horizontal ), -0.7 * std::cos( vertical ) };
+			double uv[2];
+			LightProfile_PointImageUV( box, size, uv );
+			worst = std::max( worst, std::max( std::fabs( uv[0] * size - ( i + 0.5 ) ), std::fabs( uv[1] * size - ( j + 0.5 ) ) ) );
+		}
+	}
+	CHECK( worst < 1.0e-9, "the lookup finds the texel a direction was baked into" );
+}
+
+// `rotate 90` turns the luminaire, so its plane 0 shines where plane 90 did.
+static void TestRotation() {
+	lightProfile_t profile;
+	CHECK( Parse( Replace( Replace( SMALL_PROFILE, "0 90\n", "0 90 180 360\n" ),
+		"2.0 3 2 1", "2.0 3 4 1" ) + "20 20 20\n100 50 10\n", profile ) == LIGHT_PROFILE_OK, "a full turn" );
+	lightProfileFrame_t frame;
+	PointFrame( frame );
+	const double toX[3] = { 1.0, 0.0, -1.0 };
+	const double toY[3] = { 0.0, 1.0, -1.0 };
+	CHECK( Near( LightProfile_CandelaInDirection( profile, frame, 0.0, toX ), 50.0, 1e-9 )
+		&& Near( LightProfile_CandelaInDirection( profile, frame, 0.0, toY ), 80.0, 1e-9 ), "unturned" );
+	CHECK( Near( LightProfile_CandelaInDirection( profile, frame, 90.0, toY ), 50.0, 1e-9 )
+		&& Near( LightProfile_CandelaInDirection( profile, frame, -90.0, toX ), 80.0, 1e-9 ), "turned" );
+}
+
 static void TestShapes() {
 	int32_t a[3];
 	int32_t b[3];
 	const double one[3] = { 300.0, 200.0, 100.0 };
 	const double two[3] = { 600.0, 400.0, 200.0000001 };
-	const double three[3] = { 300.0, 200.0, 101.0 };
+	const double three[3] = { 300.0, 200.0, 100.01 };
 	CHECK( LightProfile_QuantizeShape( one, 3, a ) && LightProfile_QuantizeShape( two, 3, b ) && std::memcmp( a, b, sizeof( a ) ) == 0,
 		"a light of the same proportions shares an image" );
 	CHECK( LightProfile_QuantizeShape( three, 3, b ) && std::memcmp( a, b, sizeof( a ) ) != 0, "other proportions do not" );
@@ -625,6 +658,8 @@ int main( int argc, char **argv ) {
 	TestTilt();
 	TestRefusals();
 	TestFolding();
+	TestLookup();
+	TestRotation();
 	TestShapes();
 
 	std::vector<std::string> seeds( 1, SMALL_PROFILE );
