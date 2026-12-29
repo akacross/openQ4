@@ -34,18 +34,25 @@ On the measured machine (a Core i7-13700H) a wave costs its caller about 45
 microseconds before it does anything, and the work itself takes the workers two
 to four times as long as the main thread: they are often efficiency cores, and
 the vertices they read were last touched by the main thread. What they write has
-to come back the same way, because the walk uploads or links it. Skinning the
-38,000 vertices of 64 monsters (0.3 milliseconds) in a wave made the front end 40
-to 50 microseconds slower; the 153,000 vertices of the same monsters at
-`r_md5Subdivision 1` made it 190 to 230 faster.
+to come back the same way if the walk reads it again. So a wave pays when a
+worker does everything there is to do with a piece of data and leaves the main
+thread little to read. Skinning 64 monsters in a wave and nothing else made the
+front end 40 to 50 microseconds slower. With the face planes, the vertex streams
+and the stencil volumes done on the workers as well, the same crowd on
+`airdefense1` takes 2.6 instead of 3.8 milliseconds on OpenGL and 3.0 instead of
+4.3 on Vulkan (means of 1,500 and 1,000 pairs of neighbouring frames), and its
+99th percentile falls by 21 and 43 percent. The back end gets the streams from
+other cores too; with it the whole frame is 0.9 and 1.2 milliseconds shorter.
 
 `R_FrontEndWave_Run` and `R_FrontEndPrep_Run` hold every wave of the front end
 to `r_parallelFrontEndMinCost`, by estimates in nanoseconds that were measured on
 the stock maps. The waves of a whole view (portal culling, the scissors of its
 entities, the preparation of its lights) are far below the limit there: culling
 all of a large view to its portals takes 10 to 35 microseconds. With the default
-limit the stock scenes run the serial front end, at its speed, and a wave starts
-where a view skins more than about 75,000 vertices.
+limit scenes with a dozen monsters (`combat_airdefense1`, `hub2`, Horde) run the
+serial front end; deciding that takes 3 to 9 microseconds. A limit of 300 let the
+interactions of `combat_airdefense1` be shared, 0.4 milliseconds of work, and
+gained nothing.
 
 Portal culling decides before it collects its pairs, by what the views before
 needed, because collecting them costs more than culling a small view.
