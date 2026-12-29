@@ -83,6 +83,12 @@ void R_FrontEndPrep_PrintViewDigest( const viewDef_t *viewDef );
 // Releases the working memory of every stage, with the frame memory.
 void R_FrontEndPrep_Shutdown( void );
 
+// The same limit for the front end's waves over items of like cost, which keep
+// their work in their own code: whether that many nanoseconds are worth it,
+// and the wave itself. Run returns false, having run nothing, when they are not.
+bool R_FrontEndWave_WorthSharing( int64 nanoseconds );
+bool R_FrontEndWave_Run( const char *name, int numItems, int64 nanoseconds, jobFrameFunction_t func, void *data );
+
 /*
 ===============================================================================
 

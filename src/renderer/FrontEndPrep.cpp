@@ -21,6 +21,7 @@ version.
 #include "TemporalPresentation.h"
 #include "../framework/ParallelBatchPlan.h"
 
+#include "FrontEndTimersTemp.h"
 #include <atomic>
 #include <chrono>
 
@@ -156,6 +157,40 @@ bool R_FrontEndPrep_Run( frontEndPrepStage_t stage, const int *costs, int numIte
 	return true;
 }
 
+/*
+===============
+R_FrontEndWave_WorthSharing
+===============
+*/
+bool R_FrontEndWave_WorthSharing( int64 nanoseconds ) {
+	return R_ParallelFrontEndEnabled()
+		&& nanoseconds >= static_cast<int64>( r_parallelFrontEndMinCost.GetInteger() ) * 1000;
+}
+
+/*
+===============
+R_FrontEndWave_Run
+===============
+*/
+bool R_FrontEndWave_Run( const char *name, int numItems, int64 nanoseconds, jobFrameFunction_t func, void *data ) {
+	if ( numItems < 2 || !R_FrontEndWave_WorthSharing( nanoseconds ) ) {
+		return false;
+	}
+	int grain = 1;
+	if ( r_parallelFrontEndMinCost.GetInteger() > 0 ) {
+		const int maxBatches = openq4::ParallelBatch_MaxForWorkers(
+			common->GetParallelWorkerCountForLane( JOB_LANE_FOREGROUND ), FRONTEND_PREP_MAX_BATCHES );
+		const int64 wanted = Min( nanoseconds / FRONTEND_PREP_BATCH_NANOSECONDS, static_cast<int64>( maxBatches ) );
+		grain = Max( 1, numItems / static_cast<int>( Max( wanted, static_cast<int64>( 1 ) ) ) );
+	}
+	if ( grain >= numItems ) {
+		return false;
+	}
+	R_RenderThread_SyncFrontEnd( "frame memory" );
+	common->RunFrameParallelForNamed( numItems, func, data, grain, JOB_LANE_FOREGROUND, name, JOB_TRACE_CAT_RENDER );
+	return true;
+}
+
 void R_FrontEndPrep_CountUsed( frontEndPrepStage_t stage, int used ) {
 	frontEndPrepStats[stage].used += used;
 }
@@ -168,12 +203,13 @@ void R_FrontEndPrep_CountVerified( frontEndPrepStage_t stage, bool same, uint64 
 	}
 }
 
-/*
-===============
-R_FrontEndPrepStatus_f
-===============
-*/
+feTimer_t feTimers[FT_COUNT];
+int R_FeTimerMode( void ) { return r_parallelFrontEnd.GetBool() ? 1 + r_parallelFrontEndStages.GetInteger() : 0; }
 void R_FrontEndPrepStatus_f( const idCmdArgs &args ) {
+	static const char *names[] = { "portals", "portalEnt", "portalLight", "lightSurf", "lightSurfWave", "scissor", "md5", "md5Joints", "md5Skin", "ambient", "walk", "pending", "models", "occ", "calAmbient", "calInter", "vTest", "vFrustum", "vProj", "vLight", "vPbr", "vVol" };
+	for ( int t = 0; t < FT_COUNT; ++t ) { for ( int m = 0; m < 5; ++m ) { if ( feTimers[t].n[m] ) {
+		common->Printf( "FETIMER %s mode=%d n=%lld us=%.1f items=%.1f nsPerItem=%.1f\n", names[t], m, feTimers[t].n[m], feTimers[t].ns[m] / 1000.0 / feTimers[t].n[m], (double)feTimers[t].items[m] / feTimers[t].n[m], feTimers[t].items[m] ? (double)feTimers[t].ns[m] / feTimers[t].items[m] : 0.0 ); } } }
+	if ( args.Argc() > 1 ) { memset( feTimers, 0, sizeof( feTimers ) ); }
 	for ( int i = 0; i < FRONTEND_PREP_STAGE_COUNT; ++i ) {
 		const frontEndPrepStats_t &stats = frontEndPrepStats[i];
 		common->Printf( "frontEndPrep %s: waves=%lld batches=%lld items=%lld used=%lld keptSerial=%lld verified=%lld mismatched=%lld "

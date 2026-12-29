@@ -78,6 +78,14 @@ def combat_wave() -> list[str]:
     return ["killMonsters", "killRagdolls", "killMoveables", "wait 10", AD1_ARENA_VIEW, *_combat_wave("fe")]
 
 
+def crowd() -> list[str]:
+    from performance_suite import AD1_ARENA, AD1_ARENA_VIEW, _ring, _spawn
+    kinds = ("monster_strogg_marine", "monster_grunt", "monster_strogg_marine_mgun", "monster_gunner")
+    places = [place for ring in range(4) for place in _ring(AD1_ARENA, 220.0 + 110.0 * ring, 16, 11.0 * ring)]
+    return ["killMonsters", "killRagdolls", "killMoveables", "wait 10", AD1_ARENA_VIEW,
+            *[_spawn(kinds[i % len(kinds)], f"fe_c{i}", place, 360.0 * i / 16) for i, place in enumerate(places)]]
+
+
 def subview_screens() -> list[str]:
     from openxr_vr_stereo_share_smoke import EYE, YAW, screen_spawns
     return [f"setviewpos {EYE[0]} {EYE[1]} {EYE[2]} {YAW}", *screen_spawns()]
@@ -89,6 +97,8 @@ CASES = {
                     ["setviewpos 10324 -6964 420 12 0 0", "setviewpos 10324 -6964 60 0 170 0"]),
     "combat_airdefense1": ("game/airdefense1", combat_wave, 90,
                            ["setviewpos 9400 -6700 72 0 90 0", "setviewpos 9400 -6700 72 0 270 0"]),
+    "crowd_airdefense1": ("game/airdefense1", crowd, 90,
+                          ["setviewpos 9400 -6700 72 0 90 0", "setviewpos 9400 -6700 72 0 270 0"]),
     "hub2": ("game/hub2", lambda: ["noclip"], 60,
              ["setviewpos 3568 -5780 -296 0 0 0", "setviewpos 3568 -5780 -296 0 180 0"]),
     "q4dm1": ("mp/q4dm1", lambda: ["noclip"], 60, []),
