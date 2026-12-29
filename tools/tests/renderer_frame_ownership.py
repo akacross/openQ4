@@ -40,6 +40,7 @@ struct frameData_t {
  int memoryHighwater;
  void *cmdHead,*cmdTail;
  int slot;
+ struct frameLightReceipt_s *lightReceipts;
 };
 static frameData_t *frameData=nullptr,*smpFrames[2];
 static thread_local frameData_t *backEndFrameData=nullptr;
@@ -50,6 +51,8 @@ bool R_RenderThread_OnRenderThread(){return backEndFrameData!=nullptr;}
 void R_RenderThread_Sync(const char*){assert(!inFlight);}
 void R_RenderThread_SyncFrontEnd(const char*){}
 struct Cvar {bool GetBool(){return false;}} r_lockSurfaces;
+static int retiredSnapshots=0;
+void R_RetireRenderSnapshots(frameData_t* frame){assert(frame->lightReceipts!=nullptr);frame->lightReceipts=nullptr;++retiredSnapshots;}
 static int retiredSurfaces=0;
 static bool requireCombinedRetirement=false;
 void R_FreeDeferredTriSurfs(frameData_t* frame){
@@ -148,7 +151,17 @@ int main(){
  assert(!frameData->workerArenas->Contains(workerPtrs[0]));
  R_AdvanceFrameData();assert(frameData==smpFrames[1] && !frameData->workerArenas->Contains(workerPtrs[0]));
  R_ShutdownFrameData();assert(frameData==nullptr && smpFrames[0]==nullptr && smpFrames[1]==nullptr && liveBlocks==0);
- R_InitFrameData();R_ShutdownFrameData();assert(liveBlocks==0);
+ R_InitFrameData();
+ // A frame drawn inline for a capture leaves its light receipts to the toggle:
+ // they must not outlive the memory they are in.
+ {
+  auto* inlineFrame=frameData;
+  inlineFrame->lightReceipts=static_cast<frameLightReceipt_s*>(R_FrameAlloc(64));
+  R_ToggleSmpFrame();
+  assert(frameData!=inlineFrame && inlineFrame->lightReceipts==nullptr && retiredSnapshots==1);
+  R_ToggleSmpFrame();assert(frameData==inlineFrame && retiredSnapshots==1);
+ }
+ R_ShutdownFrameData();assert(liveBlocks==0);
  idVertexCache cache;Head(cache.freeDynamicHeaders);
  vertCache_t dynamic[2],deferred[2];
  for(int i=0;i<2;++i){Head(cache.dynamicHeaders[i]);Head(cache.deferredFreeList[i]);Link(cache.dynamicHeaders[i],dynamic[i]);Link(cache.deferredFreeList[i],deferred[i]);}
@@ -179,6 +192,7 @@ def main():
         temp = Path(directory)
         for name, source, expected in (
             ("production", bodies, True),
+            ("stale-receipts", bodies.replace("R_RetireRenderSnapshots( frameData );", ""), False),
             ("shared-arena", bodies.replace("frame = R_BackEndFrameData();", "frame = frameData;"), False),
             ("split-tri-retirement", bodies.replace("deferred.lastDeferredFreeTriSurf->nextDeferredFree = frame->firstDeferredFreeTriSurf;", "R_FreeDeferredTriSurfs( &deferred );\n            deferred.firstDeferredFreeTriSurf = frame->firstDeferredFreeTriSurf;"), False),
         ):
@@ -189,7 +203,7 @@ def main():
             result = subprocess.run([str(exe)], capture_output=True, timeout=20)
             if (result.returncode == 0) != expected:
                 raise AssertionError(f"{name}: unexpected exit {result.returncode}: {result.stderr.decode(errors='replace')}")
-    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, teardown/reinit and 2 negative controls passed")
+    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, inline-capture receipts, teardown/reinit and 3 negative controls passed")
 
 
 if __name__ == "__main__":

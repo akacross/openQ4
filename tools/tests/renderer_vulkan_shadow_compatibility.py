@@ -1510,7 +1510,7 @@ def validate_projected_pbr_warmup() -> None:
     require_order(warm, (
         "vkExec.warmPBRShadows = false;", "!r_pbrMaterials.GetBool()", "!r_useShadowMap.GetBool()",
         "VK_Exec_ShadowInteractionPipeline()", "if ( vkExec.warmPBRBlendShadows )",
-        "VK_Exec_PBRBlendInteractionPipeline( 1 )",
+        "VK_Exec_PBRBlendInteractionPipeline( 1, false )",
     ), "one-shot projected receiver warm-up")
     gl = braced_body(read("src/renderer/draw_arb2.cpp"), "void R_PrecacheLevelMaterialPrograms(",
                      "OpenGL level precache")

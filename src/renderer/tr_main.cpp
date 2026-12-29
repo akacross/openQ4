@@ -318,6 +318,12 @@ void R_FreeDeferredFrameSurfaces( void ) {
 
 void R_ToggleSmpFrame( void ) {
 	R_RenderThread_Sync( "frame reset" );
+	// The frame of a capture that ran inline (a baked cube or light grid) never
+	// reaches EndFrame: its snapshots retire here, before their memory is used
+	// again.
+	if ( frameData != NULL && frameData->lightReceipts != NULL ) {
+		R_RetireRenderSnapshots( frameData );
+	}
 	R_AdvanceFrameData();
 }
 

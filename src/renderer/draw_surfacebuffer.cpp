@@ -177,6 +177,7 @@ static void RB_SurfaceBuffer_FreeImages( void ) {
 
 void RB_SurfaceBuffer_Shutdown( void ) {
 	RB_SurfaceBuffer_FreeImages();
+	R_SurfaceBuffer_ForgetRoomCubes();
 	const bool contextLive = glConfig.isInitialized;
 	for ( int i = 0; i < RB_SURFACE_PROGRAM_COUNT; i++ ) {
 		rbSurfaceProgram_t &program = rbSurface.programs[i];

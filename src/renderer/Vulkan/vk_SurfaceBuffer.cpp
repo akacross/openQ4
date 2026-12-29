@@ -192,6 +192,7 @@ void VK_SurfaceBuffer_FreeImages( void ) {
 
 void VK_SurfaceBuffer_Shutdown( void ) {
 	R_SurfaceBuffer_ForgetImages( vkSurface.images );
+	R_SurfaceBuffer_ForgetRoomCubes();
 	VK_SurfaceBuffer_FreeDepthPyramid();
 	R_SurfaceBuffer_ResetHistory();
 	if ( vkCtx.device != VK_NULL_HANDLE ) {

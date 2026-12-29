@@ -74,7 +74,7 @@ BASE = {
     'r_pbrAnalyticEnvironment': '1',
     'r_bloom': '0', 'r_ssao': '0', 'r_postAA': '0', 'r_motionBlur': '0',
     'r_ssaoRadius': '36', 'r_ssaoIntensity': '1.35', 'r_ssaoDebug': '0', 'r_ssaoMaxDistance': '220',
-    'r_ssaoResolution': '0', 'r_ssaoMethod': '0', 'r_surfaceBuffer': '0', 'r_gtaoBentNormals': '1',
+    'r_ssaoResolution': '0', 'r_ssaoMethod': '0', 'r_surfaceBuffer': '0', 'r_gtaoBentNormals': '1', 'r_rendererSSR': '0',
     'r_hdrToneMap': '0', 'r_hdrAutoExposure': '0', 'r_hdrSceneTarget': '1',
     'r_hdrExposure': '1', 'r_hdrHighlightDesaturation': '0', 'r_hdrGamutCompression': '0',
     'r_hdrWhitePoint':'6', 'r_hdrLift':'0', 'r_hdrPostGamma':'1', 'r_hdrGain':'1',
@@ -276,6 +276,9 @@ CASES = {
         ('ssao-debug-classic-half', {**SSAO_HALF, 'r_ssaoDebug': '1', 'r_pbrMaterials': '0'}))},
     'surface-bent': {**SSAO_SETTINGS, 'r_ssaoMethod': '2', 'r_surfaceBuffer': '1', 'r_gtaoBentNormals': '1'},
     'surface-direct-bent': {**SSAO_SETTINGS, 'r_ssaoMethod': '2', 'r_surfaceBuffer': '1', 'r_gtaoBentNormals': '1', 'r_pbrIBL': '0'},
+    # REN-23: reflections traced through the surface buffer.
+    'reflections-off': {'r_surfaceBuffer': '1', 'r_rendererSSR': '0'},
+    'reflections-on': {'r_surfaceBuffer': '1', 'r_rendererSSR': '1'},
     'albedo': {'r_pbrDebug': '1'},
     'normals': {'r_pbrDebug': '2'},
     **{f'normal-{name}': {'r_pbrDebug':'2'} for name in ('xyz','rg','agb','zero','flat')},
@@ -1456,6 +1459,37 @@ def compare_surface_grid_captures(results: list[dict]) -> None:
     row['bentLightGrid'] = {'changed': sum(1 for d in differences if d > 1), 'largest': max(differences)}
     if row['bentLightGrid']['changed'] < 64:
         row['failures'].append(f"bent normals changed only {row['bentLightGrid']['changed']} pixels of baked light")
+
+
+def compare_reflection_captures(results: list[dict], stations: dict[str, tuple[int, int]]) -> None:
+    """Reflections (REN-23) follow each sphere's roughness and metalness."""
+    by_case = {r['case']: r for r in results}
+    if 'reflections-off' not in by_case or 'reflections-on' not in by_case:
+        return
+    row = by_case['reflections-on']
+    off, on = (capture_rgb(Path(by_case[name]['screenshot'])) for name in ('reflections-off', 'reflections-on'))
+    if off is None or on is None:
+        row['failures'].append('the reflection controls are missing captures')
+        return
+    change = {}
+    for name, (px, py) in stations.items():
+        offsets = [((py + dy) * 1280 + px + dx) * 3 for dy in range(-44, 45) for dx in range(-44, 45) if dx * dx + dy * dy <= 1936]
+        change[name] = round(sum(max(0, max(abs(off[c] - on[c]) for c in range(i, i + 3)) - 1) for i in offsets) / len(offsets), 3)
+    row['reflectionChange'] = change
+    for name in ('dielectric_5', 'metal_5'):
+        if change[name] > 0:
+            row['failures'].append(f'{name} is rough and reflects: {change[name]} levels')
+    if change['metal_0'] < 1 or change['metal_0'] <= change['metal_4'] or change['metal_0'] <= change['dielectric_0']:
+        row['failures'].append(f'a polished metal must reflect more than a rough one and than a dielectric: {change}')
+
+
+def overview_stations(runtime_root: Path) -> dict[str, tuple[int, int]]:
+    """Where each sphere of the overview camera is in a 1280x800 capture."""
+    manifest = json.loads((runtime_root / 'pbr-lab.json').read_text())
+    camera, focal = manifest['cameras']['overview'], 800 * (2 / 3)
+    return {station['name']: (round(640 + (station['origin'][0] - camera[0]) * focal / (station['origin'][1] - camera[1])),
+                              round(400 - (station['origin'][2] - camera[2]) * focal / (station['origin'][1] - camera[1])))
+            for station in manifest['stations']}
 
 
 def compare_ssao_half_resolution(by_case: dict, unoccluded: bytes, prefix: str = 'ssao') -> None:
@@ -2918,6 +2952,8 @@ def main() -> int:
     compare_ssao_captures(results, 'surface')
     compare_surface_bent_captures(results)
     compare_surface_grid_captures(results)
+    if args.camera == 'overview':
+        compare_reflection_captures(results, overview_stations(args.runtime_root))
     compare_transparency_captures(results)
     compare_post_captures(results)
     compare_msaa_captures(results)

@@ -141,7 +141,8 @@ SETTLE = {'surface-quality-temporal-next': 2, 'surface-quality-temporal-step': 1
 # (capture, console commands before it)
 SURFACE = method(2, QUALITY, ON, LIT, SSR, {'r_gtaoTemporal': '1'})
 LIFECYCLE = [
-    ('first', []),
+    # With the room's cube, which must outlive every restart below.
+    ('first', ['wait 30', 'bakeRoomCubes 64 here']),
     ('restart', ['vid_restart']),
     ('small', ['r_customWidth 960', 'r_customHeight 600', 'r_windowWidth 960', 'r_windowHeight 600', 'vid_restart']),
     ('resized', ['r_customWidth 1280', 'r_customHeight 800', 'r_windowWidth 1280', 'r_windowHeight 800', 'vid_restart partial']),
@@ -265,7 +266,7 @@ def state(result: dict, name: str) -> str:
 
 def undrawn(result: dict, name: str, history: bool = False) -> list[str]:
     text = state(result, name)
-    if not re.match(r'surface buffer: \w+: drawn', text) or (history and 'history on' not in text.split('reflection')[0]):
+    if not re.match(r'surface buffer: \w+: drawn', text) or (history and 'history on' not in text.split('reflection drawn')[0]):
         return [f'{name}: the view had no surface buffer{" with a history" if history else ""}: {text[:200]!r}']
     return []
 
@@ -470,8 +471,9 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
         report[name] = {'size': image.shape[1::-1], 'state': state(result, name).split('\n')}
         if name != 'off':
             failures += undrawn(result, name, history=True)
-            if ', history on, room cube' not in state(result, name):
-                failures.append(f'{name}: no reflections with a history: {state(result, name)[:300]!r}')
+            cube = 'none' if name == 'other-map' else 'yes'
+            if f', history on, room cube {cube}' not in state(result, name):
+                failures.append(f'{name}: no reflections with a history and room cube {cube}: {state(result, name)[:300]!r}')
         elif 'drawn' in state(result, name) or ' 0 bytes' not in state(result, name):
             failures.append(f'{name}: the buffer kept its images: {state(result, name)[:200]!r}')
         if name in ('restart', 'resized', 'unscaled', 'on', 'taa-off'):

@@ -194,7 +194,13 @@ static int R_SurfaceBuffer_Slot( const viewDef_t *viewDef ) {
 	return idMath::ClampInt( 0, SURFACE_HISTORY_SLOTS - 1, viewDef->temporalHistorySlot );
 }
 
+// The view that has a buffer and a room cube, in surfaceRoomFrame.
+static const viewDef_t *surfaceRoomView;
+static int surfaceRoomFrame;
+
 void R_SurfaceBuffer_BeginView( const viewDef_t *viewDef, int frame ) {
+	surfaceRoomView = viewDef->roomCube != NULL ? viewDef : NULL;
+	surfaceRoomFrame = frame;
 	surfacePoseSlot = R_SurfaceBuffer_Slot( viewDef );
 	surfaceViewPoses_t &view = surfacePoses[surfacePoseSlot];
 	const bool continues = view.world == viewDef->renderWorld && ( view.frame == frame - 1 || view.frame == frame );
@@ -729,6 +735,7 @@ static bool R_SurfaceBuffer_ViewHasProbe( const viewDef_t *viewDef ) {
 
 void R_SurfaceBuffer_SelectRoomCube( viewDef_t *viewDef ) {
 	viewDef->roomCube = NULL;
+#if !defined( OPENQ4_RENDERER_GLES_MODULE )	// no pass there draws the buffer
 	if ( !r_screenReflectionRoomCubes.GetBool() || ( R_SurfaceBuffer_Consumers( viewDef ) & SURFACE_CONSUMER_REFLECTION ) == 0
 			|| R_SurfaceBuffer_Decline( viewDef ) != SURFACE_DECLINE_NONE ) {
 		return;
@@ -758,7 +765,8 @@ void R_SurfaceBuffer_SelectRoomCube( viewDef_t *viewDef ) {
 		if ( state == SURFACE_ROOM_BARE ) {
 			return;
 		}
-		surfaceRooms.image = globalImages->ImageFromFile( name.c_str(), TF_LINEAR, TR_CLAMP, TD_HIGH_QUALITY, CF_NATIVE, false );
+		// Its smaller levels are what a rough surface reads.
+		surfaceRooms.image = globalImages->ImageFromFile( name.c_str(), TF_DEFAULT, TR_CLAMP, TD_HIGH_QUALITY, CF_NATIVE, false );
 		surfaceRooms.area = area;
 	}
 	if ( surfaceRooms.image == NULL || !surfaceRooms.image->IsLoaded() || surfaceRooms.image->IsDefaulted()
@@ -768,10 +776,12 @@ void R_SurfaceBuffer_SelectRoomCube( viewDef_t *viewDef ) {
 		return;
 	}
 	viewDef->roomCube = surfaceRooms.image;
+#endif
 }
 
 idImage *R_SurfaceBuffer_StageCube( const viewDef_t *viewDef, const textureStage_t *texture, idImage *image ) {
-	return viewDef != NULL && viewDef->roomCube != NULL && texture->texgen == TG_REFLECT_CUBE
+	return viewDef != NULL && viewDef->roomCube != NULL && viewDef == surfaceRoomView && surfaceRoomFrame == backEnd.frameCount
+		&& texture->texgen == TG_REFLECT_CUBE
 		&& texture->cinematic == NULL && texture->dynamic == DI_STATIC ? viewDef->roomCube : image;
 }
 
@@ -996,6 +1006,9 @@ void R_SurfaceBuffer_CountBytes( const surfaceBufferImages_t &images, surfaceBuf
 
 void R_SurfaceBuffer_Info_f( const idCmdArgs &args ) {
 	(void)args;
+#if defined( OPENQ4_RENDERER_GLES_MODULE )
+	common->Printf( "surface buffer: opengl-es-module, 0 bytes\n" );
+#else
 	if ( !surfaceStatusSet ) {
 		common->Printf( "surface buffer: %s, no view has asked for it; 0 bytes\n", r_surfaceBuffer.GetBool() ? "on" : "off" );
 		return;
@@ -1016,4 +1029,5 @@ void R_SurfaceBuffer_Info_f( const idCmdArgs &args ) {
 		s.occlusionWidth, s.occlusionHeight, s.depthLevels, s.bent ? "on" : "off", s.history != NULL ? s.history : "off" );
 	common->Printf( "  reflection %s %dx%d, history %s, room cube %s\n", s.reflection ? "drawn" : "not drawn",
 		s.reflectionWidth, s.reflectionHeight, s.reflectionHistory != NULL ? s.reflectionHistory : "off", s.roomCube ? "yes" : "none" );
+#endif
 }
