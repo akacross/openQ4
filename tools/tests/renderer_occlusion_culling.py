@@ -390,12 +390,13 @@ def case_rollback(opts, scene: str) -> list[str]:
         return hashes
 
     # Both builds sort entities by the address of their model, which differs
-    # between launches and can change how two glows that overlap are rounded. So
-    # the baseline runs until it has shown each picture, four times at most. A
-    # picture still has to be the bytes of one that the baseline drew.
+    # between launches and can change how glows that overlap are rounded: one
+    # view of hub2 has four pictures. So the baseline runs until it has shown
+    # each picture, twelve times at most. A picture still has to be the bytes of
+    # one that the baseline drew.
     candidate = pictures("candidate", opts.binary)
     baseline: list[dict[str, str]] = []
-    while len(baseline) < 4 and not all(any(run[name] == candidate[name] for run in baseline) for name in names):
+    while len(baseline) < 12 and not all(any(run[name] == candidate[name] for run in baseline) for name in names):
         baseline.append(pictures(f"baseline{len(baseline) + 1}", opts.baseline))
     for name in names:
         drawn = [run[name] for run in baseline]
