@@ -535,7 +535,10 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
         report[name] = {'size': image.shape[1::-1], 'state': state(result, name).split('\n')}
         if name in ('msaa', 'msaa-live') and ', own depth' not in state(result, name):
             failures.append(f'{name}: the scene is not multisampled: {state(result, name)[:300]!r}')
-        if name != 'off':
+        if 'r_rendererModernVisible=1' in args.set and ': modern-visible-path, 0 bytes' in state(result, name):
+            # The modern path owns this view: it has no classic depth prepass to fill the buffer in.
+            report[name]['owner'] = 'modern path'
+        elif name != 'off':
             failures += undrawn(result, name, history=True)
             cube = 'none' if name == 'other-map' else 'yes'
             if f', history on, room cube {cube}' not in state(result, name):
