@@ -1862,6 +1862,13 @@ void RB_ShadowMapInvalidateDepthSamplingState( unsigned int texnum ) {
 	}
 }
 
+// glPopAttrib( GL_TEXTURE_BIT ) also puts back the parameters of the textures
+// that were bound when they were pushed, so nothing remembered since then holds.
+static void RB_ShadowMapPopAttribAndForgetDepthSampling( void ) {
+	glPopAttrib();
+	memset( g_shadowMapDepthTexParamCache, 0, sizeof( g_shadowMapDepthTexParamCache ) );
+}
+
 static void RB_ShadowMapSetDepthSamplingState( idImage *image, const GLenum target, const bool depthCompare, const GLint depthFilter, const bool setFilter ) {
 	if ( image == NULL ) {
 		return;
@@ -10735,7 +10742,7 @@ bool RB_ModernShadowMapBatchEnd() {
 	glBindFramebuffer( GL_READ_FRAMEBUFFER, b.readFbo );
 	glBindFramebuffer( GL_DRAW_FRAMEBUFFER, b.drawFbo );
 	glPopClientAttrib();
-	glPopAttrib();
+	RB_ShadowMapPopAttribAndForgetDepthSampling();
 	idVertexCache::InvalidateBufferBindings();
 	if ( glUseProgram != NULL ) {
 		glUseProgram( b.program );
@@ -19448,7 +19455,7 @@ void RB_ARB2_EndModernClassicShadowMappedBatch( void ) {
 	glBindFramebuffer( GL_READ_FRAMEBUFFER, b.readFbo );
 	glBindFramebuffer( GL_DRAW_FRAMEBUFFER, b.drawFbo );
 	glPopClientAttrib();
-	glPopAttrib();
+	RB_ShadowMapPopAttribAndForgetDepthSampling();
 	if ( glBindVertexArray != NULL ) {
 		glBindVertexArray( b.vao );
 	}

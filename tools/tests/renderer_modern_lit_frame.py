@@ -16,6 +16,12 @@ each capture: a modern capture that declined is a failure, not a match.
                        both clients drew the same frame, or differ by no more
                        than two unmodified runs do. --set r_renderApi=vulkan
                        compares the Vulkan renderer the same way.
+  --lifetimes          keeps the modern path on while images, declarations and
+                       shaders are reloaded, the window is resized, the video
+                       system restarts and the map changes, and compares the
+                       frame after each with ARB2's. Run it with
+                       --set r_rendererMaterialRecordReuse=2, which checks
+                       every reused material record against a rebuilt one.
   --timings            measures paired ARB2 / modern CPU and GPU frame times
                        instead of comparing images; --variant adds a modern run
                        with other CVar values to every round.
@@ -296,6 +302,41 @@ def identity_script(views, weapons, shapes: int) -> list[str]:
     return lines + ["g_stopTime 0", "wait 4", "quit"]
 
 
+# What can happen to the renderer's resources while the modern path is on. Each
+# entry: a name, whether the map starts anew, and the commands.
+def lifetime_events(map_name: str, width: int, height: int) -> list[tuple[str, bool, list[str]]]:
+    other = next(name for name, _ in VIEWS.values() if name != map_name)
+
+    def resize(to_width: int, to_height: int) -> list[str]:
+        return [f"r_customWidth {to_width}", f"r_customHeight {to_height}", f"r_windowWidth {to_width}",
+                f"r_windowHeight {to_height}", "vid_restart partial", "wait 60"]
+
+    return [
+        ("start", False, []),
+        ("images", False, ["reloadImages all", "wait 30"]),
+        ("decls", False, ["reloadDecls all", "wait 30"]),
+        ("shaders", False, ["rendererShaderLibraryReload", "wait 30"]),
+        ("smaller", False, resize(width * 3 // 4, height * 3 // 4)),
+        ("larger", False, resize(width, height)),
+        ("restart", False, ["vid_restart", "wait 60"]),
+        ("othermap", True, ["g_stopTime 0", f"map {other}", "wait 90"]),
+        ("mapagain", True, ["g_stopTime 0", f"map {map_name}", "wait 90"]),
+    ]
+
+
+def lifetime_script(events, place: str, weapon: str, shapes: int) -> list[str]:
+    cheats = ["god", "notarget", "noclip", "give all", "wait 10"]
+    modern, classic = path_commands(True, shapes), path_commands(False, shapes)
+    lines = ["wait 90", *cheats, *freeze_commands(place, weapon), *modern, "wait 20"]
+    for name, restarted, commands in events:
+        lines += commands
+        if restarted:
+            lines += cheats + freeze_commands(place if name == "mapagain" else "", weapon)
+        lines += ["wait 10"] + shot(f"{name}_modern") + report(f"{name}_modern")
+        lines += classic + ["wait 6"] + shot(f"{name}_arb2") + modern + ["wait 10"]
+    return lines + ["g_stopTime 0", "wait 4", "quit"]
+
+
 def log_failures(log: str) -> list[str]:
     # One line for each kind: the driver repeats a warning with other object names
     kinds: dict[str, list[str]] = {}
@@ -421,6 +462,39 @@ def run_images(args, map_key: str, shadow: str) -> dict[str, object]:
     return {"case": f"{map_key}-{shadow}", "exit": code, "failures": failures, "views": results}
 
 
+def run_lifetimes(args, map_key: str, shadow: str) -> dict[str, object]:
+    map_name, views = VIEWS[map_key]
+    view, place = next(entry for entry in views if not args.view or entry[0] in args.view)
+    weapon = (args.weapon or ("machinegun",))[0]
+    cvars = {**SHADOW_MODES[shadow], "r_customWidth": args.width, "r_customHeight": args.height,
+             "r_windowWidth": args.width, "r_windowHeight": args.height,
+             "r_glDebugContext": int(args.gl_debug), "r_glDebugOutput": 1, "r_glDebugSynchronous": int(args.gl_debug)}
+    cvars.update(dict(item.split("=", 1) for item in args.set))
+    save = args.output / f"lifetimes-{map_key}-{shadow}"
+    events = lifetime_events(map_name, args.width, args.height)
+    code, log = run_client(args.binary, save, args.basepath, map_name, cvars,
+                           lifetime_script(events, place, weapon, args.shapes), args.timeout)
+    failures = log_failures(log)
+    if code != 0:
+        failures.append(f"client exit {code}")
+    shots = save / "baseoq4" / "screenshots"
+    results = []
+    for name, _, _ in events:
+        files = [shots / f"{name}_{path}.tga" for path in ("arb2", "modern")]
+        if not all(path.is_file() for path in files):
+            failures.append(f"{name}: a capture is missing")
+            continue
+        state = ownership(section(log, f"{name}_modern"))
+        entry = {"name": name, "shown": compare(*files), "owner": state}
+        results.append(entry)
+        if state["executed"] != 1 or state["composed"] != 1:
+            failures.append(f"{name}: frame not owned: decline={state['decline']} refusal={state['refusal']} "
+                            f"blocker={state['blocker']}")
+        if entry["shown"]["mean"] > args.max_mean:
+            failures.append(f"{name}: mean difference {entry['shown']['mean']}")
+    return {"case": f"lifetimes-{map_key}-{shadow}-{view}", "exit": code, "failures": failures, "events": results}
+
+
 def parse_variant(text: str) -> tuple[str, dict[str, str]]:
     name, _, settings = text.partition(":")
     values = dict(item.split("=", 1) for item in settings.split(",") if item)
@@ -511,6 +585,9 @@ def print_case(result: dict[str, object]) -> None:
               f"viewmodel={entry['owner']['viewmodel']} lights={entry['owner']['lights']} "
               f"rollback={'same' if entry['rollbackIdentical'] else 'DIFFERS'} "
               f"after={'same' if entry['afterIdentical'] else 'DIFFERS'}")
+    for entry in result.get("events", ()):
+        print(f"  {entry['name']:10s} {entry['shown']['pixels']:8d} px  mean {entry['shown']['mean']:.4f} "
+              f"max {entry['shown']['max']:3d}  owned={entry['owner']['executed']} viewmodel={entry['owner']['viewmodel']}")
     if "identity" in result:
         entries = result["identity"]
         single = sum(len(entry["sha256"]["unmodified"]) == 1 for entry in entries)
@@ -553,6 +630,7 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--max-mean", type=float, default=0.6, help="largest accepted mean channel difference, 0-255")
     parser.add_argument("--gl-debug", action="store_true")
+    parser.add_argument("--lifetimes", action="store_true")
     parser.add_argument("--timings", action="store_true")
     parser.add_argument("--variant", action="append", default=[], type=parse_variant, metavar="NAME:CVAR=VALUE[,...]")
     parser.add_argument("--runs", type=int, default=3, help="runs of each client for --baseline")
@@ -567,7 +645,8 @@ def main() -> int:
     results = []
     for map_key in args.map or list(VIEWS):
         for shadow in args.shadows or ("unshadowed", "shadowmap"):
-            run = run_timings if args.timings else run_identity if args.baseline else run_images
+            run = (run_timings if args.timings else run_lifetimes if args.lifetimes
+                   else run_identity if args.baseline else run_images)
             results.append(run(args, map_key, shadow))
             print_case(results[-1])
             sys.stdout.flush()

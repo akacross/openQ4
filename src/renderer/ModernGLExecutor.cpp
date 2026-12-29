@@ -1153,6 +1153,8 @@ static void R_ModernGLExecutor_InvalidateSubmitStateMemos( void ) {
 	rg_modernGLSubmitUniformMemo.classicLightingUnit4Bound = false;
 	rg_modernClassicPrimitiveMemo.valid = false;
 	rg_modernGLDepthRangeKnown = false;
+	// ARB2's receivers turn depth comparison on in the same shadow textures.
+	memset( rg_modernGLShadowCompareCleared, 0, sizeof( rg_modernGLShadowCompareCleared ) );
 }
 
 static bool R_ModernGLExecutor_SubmitUniform4fChanged( bool &cachedValid, float cached[4], const float value[4] ) {
