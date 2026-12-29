@@ -693,6 +693,24 @@ overflows (`ClassicInteractionDomain.h`).
     path on through image, declaration and shader reloads, two resizes, a
     `vid_restart` and two map changes (`--lifetimes`), and compares the client
     without the path with an unmodified one (`--baseline`).
+  - **More views, same build.** Weapon shown, mean difference out of 255, all
+    owned with 0 failures: stencil shadows on `airdefense1` (`0.08`, firing
+    `0.46`) and `hub2` (`0.01-0.04`), three other places on `q4dm1`
+    (`0.02-0.48`), `mp/q4dm6` (`0.34`, hidden `0.57`) and `game/waste` (`0.03`),
+    and bloom, SSAO and tone mapping on `hub2` (`0.07-0.08`). The start of
+    `game/airdefense2` declines with `baked-light-stage:<material>`, and
+    `r_useScissor 0` with `no-scissor`; both are then drawn as ARB2 draws them,
+    byte for byte.
+  - **Known differences.** Both are older than this work.
+    - With `r_shadows 0`, ARB2 still keeps a shadow-casting light with a prelight
+      model out of areas its portal flow does not reach
+      (`r_useLightPortalFlow 1`). The single pass knows a light's volume and
+      scissor but not its areas, so it lights such a surface: at the `q4dm1`
+      spawn, a strip above a door reads `69` instead of `29`. With shadow maps the
+      strip matches. Below it, the glow of a red light is up to about 20 levels
+      weaker; the cause of that is not known.
+    - At `r_screenFraction 70` the modern frame is slightly softer than ARB2's
+      (`0.41` in `airdefense1`).
   - **Laboratory.** Its references are ARB2 frames, and ARB2 draws the volumetric
     haze a hardware preset may enable while a modern-owned view declines it, which
     showed as 5 to 8 levels in every pair. The laboratory now pins
