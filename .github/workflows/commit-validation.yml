@@ -2435,6 +2435,21 @@ jobs:
               --output-dir .tmp/renderer-validation/sync-window-ops
           fi
 
+      # Android's renderer. No other pull-request lane compiles it, so a constant
+      # or function that only desktop OpenGL has would otherwise pass unseen.
+      - name: Build the OpenGL ES renderer module
+        if: matrix.artifact_suffix == 'x64-clang-no-libdecor-wayland-only'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y libegl-dev libgles-dev
+          bash tools/build/meson_setup.sh setup builddir-gles . \
+            --buildtype=debugoptimized \
+            -Dplatform_backend=sdl3 \
+            -Dlinux_x11=disabled \
+            -Dbuild_renderer_gles=enabled
+          bash tools/build/meson_setup.sh compile -C builddir-gles renderer-gles_x64
+
       - name: Run Linux x64 dedicated server smoke
         if: matrix.artifact_suffix == 'x64-libdecor'
         shell: bash
