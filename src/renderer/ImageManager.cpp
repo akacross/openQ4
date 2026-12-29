@@ -55,6 +55,12 @@ bool R_IsMutableRenderImageName( const char *name ) {
 	if ( name == NULL || name[0] == '\0' ) {
 		return false;
 	}
+	// Material classification asks this of every stage image. Every name below
+	// starts with one of these letters, and few texture paths do.
+	const char first = idStr::ToLower( name[0] );
+	if ( first != '_' && first != 'b' && first != 'd' ) {
+		return false;
+	}
 	static const char *prefixes[] = {
 		"_cinematic", "_scratch", "_accum",
 		"_reflectionRender", "_refractionRender", "_mirrorRender",

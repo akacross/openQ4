@@ -1748,6 +1748,8 @@ const int SHARED_FAULT_INJECT_DETAIL = 9000;	// failure detail recorded for an i
 extern idCVar r_vkShadowFallbackTest;	// diagnostic-only forced Vulkan unshadowed receiver fallback
 extern idCVar r_rendererModernLightingParity;	// diagnostic override forcing lighting-ownership parity contracts proven
 extern idCVar r_rendererModernClassicShapes;	// REN-02 rollback mask for corridor-owned classic shapes
+extern idCVar r_rendererMaterialRecordReuse;	// keep compiled material records between modern frames
+extern idCVar r_rendererModernSceneTarget;	// always use the modern frame's intermediate light and scene targets
 const int MODERN_CLASSIC_SHAPE_STAGES = 1;	// stage transforms on cutouts and baked-light receivers
 const int MODERN_CLASSIC_SHAPE_STENCIL_SHADOWS = 2;	// stencil-shadowed lights
 const int MODERN_CLASSIC_SHAPE_OVERLAYS = 4;	// additive ambient overlay stages, drawn by ARB2 over the composed frame
@@ -1758,7 +1760,8 @@ const int MODERN_CLASSIC_SHAPE_SHADOW_MAPPED = 64;	// shadow-mapped lights drawn
 const int MODERN_CLASSIC_SHAPE_FOG_BLEND_OVERLAYS = 128;	// defer fog/blend lights after pre-fog overlays and unlit ambient surfaces
 const int MODERN_CLASSIC_SHAPE_BAKED_ORDER_DECALS = 256;	// defer baked light-grid pass after pre-fog modulating decals
 const int MODERN_CLASSIC_SHAPE_CLUSTERED_FORWARD = 512;	// evaluate eligible classic interactions in single-pass clustered forward+
-const int MODERN_CLASSIC_SHAPE_ALL = 1023;
+const int MODERN_CLASSIC_SHAPE_DEPTH_HACK = 1024;	// view weapons and entities that squash or offset their depth
+const int MODERN_CLASSIC_SHAPE_ALL = 2047;
 extern idCVar r_rendererOwnershipCompose;	// REN-02 step 5: compose the aggregate executor with the shared world domains
 extern idCVar r_rendererModernAutoPromote;	// allow gated default modern-visible promotion
 extern idCVar r_rendererPromotionEvidence;	// Phase 8 evidence token required before auto-promotion

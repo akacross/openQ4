@@ -1,6 +1,5 @@
 /*
-===========================================================================
-
+====================================================================
 Doom 3 GPL Source Code
 Copyright (C) 1999-2011 id Software LLC, a ZeniMax Media company.
 
@@ -23,20 +22,17 @@ In addition, the Doom 3 Source Code is also subject to certain additional terms.
 
 If you have questions concerning this license or the applicable additional terms, you may contact in writing id Software LLC, c/o ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
-===========================================================================
-*/
+====================================================================*/
 
 #ifndef __MATERIAL_H__
 #define __MATERIAL_H__
 #include "RendererConsumedPolicy.h"
 
 /*
-===============================================================================
-
+========================================================================
 	Material
 
-===============================================================================
-*/
+========================================================================*/
 
 class idImage;
 class idCinematic;
@@ -710,7 +706,10 @@ public:
 		if (stage.newStage != NULL || stage.texture.cinematic != NULL || stage.texture.dynamic != DI_STATIC) {
 			return false;
 		}
-		stage.texture.image = image;
+		if (stage.texture.image != image) {
+			stage.texture.image = image;
+			runtimeRevision++;
+		}
 		return true;
 	}
 
@@ -877,10 +876,10 @@ public:
 	const char* GetRenderBump() const { return renderBump; };
 
 	// set specific material flag(s)
-	void				SetMaterialFlag(const int flag) const { materialFlags |= flag; }
+	void				SetMaterialFlag(const int flag) const { if ((materialFlags & flag) != flag) { materialFlags |= flag; runtimeRevision++; } }
 
 	// clear specific material flag(s)
-	void				ClearMaterialFlag(const int flag) const { materialFlags &= ~flag; }
+	void				ClearMaterialFlag(const int flag) const { if ((materialFlags & flag) != 0) { materialFlags &= ~flag; runtimeRevision++; } }
 
 	// test for existance of specific material flag(s)
 	bool				TestMaterialFlag(const int flag) const { return (materialFlags & flag) != 0; }
@@ -902,7 +901,11 @@ public:
 	// this is only used by the gui system to force sorting order
 	// on images referenced from tga's instead of materials. 
 	// this is done this way as there are 2000 tgas the guis use
-	void				SetSort(float s) const { sort = s; };
+	void				SetSort(float s) const { if (sort != s) { sort = s; runtimeRevision++; } }
+
+	// Moves when anything above is changed after the parse. Together with
+	// R_MaterialDeclGeneration() it tells a cached copy that it is out of date.
+	uint32_t			GetRuntimeRevision(void) const { return runtimeRevision; }
 
 	// DFRM_NONE, DFRM_SPRITE, etc
 	deform_t			Deform(void) const { return deform; }
@@ -1150,6 +1153,7 @@ private:
 	unsigned char		autoPBRStageProperties;
 	unsigned long long	autoPBRSignature;
 	bool				parsedOwnText = false;		// the last parse read the declaration, not the default a purge leaves; survives CommonInit
+	mutable uint32_t	runtimeRevision = 0;		// sort, flags, gui or stage image changed outside the parse
 };
 
 // Parser-free regression hook for custom GLSL receiver compatibility helpers.
