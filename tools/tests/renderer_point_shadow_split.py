@@ -70,7 +70,7 @@ def pbr_fixture() -> dict[str, bytes]:
 
 def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: dict | None = None,
                validation: int = 1, size: tuple[int, int] = (960, 540), timeout: int = 240,
-               map_name: str = MAP, next_map_lines: list[str] | None = None) -> tuple[int | str, str]:
+               map_name: str = MAP, later_maps: tuple[list[str], ...] = ()) -> tuple[int | str, str]:
     if save.exists():
         shutil.rmtree(save)
     game = save / "baseoq4"
@@ -79,8 +79,8 @@ def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: d
     for path, payload in pbr_fixture().items():
         (save / path).parent.mkdir(parents=True, exist_ok=True)
         (save / path).write_bytes(payload)
-    if next_map_lines:
-        (game / "pointsplit2.cfg").write_text("\n".join(next_map_lines) + "\n", encoding="utf-8")
+    for number, commands in enumerate(later_maps, 2):
+        (game / f"pointsplit{number}.cfg").write_text("\n".join(commands) + "\n", encoding="utf-8")
     values = {
         "fs_savepath": save, "fs_devpath": save, "fs_game": "baseoq4", "logFile": 2,
         "logFileName": "logs/pointsplit.log", "developer": 1, "com_allowConsole": 1,
@@ -486,12 +486,17 @@ def switch_under_change(script: Script) -> None:
     comes and goes stands between them: when it is gone, nothing else in the
     cube reaches that face, and depth left behind there would shadow the live
     crate for good."""
+    blocker = crate("switch_blocker", "1262 2090 106")
     script.add("r_singleLight -1", "r_shadowMapStaticCutouts 0", "g_stopTime 0", "com_fixedTic 0",
-               "com_maxfps 0", "com_hiddenWindowCap 0", "setviewpos 1190 2020 100 0 36 0",
-               'testPointLight 90 origin "1240 2090 120" _color "1 1 1"',
-               crate("switch_receiver", "1310 2090 106") + f" shader {LIVE}", "waitMsec 1000")
+               "com_maxfps 0", "com_hiddenWindowCap 0", "setviewpos 1230 2150 100 0 -39 0",
+               'testPointLight 90 origin "1235 2090 120" _color "1 1 1"',
+               crate("switch_receiver", "1318 2090 106") + f" shader {LIVE}", "waitMsec 1000")
+    # the picture with the crate and without its shadow
+    script.add(f"{blocker} noshadows 1", "waitMsec 700", "g_stopTime 1", "wait 5")
+    script.capture("switch_unblocked")
+    script.add("remove switch_blocker", "g_stopTime 0", "wait 5")
     for turn in range(SWITCH_TURNS):
-        script.add("g_stopTime 0", crate("switch_blocker", "1275 2090 106"), "waitMsec 200")
+        script.add("g_stopTime 0", blocker, "waitMsec 200")
         for step in range(120):
             script.add(f"r_shadowMapPointFaceCache {step % 2}")
             if turn % 3 == 2:
@@ -500,7 +505,9 @@ def switch_under_change(script: Script) -> None:
             script.add("wait 1")
         script.add("r_shadowMapPointFaceCache 1", f"{SPLIT} 0", f"{TIER} 0", "wait 5")
         if turn == 0:
+            script.add("g_stopTime 1", "wait 5")
             script.capture("switch_blocked")
+            script.add("g_stopTime 0")
         script.add("remove switch_blocker", "wait 5", "g_stopTime 1", "waitMsec 400")
         script.capture(f"switch{turn}")
         script.capture(f"switch{turn}_fresh", "r_shadowMapStaticCache 0")
@@ -523,32 +530,37 @@ def case_lifetime(binary: Path, api: str, out: Path) -> dict:
         script.capture("restarted", settle=30)
         script.capture("restarted_compose", f"{SPLIT} 0")
         switch_under_change(script)
+        # to another map and back: the lamp has its old index and origin, and
+        # other casters
         script.add(f"{SPLIT} 1", "r_singleLight -1", "echo PSPLIT_MAPCHANGE",
                    "set g_autoExecAfterMapLoad pointsplit2.cfg", "devmap game/airdefense1")
-        second = Script()
-        second.capture("next_map", "waitMsec 1500", "g_stopTime 1", "waitMsec 700", settle=60)
-        second.capture("next_map_fresh", "r_shadowMapStaticCache 0", f"{SPLIT} 0", settle=30)
+        away = ["wait 60", "set g_autoExecAfterMapLoad pointsplit3.cfg", f"devmap game/{MAP}"]
+        back = Script()
+        mover_scene(back)
+        back.add("remove split_static0", "g_stopTime 0", "wait 5", "g_stopTime 1", "waitMsec 700")
+        back.capture("returned", settle=30)
+        back.capture("returned_fresh", "r_shadowMapStaticCache 0", f"{SPLIT} 0")
         save = out / f"{api}-lifetime{'' if thread is None else thread}"
-        code, text = run_client(binary, api, save, script.lines, next_map_lines=second.finish(), timeout=300,
+        code, text = run_client(binary, api, save, script.lines, later_maps=(away, back.finish()), timeout=300,
                                 cvars={} if thread is None else {"r_vkRenderThread": thread})
         saves.append(str(save))
         name = "" if thread is None else f"r_vkRenderThread {thread}: "
         problems += [name + p for p in log_problems(code, text)]
-        for label in ("before", "resized", "restarted"):
+        for label in ("before", "resized", "restarted", "returned"):
             rows = section(text, label)
             counters[f"{name}{label}"] = rows[-1] if rows else {}
             if not rows or not rows[-1]["splitPasses"] or rows[-1]["staticCopies"]:
                 problems.append(f"{name}{label}: {rows[-1] if rows else 'no report'}")
-        missing = [label for label in script.labels + second.labels if digest(save, label).startswith("missing")]
+        missing = [label for label in script.labels + back.labels if digest(save, label).startswith("missing")]
         if missing:
             problems.append(f"{name}missing captures: {missing}")
             continue
         for label, reference in (("resized", "resized_compose"), ("restarted", "restarted_compose"),
                                  *((f"switch{turn}", f"switch{turn}_fresh") for turn in range(SWITCH_TURNS)),
-                                 ("next_map", "next_map_fresh")):
+                                 ("returned", "returned_fresh")):
             judge_pair(problems, counters, f"{name}{label}/{reference}", image(save, label), image(save, reference),
                        0.02, 0.0005)
-        blocked = difference(image(save, "switch_blocked"), image(save, "switch0_fresh"))
+        blocked = difference(image(save, "switch_blocked"), image(save, "switch_unblocked"))
         if blocked["visible"] < 0.002:
             problems.append(f"{name}the crate's shadow does not show on the live one: {blocked}")
     return {"problems": problems, "counters": counters, "save": saves}
