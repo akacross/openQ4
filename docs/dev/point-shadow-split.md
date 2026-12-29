@@ -37,6 +37,12 @@ filter's reach, runs the filter on the static cube alone and never reads the
 movers cube. A box around or beside the light, or one without usable bounds,
 covers every direction.
 
+On OpenGL the split receiver is a program with one filter kernel in it, chosen
+by `PointShadowSplit_FilterKernel` as the ordinary receiver's uniforms choose
+it, and compiled again when a filter setting changes the choice. With every
+kernel inlined for each cube, the NVIDIA compiler gave up inlining and the
+receiver cost twice as much.
+
 Local and global ownership is kept by construction: each receiver pass has its
 own resident cube and draws only its own live chains into its movers cube, so a
 `noSelfShadow` caster stays out of its own receivers.
@@ -98,6 +104,34 @@ Vulkan shadow point cubes: ...the same fields...
 
 `declined` lists `reason:passes` for lights that took the copy.
 
+## Cost
+
+GPU frame time, median of 270 frames, option off, on and off again in one
+session. RTX 4060 Laptop, Windows, 1280x720, eight lamps over a crate and a
+mover each, 29 December 2026. "Together" is lamps that overlap, so most
+receivers read both cubes; "apart" is lamps that reach their own mover alone.
+Medium and ultra are the cubes and filters of those shadow presets (512 with
+nine taps, 1024 with thirteen).
+
+| Scene | OpenGL off / on / off | Vulkan off / on / off |
+|---|---|---|
+| Together, medium | 4.72 / 4.00 / 4.69 ms | 2.33 / 2.10 / 2.33 ms |
+| Together, ultra | 8.28 / 6.19 / 7.90 ms | 7.43 / 6.46 / 7.43 ms |
+| Apart, medium | 3.24 / 2.93 / 3.23 ms | 1.74 / 1.84 / 1.83 ms |
+| Apart, ultra | 4.70 / 4.26 / 4.71 ms | 4.47 / 3.59 / 4.47 ms |
+
+The saving is the copy, six faces read and written a pass; the receivers pay a
+part of it back. Medium cubes with the lamps apart show none on Vulkan beyond
+the difference between the two runs without it. A smaller movers cube
+(`r_shadowMapPointSplitTier`) saved memory but no further time here. A
+hand-set filter of five taps, which no preset gives point lights, cost OpenGL
+more than the copy where most receivers read both cubes (seen on a busy
+machine only).
+
+Per-face refreshes, eight lamps whose cubes change at once: the frame that
+refreshes them costs 1.4 ms more than its neighbours on OpenGL with all six
+faces and 0.37 ms with the changed ones, 0.23 and 0.16 ms on Vulkan.
+
 ## Platforms
 
 OpenGL ES and the Apple OpenGL 2.1 corridor have no point-cube cache with
@@ -110,7 +144,7 @@ translucent moments, name the movers cube.
 | Harness | Covers |
 |---|---|
 | `tools/tests/native/PointShadowSplitCoreTest.cpp` | Movers size and bias, the cones against sampled points of every box in many orders, face keys under added, moved, reordered and removed casters. |
-| `tools/tests/renderer_point_shadow_split.py` | Doors, a character, a projectile and a `noSelfShadow` crate through one lamp, split against fresh renders; every filter mode, volumetrics and each named fallback; per-face refreshes against six-face renders; resize, `vid_restart`, map change and the Vulkan render threads; defaults against another runtime; GPU cost. |
+| `tools/tests/renderer_point_shadow_split.py` | Doors, a character, a projectile and a `noSelfShadow` crate through one lamp, split against fresh renders, with classic and native PBR receivers; every filter kernel, volumetrics and each named fallback; that the split moves the two backends no further apart; per-face refreshes against six-face renders; resize, `vid_restart`, map change and the Vulkan render threads; defaults against another runtime; GPU cost with the shadow presets' cubes and filters. |
 | `tools/tests/renderer_shadow_motion_qualification.py --cases split` | The outdoor motion tour with both options on: warm frames against fresh ones at every pose. |
 
 ```text
