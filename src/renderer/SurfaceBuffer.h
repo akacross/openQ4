@@ -145,7 +145,7 @@ bool		R_SurfaceBuffer_EnsureTarget( surfaceBufferImages_t &images, surfaceBuffer
 // The surface image over sceneDepth, or with NULL over a depth of its own.
 bool		R_SurfaceBuffer_EnsureSurface( surfaceBufferImages_t &images, idImage *sceneDepth, int width, int height );
 // The surface image alone, for an owner that binds it beside attachments no
-// render texture describes.
+// render texture describes; a depth of its own is no longer needed then.
 bool		R_SurfaceBuffer_EnsureSurfaceImage( surfaceBufferImages_t &images, int width, int height );
 bool		R_SurfaceBuffer_EnsureHistory( surfaceBufferImages_t &images, int history, int slot, int width, int height );
 void		R_SurfaceBuffer_FreeHistory( surfaceBufferImages_t &images, int history );

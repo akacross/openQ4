@@ -836,7 +836,7 @@ bool R_SurfaceBuffer_EnsureTarget( surfaceBufferImages_t &images, surfaceBufferT
 	return target.target != NULL && target.target->EnsureDeviceHandle();
 }
 
-bool R_SurfaceBuffer_EnsureSurfaceImage( surfaceBufferImages_t &images, int width, int height ) {
+static bool R_SurfaceBuffer_EnsureSurfaceColor( surfaceBufferImages_t &images, int width, int height ) {
 	idImage *image = R_SurfaceBuffer_ScratchImage( images, "_surfaceBuffer", FMT_RGBA16F, width, height );
 	if ( image == NULL ) {
 		return false;
@@ -848,8 +848,21 @@ bool R_SurfaceBuffer_EnsureSurfaceImage( surfaceBufferImages_t &images, int widt
 	return image->IsLoaded();
 }
 
+static void R_SurfaceBuffer_FreeOwnDepth( surfaceBufferImages_t &images ) {
+	if ( images.ownDepth != NULL ) {
+		R_SurfaceBuffer_FreeRenderTexture( images.surface.target );
+		R_SurfaceBuffer_FreeImage( images.ownDepth );
+		images.boundDepth = NULL;
+	}
+}
+
+bool R_SurfaceBuffer_EnsureSurfaceImage( surfaceBufferImages_t &images, int width, int height ) {
+	R_SurfaceBuffer_FreeOwnDepth( images );
+	return R_SurfaceBuffer_EnsureSurfaceColor( images, width, height );
+}
+
 bool R_SurfaceBuffer_EnsureSurface( surfaceBufferImages_t &images, idImage *sceneDepth, int width, int height ) {
-	if ( !R_SurfaceBuffer_EnsureSurfaceImage( images, width, height ) ) {
+	if ( !R_SurfaceBuffer_EnsureSurfaceColor( images, width, height ) ) {
 		return false;
 	}
 	idImage *depth = sceneDepth;
@@ -858,9 +871,8 @@ bool R_SurfaceBuffer_EnsureSurface( surfaceBufferImages_t &images, idImage *scen
 		if ( depth == NULL ) {
 			return false;
 		}
-	} else if ( images.ownDepth != NULL ) {
-		R_SurfaceBuffer_FreeRenderTexture( images.surface.target );
-		R_SurfaceBuffer_FreeImage( images.ownDepth );
+	} else {
+		R_SurfaceBuffer_FreeOwnDepth( images );
 	}
 	if ( images.boundDepth != depth ) {
 		R_SurfaceBuffer_FreeRenderTexture( images.surface.target );
@@ -992,15 +1004,23 @@ void R_SurfaceBuffer_Report( const surfaceBufferStatus_t &status ) {
 	surfaceStatusSet = true;
 }
 
+static int R_SurfaceBuffer_CountHistories( const surfaceBufferImages_t &images, int history ) {
+	int count = 0;
+	for ( int slot = 0; slot < SURFACE_HISTORY_SLOTS; slot++ ) {
+		count += images.history[history].frames[slot][0].images[0] != NULL ? 1 : 0;
+	}
+	return count;
+}
+
 void R_SurfaceBuffer_CountBytes( const surfaceBufferImages_t &images, surfaceBufferStatus_t &status ) {
 	surfaceUse_t use;
-	use.ownDepth = status.ownDepth;
+	use.ownDepth = images.ownDepth != NULL;
 	use.occlusion = images.occlusion.image != NULL;
 	use.halfOcclusion = R_SSAOHalfResolution();
-	use.occlusionHistory = images.history[SURFACE_HISTORY_OCCLUSION].frames[0][0].images[0] != NULL;
+	use.occlusionHistories = R_SurfaceBuffer_CountHistories( images, SURFACE_HISTORY_OCCLUSION );
 	use.reflection = images.reflection.images[0] != NULL;
 	use.halfReflection = R_SurfaceBuffer_HalfReflection();
-	use.reflectionHistory = images.history[SURFACE_HISTORY_REFLECTION].frames[0][0].images[0] != NULL;
+	use.reflectionHistories = R_SurfaceBuffer_CountHistories( images, SURFACE_HISTORY_REFLECTION );
 	status.bytes = MemoryEstimate( status.targetWidth, status.targetHeight, use );
 }
 
@@ -1009,6 +1029,7 @@ void R_SurfaceBuffer_Info_f( const idCmdArgs &args ) {
 #if defined( OPENQ4_RENDERER_GLES_MODULE )
 	common->Printf( "surface buffer: opengl-es-module, 0 bytes\n" );
 #else
+	R_RenderThread_Sync( "surface buffer status" );
 	if ( !surfaceStatusSet ) {
 		common->Printf( "surface buffer: %s, no view has asked for it; 0 bytes\n", r_surfaceBuffer.GetBool() ? "on" : "off" );
 		return;

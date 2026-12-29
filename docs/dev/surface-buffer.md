@@ -206,7 +206,8 @@ and `texgen reflect` draw the room's cube instead of their own: windows, and the
 few items and characters that have such a stage.
 
 A cube has one viewpoint and no parallax correction: it gives a room its
-colors, not the exact place of its lamps. One cube is loaded at a time.
+colors, not the exact place of its lamps. A room's cube loads when a view first
+stands in it and stays loaded until the map changes.
 
 ## Where it does not apply
 

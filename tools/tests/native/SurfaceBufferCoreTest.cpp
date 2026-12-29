@@ -248,8 +248,13 @@ static void TestReport() {
 	use.reflection = use.halfReflection = true;
 	const size_t reflecting = MemoryEstimate( 1920, 1080, use );
 	CHECK( reflecting - plain == (size_t)4 * 960 * 540 * 8, "half-size reflections add four images" );
-	use.reflectionHistory = true;
+	use.reflectionHistories = 1;
 	CHECK( MemoryEstimate( 1920, 1080, use ) - reflecting == (size_t)4 * 960 * 540 * 8, "their history adds four more" );
+	use.reflectionHistories = use.occlusionHistories = 2;
+	CHECK( MemoryEstimate( 1920, 1080, use ) - reflecting == (size_t)2 * ( 4 + 4 ) * 960 * 540 * 8, "each eye keeps histories of its own" );
+	use.ownDepth = true;
+	CHECK( MemoryEstimate( 1920, 1080, use ) - reflecting == (size_t)2 * ( 4 + 4 ) * 960 * 540 * 8 + 1920 * 1080 * 4, "a depth of its own counts too" );
+	use.ownDepth = false;
 	use.occlusion = use.reflection = false;
 	CHECK( MemoryEstimate( 1920, 1080, use ) == (size_t)16588800 + 11130240, "without a consumer only the buffer is left" );
 }

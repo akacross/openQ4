@@ -375,10 +375,10 @@ struct surfaceUse_t {
 	bool	ownDepth;
 	bool	occlusion;
 	bool	halfOcclusion;
-	bool	occlusionHistory;
+	int		occlusionHistories;		// one per eye that keeps any
 	bool	reflection;
 	bool	halfReflection;
-	bool	reflectionHistory;
+	int		reflectionHistories;
 };
 
 // Bytes of every image the surface path owns for targets of this size.
@@ -396,11 +396,11 @@ inline size_t MemoryEstimate( int targetWidth, int targetHeight, const surfaceUs
 	// is four more.
 	if ( use.occlusion ) {
 		bytes += (size_t)ScaledExtent( targetWidth, use.halfOcclusion ) * ScaledExtent( targetHeight, use.halfOcclusion )
-			* 8 * ( use.occlusionHistory ? 6 : 2 );
+			* 8 * ( 2 + 4 * use.occlusionHistories );
 	}
 	if ( use.reflection ) {
 		bytes += (size_t)ScaledExtent( targetWidth, use.halfReflection ) * ScaledExtent( targetHeight, use.halfReflection )
-			* 8 * ( use.reflectionHistory ? 8 : 4 );
+			* 8 * ( 4 + 4 * use.reflectionHistories );
 	}
 	return bytes;
 }

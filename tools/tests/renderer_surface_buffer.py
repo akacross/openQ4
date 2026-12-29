@@ -155,6 +155,9 @@ LIFECYCLE = [
     ('msaa-half', ['r_ssaoResolution 2']),
     ('scaled', ['r_multiSamples 0', 'r_ssaoResolution 0', 'vid_restart', 'r_resolutionScaleMode 1', 'r_screenFraction 67']),
     ('unscaled', ['r_screenFraction 100']),
+    # The game rebuilds its targets for a new sample count without a restart.
+    ('msaa-live', ['r_multiSamples 4']),
+    ('msaa-live-off', ['r_multiSamples 0']),
     ('off', ['r_surfaceBuffer 0']),
     ('on', ['r_surfaceBuffer 1']),
     ('taa', ['r_temporalAA 1']),
@@ -479,6 +482,8 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
             failures.append(f'missing capture {name}')
             continue
         report[name] = {'size': image.shape[1::-1], 'state': state(result, name).split('\n')}
+        if name in ('msaa', 'msaa-live') and ', own depth' not in state(result, name):
+            failures.append(f'{name}: the scene is not multisampled: {state(result, name)[:300]!r}')
         if name != 'off':
             failures += undrawn(result, name, history=True)
             cube = 'none' if name == 'other-map' else 'yes'
@@ -486,7 +491,10 @@ def run_lifecycle(args, backend: str, pose_name: str) -> dict:
                 failures.append(f'{name}: no reflections with a history and room cube {cube}: {state(result, name)[:300]!r}')
         elif 'drawn' in state(result, name) or ' 0 bytes' not in state(result, name):
             failures.append(f'{name}: the buffer kept its images: {state(result, name)[:200]!r}')
-        if name in ('restart', 'resized', 'unscaled', 'on', 'taa-off'):
+        if name in ('restart', 'resized', 'unscaled', 'msaa-live-off', 'on', 'taa-off'):
+            kept = [re.search(r', (\d+) bytes', state(result, which)) for which in ('first', name)]
+            if not all(kept) or kept[0].group(1) != kept[1].group(1):
+                failures.append(f'{name}: the buffer keeps other images than at first: {state(result, name)[:120]!r}')
             difference = float(np.abs(image - first).mean()) if image.shape == first.shape else 255.0
             report[name]['meanAbsAgainstFirst'] = round(difference, 3)
             if difference > 1.0:
