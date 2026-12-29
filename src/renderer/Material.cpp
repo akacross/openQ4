@@ -410,7 +410,6 @@ idMaterial::idMaterial() : imagePolicyIdentity(R_ImagePolicyNewResourceIdentity(
 	// we put this here instead of in CommonInit, because
 	// we don't want it cleared when a material is purged
 	surfaceArea = 0;
-	parsedOwnText = false;
 }
 
 /*

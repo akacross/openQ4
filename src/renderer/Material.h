@@ -1133,7 +1133,7 @@ private:
 	unsigned char		autoPBRDecline;
 	unsigned char		autoPBRStageProperties;
 	unsigned long long	autoPBRSignature;
-	bool				parsedOwnText;				// the last parse read the declaration, not the default a purge leaves; survives CommonInit
+	bool				parsedOwnText = false;		// the last parse read the declaration, not the default a purge leaves; survives CommonInit
 };
 
 // Parser-free regression hook for custom GLSL receiver compatibility helpers.

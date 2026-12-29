@@ -618,10 +618,6 @@ def front(name: str) -> list[str]:
     return [f"setviewpos {CAMERAS['front']}", "wait 12", *shot(name)]
 
 
-def looked_up(text: str) -> list[int]:
-    return [int(count) for count in re.findall(r"sidecar files: (\d+) diffuse maps looked up", text)]
-
-
 def resize(args: argparse.Namespace, width: int, height: int) -> list[str]:
     return [f"set r_customWidth {width}", f"set r_customHeight {height}", f"set r_windowWidth {width}", f"set r_windowHeight {height}",
             "vid_restart partial", "wait 40"]
@@ -655,12 +651,13 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
                 (folder / f"{name}.tga").unlink()
 
         save = room_save(out, compiled, f"{label}/live", {})
-        # a material the map does not use, with the diffuse map of one it does
+        # a material the map does not use, with the diffuse map of one it does and that gets a map later
         with (save / "baseoq4/materials/openq4_autopbr_fixture.mtr").open("a", encoding="utf-8", newline="") as decls:
-            decls.write(fixture_material("plain").replace(f"{PREFIX}/plain\n", f"{PREFIX}/spare\n", 1))
-        lines = [*ROOM_START, "pbrAuto status", f"pbrAuto show {PREFIX}/spare", "wait 5", "pbrAuto status", *front("empty"),
-                 # a file added under a running game changes nothing until something asks again
-                 "echo AUTOPBR_ADD", hold, *front("unasked"), "pbrAuto reload", "wait 8", "pbrAuto status", *front("added"),
+            decls.write(fixture_material("packed").replace(f"{PREFIX}/packed\n", f"{PREFIX}/spare\n", 1))
+        lines = [*ROOM_START, "pbrAuto status", *front("empty"),
+                 # a file added under a running game changes nothing until something asks again,
+                 # and the first use of another material with that diffuse map does not ask
+                 "echo AUTOPBR_ADD", hold, f"pbrAuto show {PREFIX}/spare", "wait 8", "pbrAuto status", *front("unasked"), "pbrAuto reload", "wait 8", "pbrAuto status", *front("added"),
                  "echo AUTOPBR_SMOOTH", hold, "reloadImages", "wait 12", *front("smooth"),
                  "echo AUTOPBR_REMOVE", hold, "reloadImages", "wait 12", "pbrAuto status", *front("removed"),
                  "echo AUTOPBR_AGAIN", hold, "reloadDecls all", "wait 12", "pbrAuto status", *front("decls"),
@@ -670,14 +667,12 @@ def case_reload(args: argparse.Namespace, out: Path, failures: Failures, report:
             {"AUTOPBR_ADD": add, "AUTOPBR_SMOOTH": smooth, "AUTOPBR_REMOVE": remove, "AUTOPBR_AGAIN": add}))
         clean(failures, label, code, text)
         counts = [(c["packedMaps"], c["aoMaps"]) for c in statuses(text)]
-        failures.check(counts == [(0, 0), (0, 0), (2, 1), (0, 0), (2, 1), (2, 1)], f"{label}: maps come and go when asked", counts)
+        failures.check(counts == [(0, 0), (0, 0), (3, 1), (0, 0), (3, 1), (3, 1)], f"{label}: maps come and go when asked", counts)
         shots = {name: digest(picture(save, name)) for name in
                  ("empty", "unasked", "added", "smooth", "removed", "decls", "restarted", "resized")}
-        report[label] = {"status": statuses(text), "shots": shots, "lookedUp": looked_up(text)}
-        lookups = looked_up(text)
-        failures.check(len(lookups) == 6 and lookups[0] == lookups[1] > 0,
-                       f"{label}: a material first used during play is not taken for a reload", lookups)
-        failures.check(shots["unasked"] == shots["empty"] != "missing", f"{label}: a new file waits for a reload")
+        report[label] = {"status": statuses(text), "shots": shots}
+        failures.check(f"{PREFIX}/spare\n  type" in text and shots["unasked"] == shots["empty"] != "missing",
+                       f"{label}: a new file waits for a reload, also when a material is used for the first time")
         failures.check(shots["added"] not in (shots["empty"], "missing"), f"{label}: pbrAuto reload finds it")
         failures.check(shots["smooth"] not in (shots["added"], shots["empty"], "missing"), f"{label}: reloadImages reads the new contents")
         failures.check(shots["removed"] == shots["empty"], f"{label}: a removed file is forgotten")
