@@ -10,7 +10,8 @@ runs one case per launch:
             faster than any player. Every frame shown is recorded, and has to
             equal the frame that the same path gives with culling off.
   live      A running world: at intervals one tic is drawn with culling as it
-            stands after many frames, and again without it.
+            stands after many frames, and again without it. With --bots, the
+            outlines of team mates show through walls.
   rollback  Culling off, in this build and in --baseline, before and after it was
             on. The pictures have to be the same bytes.
   lifetime  vid_restart, a change of the window size and a change of map with
@@ -106,6 +107,9 @@ def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, objec
         # An earthquake moves the view also while the clock stands still.
         "g_screenShake": 0,
     }
+    if opts.bots:
+        settings |= {"developer": 1, "net_allowCheats": 1, "si_maxPlayers": opts.bots + 1, "si_minPlayers": 2, "si_warmup": 0,
+                     "si_useReady": 0, "si_timeLimit": 0, "si_fragLimit": 999, "bot_enable": 1, "bot_minPlayers": 0}
     if scene.startswith("m0"):
         settings["fs_game"] = "q4xbase"
         if opts.awakening_root:
@@ -121,7 +125,7 @@ def launch(opts, name: str, scene: str, lines: list[str], cvars: dict[str, objec
         command += ["+set", key, str(value)]
     map_name = SCENES[scene][0]
     if opts.multiplayer:
-        command += ["+set", "si_gameType", "DM", "+set", "ui_autoJoin", "1", "+set", "net_serverDedicated", "0", "+spawnServer", map_name]
+        command += ["+set", "si_gameType", "Team DM" if opts.bots else "DM", "+set", "ui_autoJoin", "1", "+set", "net_serverDedicated", "0", "+spawnServer", map_name]
     else:
         command += ["+set", "si_gameType", "singleplayer", "+map", map_name]
     (save / "command.json").write_text(json.dumps(command, indent=1), encoding="utf-8")
@@ -193,6 +197,17 @@ def compare(game_dir: Path, reference: str, other: str) -> str | None:
     delta = np.abs(pa - pb).max(axis=2)
     ys, xs = np.nonzero(delta)
     return f"{other} differs from {reference}: {len(xs)} pixels, at most {delta.max()}, x {xs.min()}-{xs.max()} y {ys.min()}-{ys.max()}"
+
+
+def outlined(game_dir: Path, name: str) -> int:
+    """Pixels in the colour that case_live() gives the outlines of team mates."""
+    import numpy as np
+    from PIL import Image
+    path = game_dir / "screenshots" / f"{name}.tga"
+    if not path.exists():
+        return 0
+    r, g, b = np.moveaxis(np.asarray(Image.open(path).convert("RGB"), dtype=np.int16), 2, 0)
+    return int(((r - g > 80) & (b - g > 80)).sum())
 
 
 STATUS_RE = re.compile(r"views=(\d+) small=(\d+) resting=(\d+) special=(\d+) avgCpu=([\d.]+) us maxCpu=([\d.]+) us.*?\n"
@@ -330,12 +345,19 @@ def case_sweep(opts, scene: str) -> list[str]:
 
 
 def case_live(opts, scene: str) -> list[str]:
-    lines = ["wait 60", "god", "notarget", "noclip", "g_showHud 0", "ui_showGun 0"]
+    lines = ["wait 60"]
+    if opts.bots:
+        # A player sees the outline of every team mate through the walls. The
+        # command line has no room for these.
+        lines += ["cl_player_outline_team 1", "cl_player_outline_width 6", 'cl_player_visibility_team_color "1 0 1"',
+                  "cl_player_outline_distance_fade 0", "r_playerOutlineOccludedAlpha 1", "g_showPlayerVisibilityEffects 1"]
+        lines += ["addbot"] * opts.bots + ["waitMsec 5000"]
+    lines += ["god", "notarget", "noclip", "g_showHud 0", "ui_showGun 0"]
     # Every picture is a frame of its own, drawn at its own time. Stopping the
     # clock for the length of the commands that take them holds the camera and
     # everything that moves on the tic; multiplayer has no such stop, so there
-    # nothing is drawn between tics.
-    hold, release = ([], []) if opts.multiplayer else (["g_stopTime 1"], ["g_stopTime 0"])
+    # nothing is drawn between tics, and a tic lasts ten times as long.
+    hold, release = (["timescale 0.1"], ["timescale 1"]) if opts.multiplayer else (["g_stopTime 1"], ["g_stopTime 0"])
     if opts.multiplayer:
         lines.append("g_presentationInterpolation 0")
     names = []
@@ -344,13 +366,28 @@ def case_live(opts, scene: str) -> list[str]:
         lines += ["wait 30", "rendererOcclusionStatus reset", f"benchmarkViewSweep 720 {opts.steps * 250}"]
         for i in range(opts.steps):
             name = f"v{v}_{i:03d}"
-            lines += ["wait 17"] + hold + [shot(name + "_on"), "r_occlusionCulling 0", shot(name + "_off"), shot(name + "_off2"),
-                                           "r_occlusionCulling 2"] + release
+            on, off = [shot(name + "_on"), "r_occlusionCulling 0"], [shot(name + "_off")]
+            # Without a stop of the clock the picture with culling has to lie
+            # between the two that show whether time went on.
+            order = ["r_occlusionCulling 0"] + off + ["r_occlusionCulling 2"] + on if opts.multiplayer else on + off
+            if opts.bots:
+                # last, so that it stands for the background of all of them
+                order += ["r_skipPlayerVisibilityEffects 1", shot(name + "_plain"), "r_skipPlayerVisibilityEffects 0"]
+            lines += ["wait 17"] + hold + order + [shot(name + "_off2"), "r_occlusionCulling 2"] + release
             names.append(name)
         lines += status(f"v{v}")
     game_dir, log, failures = launch(opts, f"live-{opts.api}-{scene}", scene, lines, checks(opts))
     for line in statuses(log):
         print("    " + line)
+    if opts.bots:
+        # Players never hold still for three pictures, but an outline that is
+        # drawn before and after a picture is in it as well.
+        rings = [[outlined(game_dir, f"{name}_{which}") - outlined(game_dir, name + "_plain") for which in ("off", "on", "off2")] for name in names]
+        shown = [(name, ring) for name, ring in zip(names, rings) if min(ring[0], ring[2]) > 100]
+        print(f"    {len(shown)} of {len(names)} triples show an outline, pixels off/on/off: " + " ".join("/".join(map(str, ring)) for _, ring in shown))
+        if len(shown) < 4:
+            failures.append(f"live-{opts.api}-{scene}: too few outlines were in view")
+        return failures + [f"{name}: an outline of {ring[0]} pixels is {ring[1]} with culling" for name, ring in shown if ring[1] * 2 < min(ring[0], ring[2])]
     # Two pictures without culling that differ show that time went on between
     # them: such a triple says nothing about culling, so it is counted apart.
     held = [name for name in names if not compare(game_dir, name + "_off", name + "_off2")]
@@ -546,6 +583,7 @@ def main() -> int:
     parser.add_argument("--leg", type=int, default=2500, help="milliseconds of a timed leg")
     parser.add_argument("--sweep-camera", action="store_true", help="turn the camera and let the world run while timing")
     parser.add_argument("--multiplayer", action="store_true", help="start a listen server, in which time cannot be frozen")
+    parser.add_argument("--bots", type=int, default=0, help="players of two teams to add, with --multiplayer")
     parser.add_argument("--shadow-maps", action="store_true")
     parser.add_argument("--preset", default="enhanced", help="performance preset whose shadows and effects are drawn")
     parser.add_argument("--haze", type=int, default=0, metavar="LIGHTS", help="volumetric haze of at most so many lights")
