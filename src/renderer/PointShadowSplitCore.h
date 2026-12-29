@@ -357,6 +357,20 @@ static inline void PointShadowFaceKeys_Combine( const pointShadowFaceKeys_t &a,
 	}
 }
 
+// The casters of one ownership's map: a light's first set is in both maps, its
+// second in the GLOBAL one alone. False when the sets do not name every static
+// caster of the light. They are recorded only while the option is on, and a
+// back end on its own thread can see it change after that: an unrecorded face
+// would pass for one no caster reaches.
+static inline bool PointShadowFaceKeys_ForMap( const pointShadowFaceKeys_t lightKeys[2], int keyedCasters,
+		int staticCasters, bool globalMap, pointShadowFaceKeys_t &out ) {
+	out = lightKeys[0];
+	if ( globalMap ) {
+		PointShadowFaceKeys_Combine( out, lightKeys[1], out );
+	}
+	return keyedCasters == staticCasters;
+}
+
 // The faces to render again. Anything but a changed caster set (the light, the
 // size, the formats, a cube that was never keyed) leaves no face usable.
 static inline int PointShadowFaceKeys_DirtyMask( bool usable,

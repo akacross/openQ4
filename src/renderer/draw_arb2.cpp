@@ -5014,13 +5014,12 @@ static pointShadowMapCacheEntry_t *RB_ShadowMapAllocPointCacheEntry(
 	return oldest;
 }
 
-// The static casters each face of an ownership's map holds.
-static void RB_PointShadowMapFaceKeys( const viewLight_t *vLight,
+// The static casters each face of an ownership's map holds, false when the
+// front end did not record them.
+static bool RB_PointShadowMapFaceKeys( const viewLight_t *vLight,
 		const shadowMapPassKind_t passKind, pointShadowFaceKeys_t &keys ) {
-	keys = vLight->shadowMapFaceKeys[0];
-	if ( passKind == SHADOWMAP_PASS_GLOBAL ) {
-		PointShadowFaceKeys_Combine( keys, vLight->shadowMapFaceKeys[1], keys );
-	}
+	return PointShadowFaceKeys_ForMap( vLight->shadowMapFaceKeys, vLight->shadowMapFaceKeyCasters,
+		vLight->shadowMapStaticCasterCount, passKind == SHADOWMAP_PASS_GLOBAL, keys );
 }
 
 // The faces of a light's own cube that no longer hold what the light wants. A
@@ -5031,7 +5030,9 @@ static int RB_PointShadowMapDirtyFaces( const pointShadowMapCacheEntry_t *entry,
 	if ( !r_shadowMapPointFaceCache.GetBool() ) {
 		return POINT_SHADOW_ALL_FACES;
 	}
-	const bool usable = entry->faceKeysValid
+	pointShadowFaceKeys_t wanted;
+	const bool usable = RB_PointShadowMapFaceKeys( vLight, passKind, wanted )
+		&& entry->faceKeysValid
 		&& RB_ShadowMapPointCacheEntryStorageValid( entry )
 		&& entry->size == RB_ShadowMapPointSizeForLight( vLight )
 		&& entry->highPrecision == RB_PointShadowMapHighPrecisionEnabled()
@@ -5039,8 +5040,6 @@ static int RB_PointShadowMapDirtyFaces( const pointShadowMapCacheEntry_t *entry,
 		&& RB_ShadowMapPointCacheEntryProjectionMatches( entry, vLight )
 		&& entry->faceLightSignature == RB_ShadowMapBuildPassSignatureForView(
 			vLight, backEnd.viewDef, passKind, true, false, false );
-	pointShadowFaceKeys_t wanted;
-	RB_PointShadowMapFaceKeys( vLight, passKind, wanted );
 	return PointShadowFaceKeys_DirtyMask( usable, entry->faceKeys, wanted );
 }
 
@@ -5298,11 +5297,11 @@ static void RB_ShadowMapCompleteCacheUpdate( const shadowMapSchedule_t &schedule
 			? entry->colorImage->GetStorageGeneration() : 0;
 		entry->depthStorageGeneration = entry->depthImage != NULL
 			? entry->depthImage->GetStorageGeneration() : 0;
-		entry->faceKeysValid = r_shadowMapPointFaceCache.GetBool();
+		entry->faceKeysValid = r_shadowMapPointFaceCache.GetBool()
+			&& RB_PointShadowMapFaceKeys( vLight, passKind, entry->faceKeys );
 		if ( entry->faceKeysValid ) {
 			entry->faceLightSignature = RB_ShadowMapBuildPassSignatureForView(
 				vLight, backEnd.viewDef, passKind, true, false, false );
-			RB_PointShadowMapFaceKeys( vLight, passKind, entry->faceKeys );
 		}
 	} else {
 		projectedShadowMapCacheEntry_t *entry = schedule.projectedEntry;

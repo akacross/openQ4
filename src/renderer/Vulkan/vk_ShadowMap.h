@@ -143,6 +143,11 @@ typedef struct vkShadowLightState_s {
 int		VK_ShadowMap_PrepareViewLights( const viewDef_t *viewDef,
 			bool stencilFallbackAvailable );
 
+// Whether the prepared view may hold passes with a movers cube of their own.
+// Asked of the preparation and not of r_shadowMapPointSplit, which can change
+// before the view is drawn.
+bool	VK_ShadowMap_PointSplitPrepared( void );
+
 // GPU phase: frame-scope interruption that renders every prepared light's
 // casters into the atlas / its depth cube, then resumes main rendering with
 // LOAD

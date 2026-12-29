@@ -289,8 +289,10 @@ typedef struct viewLight_s {
 	int						shadowMapCasterSignature;
 	// r_shadowMapPointFaceCache: the static casters that reach each cube face,
 	// [0] those of both ownerships (globalShadowMapCasters), [1] those of the
-	// GLOBAL map alone (localShadowMapCasters). Zero while the cvar is off.
+	// GLOBAL map alone (localShadowMapCasters), and how many of
+	// shadowMapStaticCasterCount they hold. Zero while the cvar is off.
 	pointShadowFaceKeys_t	shadowMapFaceKeys[2];
+	int						shadowMapFaceKeyCasters;
 	int						shadowMapRejectedCasterReasons[SHADOWMAP_CASTER_REJECT_COUNT];
 	// A complete mapped receiver pass contains every parity-relevant stock
 	// stencil caster. A partial map remains usable only with the exact

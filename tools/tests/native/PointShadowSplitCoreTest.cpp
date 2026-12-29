@@ -283,6 +283,23 @@ static void TestFaceKeys( void ) {
 	Expect( both.sum[1] == 12u && both.count[1] == 2, "the GLOBAL map holds both ownerships" );
 	PointShadowFaceKeys_Combine( both, local, both );
 	Expect( both.count[1] == 3, "a set can be combined in place" );
+
+	// a light's two sets, one caster in each
+	const pointShadowFaceKeys_t light[2] = { global, local };
+	Expect( PointShadowFaceKeys_ForMap( light, 2, 2, false, both ) && both.sum[1] == 5u && both.count[1] == 1,
+		"the LOCAL map leaves the second set out" );
+	Expect( PointShadowFaceKeys_ForMap( light, 2, 2, true, both ) && both.sum[1] == 12u && both.count[1] == 2,
+		"the GLOBAL map takes both sets" );
+	// The option turned on behind the front end: the light has casters and no
+	// set names them. Compared, the empty faces would all count as current.
+	const pointShadowFaceKeys_t unrecorded[2] = {};
+	pointShadowFaceKeys_t held;
+	const bool named = PointShadowFaceKeys_ForMap( unrecorded, 0, 2, true, held );
+	Expect( !named && PointShadowFaceKeys_DirtyMask( true, held, unrecorded[0] ) == 0
+		&& PointShadowFaceKeys_DirtyMask( named, held, unrecorded[0] ) == POINT_SHADOW_ALL_FACES,
+		"casters that were not recorded leave no face usable" );
+	Expect( PointShadowFaceKeys_ForMap( unrecorded, 0, 0, true, held ), "a light with no static caster has nothing to name" );
+	Expect( !PointShadowFaceKeys_ForMap( light, 1, 2, false, both ), "one caster missing is enough, whichever map it is in" );
 	Expect( PointShadowFaceMask_Count( POINT_SHADOW_ALL_FACES ) == 6 && PointShadowFaceMask_Count( 0x21 ) == 2 && PointShadowFaceMask_Count( 0 ) == 0,
 		"faces are counted from the mask" );
 }

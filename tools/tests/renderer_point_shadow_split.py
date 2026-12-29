@@ -12,7 +12,8 @@ and engine screenshots; no input is synthesized. Cases:
   faces     r_shadowMapPointFaceCache against fresh six-face renders as static
             casters arrive, cross faces, leave one and are removed.
   lifetime  both options across resize, vid_restart, a map change and, on
-            Vulkan, each render-thread mode.
+            Vulkan, each render-thread mode, and switched every frame while
+            static casters come and go.
   baseline  defaults against another runtime (--baseline), byte for byte.
   timing    GPU cost of the copy and of the split, and of six faces and of the
             dirty ones, A-B-A in one session. Needs a quiet machine.
@@ -373,15 +374,19 @@ def crate(name: str, where: str) -> str:
 
 
 # Static casters about the lamp's centre (-1000 1504 136): each step changes
-# the set, and says how many faces at most may be drawn again for it. The view
-# looks down -Y, so the first ones land where the camera sees them.
+# the set. The view looks down -Y, so the first ones land where the camera sees
+# them.
 FACE_STEPS = (
-    ("one", (crate("face_a", "-1000 1400 60"),), 5),
-    ("low", (crate("face_low", "-1000 1470 33"),), 5),
-    ("corner", (crate("face_b", "-1050 1454 90"),), 5),
-    ("removed_corner", ("remove face_b",), 5),
-    ("removed_one", ("remove face_a",), 5),
+    ("one", (crate("face_a", "-1000 1400 60"),)),
+    ("low", (crate("face_low", "-1000 1470 33"),)),
+    ("corner", (crate("face_b", "-1050 1454 90"),)),
+    ("removed_corner", ("remove face_b",)),
+    ("removed_one", ("remove face_a",)),
 )
+# The faces of one cube a step may draw again at once. The crate in the corner
+# reaches three, and what the level itself moves near the lamp can change in the
+# same frame. A crate on one side is drawn into one.
+STEP_FACES = 4
 
 
 def faces_script(split: bool) -> Script:
@@ -405,7 +410,7 @@ def faces_script(split: bool) -> Script:
         script.add("r_shadowMapStaticCache 1", "r_shadowMapPointFaceCache 1", f"{SPLIT} {int(split)}", "wait 10")
 
     settled("start")
-    for label, change, _ in FACE_STEPS:
+    for label, change in FACE_STEPS:
         settled(label, *change)
     move = lambda action: (f"testDoor face_door {action}", "wait 80")
     settled("door_open", *move("open"))
@@ -434,10 +439,13 @@ def case_faces(binary: Path, api: str, out: Path, split: bool = False) -> dict:
         rows = section(text, f"{label}_change")
         counters[label] = {key: sum(row[key] for row in rows)
                            for key in ("faceRefreshes", "facesRendered", "facesKept", "staticCopies", "splitPasses")}
-        counters[label]["perRefresh"] = [row["facesRendered"] for row in rows if row["facesRendered"]]
+        # a view may draw the light's LOCAL and its GLOBAL cube
+        counters[label]["perRefresh"] = [(row["facesRendered"], row["faceRefreshes"]) for row in rows
+                                         if row["facesRendered"]]
         return counters[label]
 
     allowed = (0.02, 0.0005) if split else (0.0, 0.0)
+    fewest = 6.0
     for label in ["start"] + [step[0] for step in FACE_STEPS] + ["door_open", "door_closed"]:
         fresh = image(save, f"{label}_fresh")
         judge_pair(problems, metrics, f"{label}: cached/fresh", image(save, f"{label}_cached"), fresh, *allowed)
@@ -448,8 +456,13 @@ def case_faces(binary: Path, api: str, out: Path, split: bool = False) -> dict:
             continue
         if not row["faceRefreshes"] or not row["facesKept"]:
             problems.append(f"{label}: no partial refresh: {row}")
+        if any(faces > STEP_FACES * cubes for faces, cubes in row["perRefresh"]):
+            problems.append(f"{label}: more than {STEP_FACES} faces of a cube at once: {row}")
+        fewest = min([fewest] + [faces / cubes for faces, cubes in row["perRefresh"] if cubes])
         if split and (row["staticCopies"] or not row["splitPasses"]):
             problems.append(f"{label}: the split did not stay on: {row}")
+    if fewest > 1:
+        problems.append(f"no step drew a single face, the fewest were {fewest}")
     row = total("off")
     if row["faceRefreshes"] or row["facesKept"]:
         problems.append(f"option off still refreshed faces singly: {row}")
@@ -458,6 +471,41 @@ def case_faces(binary: Path, api: str, out: Path, split: bool = False) -> dict:
         problems.append(f"a new size kept old faces: {row}")
     judge_pair(problems, metrics, "resize: cached/fresh", image(save, "resize_cached"), image(save, "resize_fresh"), *allowed)
     return {"problems": problems, "metrics": metrics, "counters": counters, "save": str(save)}
+
+
+SWITCH_TURNS = 6
+
+
+def switch_under_change(script: Script) -> None:
+    """Every option switched each frame while a crate joins a cube, then the
+    crate taken away. With a render thread the commands run while a frame is
+    being recorded, so some frames see an option change halfway; a frame limit
+    would let the recording finish first.
+
+    The lamp hangs clear of the floor beside a live crate, and the crate that
+    comes and goes stands between them: when it is gone, nothing else in the
+    cube reaches that face, and depth left behind there would shadow the live
+    crate for good."""
+    script.add("r_singleLight -1", "r_shadowMapStaticCutouts 0", "g_stopTime 0", "com_fixedTic 0",
+               "com_maxfps 0", "com_hiddenWindowCap 0", "setviewpos 1190 2020 100 0 36 0",
+               'testPointLight 90 origin "1240 2090 120" _color "1 1 1"',
+               crate("switch_receiver", "1310 2090 106") + f" shader {LIVE}", "waitMsec 1000")
+    for turn in range(SWITCH_TURNS):
+        script.add("g_stopTime 0", crate("switch_blocker", "1275 2090 106"), "waitMsec 200")
+        for step in range(120):
+            script.add(f"r_shadowMapPointFaceCache {step % 2}")
+            if turn % 3 == 2:
+                # a smaller movers cube given up drops every resident cube
+                script.add(f"{SPLIT} {step // 2 % 2}", f"{TIER} {step % 3}")
+            script.add("wait 1")
+        script.add("r_shadowMapPointFaceCache 1", f"{SPLIT} 0", f"{TIER} 0", "wait 5")
+        if turn == 0:
+            script.capture("switch_blocked")
+        script.add("remove switch_blocker", "wait 5", "g_stopTime 1", "waitMsec 400")
+        script.capture(f"switch{turn}")
+        script.capture(f"switch{turn}_fresh", "r_shadowMapStaticCache 0")
+        script.add("r_shadowMapStaticCache 1", "wait 5")
+    script.add("com_fixedTic 1", "com_maxfps 120")
 
 
 def case_lifetime(binary: Path, api: str, out: Path) -> dict:
@@ -470,13 +518,16 @@ def case_lifetime(binary: Path, api: str, out: Path) -> dict:
         script.add("r_windowWidth 800", "r_windowHeight 600", "r_customWidth 800", "r_customHeight 600",
                    "vid_restart partial", "wait 30")
         script.capture("resized", settle=30)
-        script.add("vid_restart", "wait 30")
+        script.capture("resized_compose", f"{SPLIT} 0")
+        script.add(f"{SPLIT} 1", "vid_restart", "wait 30")
         script.capture("restarted", settle=30)
         script.capture("restarted_compose", f"{SPLIT} 0")
+        switch_under_change(script)
         script.add(f"{SPLIT} 1", "r_singleLight -1", "echo PSPLIT_MAPCHANGE",
                    "set g_autoExecAfterMapLoad pointsplit2.cfg", "devmap game/airdefense1")
         second = Script()
-        second.capture("next_map", "waitMsec 1500", settle=60)
+        second.capture("next_map", "waitMsec 1500", "g_stopTime 1", "waitMsec 700", settle=60)
+        second.capture("next_map_fresh", "r_shadowMapStaticCache 0", f"{SPLIT} 0", settle=30)
         save = out / f"{api}-lifetime{'' if thread is None else thread}"
         code, text = run_client(binary, api, save, script.lines, next_map_lines=second.finish(), timeout=300,
                                 cvars={} if thread is None else {"r_vkRenderThread": thread})
@@ -488,14 +539,18 @@ def case_lifetime(binary: Path, api: str, out: Path) -> dict:
             counters[f"{name}{label}"] = rows[-1] if rows else {}
             if not rows or not rows[-1]["splitPasses"] or rows[-1]["staticCopies"]:
                 problems.append(f"{name}{label}: {rows[-1] if rows else 'no report'}")
-        for label in ("before", "resized", "restarted", "restarted_compose", "next_map"):
-            if digest(save, label).startswith("missing"):
-                problems.append(f"{name}missing {label}")
-        if not any("restarted" in p for p in problems):
-            metrics = difference(image(save, "restarted"), image(save, "restarted_compose"))
-            counters[f"{name}restarted split/compose"] = metrics
-            if metrics["mae"] > 0.02:
-                problems.append(f"{name}after vid_restart: {metrics}")
+        missing = [label for label in script.labels + second.labels if digest(save, label).startswith("missing")]
+        if missing:
+            problems.append(f"{name}missing captures: {missing}")
+            continue
+        for label, reference in (("resized", "resized_compose"), ("restarted", "restarted_compose"),
+                                 *((f"switch{turn}", f"switch{turn}_fresh") for turn in range(SWITCH_TURNS)),
+                                 ("next_map", "next_map_fresh")):
+            judge_pair(problems, counters, f"{name}{label}/{reference}", image(save, label), image(save, reference),
+                       0.02, 0.0005)
+        blocked = difference(image(save, "switch_blocked"), image(save, "switch0_fresh"))
+        if blocked["visible"] < 0.002:
+            problems.append(f"{name}the crate's shadow does not show on the live one: {blocked}")
     return {"problems": problems, "counters": counters, "save": saves}
 
 

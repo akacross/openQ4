@@ -712,17 +712,21 @@ R_ShadowMapRecordCasterFaces
 
 Adds a static caster to the key of every cube face it can reach. Both back ends
 leave a caster out of a face by the same test on the same bounds, so a face
-whose key is unchanged would be rendered the same again.
+whose key is unchanged would be rendered the same again. A material deform
+replaces the geometry when the caster is linked, and these bounds are not its.
 =================
 */
 static void R_ShadowMapRecordCasterFaces( viewLight_t *vLight, const float modelMatrix[16],
-		const srfTriangles_t *casterTris, const bool localOwnership, const unsigned int casterHash ) {
+		const srfTriangles_t *casterTris, const idMaterial *shader, const bool localOwnership,
+		const unsigned int casterHash ) {
 	if ( !r_shadowMapPointFaceCache.GetBool() || !vLight->pointLight || vLight->parallel ) {
 		return;
 	}
 	const srfTriangles_t *drawnTris = casterTris != NULL && casterTris->ambientSurface != NULL
 		? casterTris->ambientSurface : casterTris;
-	const bool bounded = drawnTris != NULL && !drawnTris->bounds.IsCleared();
+	const bool bounded = drawnTris != NULL && !drawnTris->bounds.IsCleared()
+		&& ( shader == NULL || shader->Deform() == DFRM_NONE );
+	vLight->shadowMapFaceKeyCasters++;
 	for ( int face = 0; face < POINT_SHADOW_CUBE_FACES; ++face ) {
 		if ( bounded && R_ShadowMapCasterOutsidePointFace( vLight, modelMatrix,
 				drawnTris->bounds[0].ToFloatPtr(), drawnTris->bounds[1].ToFloatPtr(), face ) ) {
@@ -832,7 +836,7 @@ static void R_RecordShadowMapCaster( viewLight_t *vLight,
 		static_cast<unsigned int>( vLight->shadowMapCasterSignature ) + mixed );
 	R_ShadowMapRecordCasterFaces( vLight,
 		entityDef != NULL ? entityDef->modelMatrix : tr.viewDef->worldSpace.modelMatrix,
-		casterTris, localOwnership, mixed );
+		casterTris, shader, localOwnership, mixed );
 }
 
 /*
@@ -895,7 +899,8 @@ void R_ShadowMapLinkPrelightCaster( viewLight_t *vLight ) {
 	mixed ^= mixed >> 16;
 	vLight->shadowMapCasterSignature = static_cast<int>(
 		static_cast<unsigned int>( vLight->shadowMapCasterSignature ) + mixed );
-	R_ShadowMapRecordCasterFaces( vLight, tr.viewDef->worldSpace.modelMatrix, casterTris, false, mixed );
+	R_ShadowMapRecordCasterFaces( vLight, tr.viewDef->worldSpace.modelMatrix, casterTris,
+		tr.defaultMaterial, false, mixed );
 
 	R_LinkShadowMapCasterSurf( &vLight->globalShadowMapCasters, casterTris, NULL, NULL,
 		tr.defaultMaterial, vLight->scissorRect );

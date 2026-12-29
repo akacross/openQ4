@@ -78,7 +78,15 @@ and the pixels cannot disagree. Faces are exact 90 degree views without a
 border: a filter that crosses a seam reads the neighbouring face, which has its
 own key. The key is an order-independent sum of caster hashes with a count, so
 a caster that crosses faces, leaves one or is removed changes exactly the faces
-it reached and the faces it reaches now.
+it reached and the faces it reaches now. A caster whose material deforms it
+counts for every face, as its drawn bounds are not the ones the key is built
+from.
+
+The front end records the keys, and only while the option is on. A back end on
+its own thread (`r_vkRenderThread`) can see the option change after that, so a
+light also counts the casters its keys hold: keys that miss any static caster
+are neither stored with a cube nor compared with one, and all six faces are
+drawn.
 
 When the light's cube misses because its casters changed, the cube it already
 has is taken over and only the changed faces are cleared and drawn. Anything
@@ -144,7 +152,7 @@ translucent moments, name the movers cube.
 | Harness | Covers |
 |---|---|
 | `tools/tests/native/PointShadowSplitCoreTest.cpp` | Movers size and bias, the cones against sampled points of every box in many orders, face keys under added, moved, reordered and removed casters. |
-| `tools/tests/renderer_point_shadow_split.py` | Doors, a character, a projectile and a `noSelfShadow` crate through one lamp, split against fresh renders, with classic and native PBR receivers; every filter kernel, volumetrics and each named fallback; that the split moves the two backends no further apart; per-face refreshes against six-face renders; resize, `vid_restart`, map change and the Vulkan render threads; defaults against another runtime; GPU cost with the shadow presets' cubes and filters. |
+| `tools/tests/renderer_point_shadow_split.py` | Doors, a character, a projectile and a `noSelfShadow` crate through one lamp, split against fresh renders, with classic and native PBR receivers; every filter kernel, volumetrics and each named fallback; that the split moves the two backends no further apart; per-face refreshes against six-face renders; resize, `vid_restart`, map change and the Vulkan render threads, with every option switched each frame while casters come and go; defaults against another runtime; GPU cost with the shadow presets' cubes and filters. |
 | `tools/tests/renderer_shadow_motion_qualification.py --cases split` | The outdoor motion tour with both options on: warm frames against fresh ones at every pose. |
 
 ```text

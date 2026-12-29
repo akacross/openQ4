@@ -299,6 +299,7 @@ typedef struct vkShadowMapState_s {
 	// point cube pool (F2b); faceSize 0 = nothing built yet
 	vkPointShadowCube_t	pointCubes[ VK_SHADOW_MAX_POINT_CUBES ];
 	bool				pointCubeClaimed[ VK_SHADOW_MAX_POINT_CUBES ];
+	bool				scratchSizesMixed;		// this frame's claims pick a cube by size
 	int					pointCubeFaceSize;
 
 	// Exact-signature persistent static caches. A projected entry is a tile
@@ -1389,9 +1390,11 @@ static const int VK_SHADOW_SCRATCH_SPARE_CUBES = 4;
 
 // Scratch cubes of more than one size share the pool: adaptive tiers, or
 // composed copies beside movers cubes of a lower tier. Claims then pick a slot
-// by size instead of taking them in order.
+// by size instead of taking them in order, and do so for the rest of the
+// frame: the cvars can change while a render thread records it, and a claim in
+// order would take a cube that one by size had already given to another light.
 static bool VK_ShadowMap_MixedScratchSizes( void ) {
-	return R_ShadowMapAdaptiveActive()
+	return vkShadow.scratchSizesMixed || R_ShadowMapAdaptiveActive()
 		|| ( r_shadowMapPointSplit.GetBool() && r_shadowMapPointSplitTier.GetInteger() > 0 );
 }
 
@@ -1583,6 +1586,8 @@ void VK_ShadowMap_BeginFrame( void ) {
 	VK_ShadowMap_TrimScratchCubes();
 	VK_ShadowMap_TrimComposeTiles();
 	VK_ShadowMap_UpdateMomentAtlas();
+	vkShadow.scratchSizesMixed = false;
+	vkShadow.scratchSizesMixed = VK_ShadowMap_MixedScratchSizes();
 	// Size cvars change between frames (console, settings menu). Seen here,
 	// before anything records, the resize needs no fallback frame.
 	if ( vkShadow.atlasImage != VK_NULL_HANDLE && vkShadow.atlasSize != VK_ShadowMap_AtlasSizeValue() ) {
@@ -3177,13 +3182,13 @@ static int VK_ShadowMap_AllocPointCacheEntry( const int wantedSize = 0 ) {
 	return selected;
 }
 
-// The static casters each face of an ownership's map holds.
-static void VK_ShadowMap_PointFaceKeys( const viewLight_t *vLight,
+// The static casters each face of an ownership's map holds, false when the
+// front end did not record them.
+static bool VK_ShadowMap_PointFaceKeys( const viewLight_t *vLight,
 		const vkShadowReceiverPass_t cachePassKind, pointShadowFaceKeys_t &keys ) {
-	keys = vLight->shadowMapFaceKeys[ 0 ];
-	if ( cachePassKind == VK_SHADOW_RECEIVER_GLOBAL ) {
-		PointShadowFaceKeys_Combine( keys, vLight->shadowMapFaceKeys[ 1 ], keys );
-	}
+	return PointShadowFaceKeys_ForMap( vLight->shadowMapFaceKeys,
+			vLight->shadowMapFaceKeyCasters, vLight->shadowMapStaticCasterCount,
+			cachePassKind == VK_SHADOW_RECEIVER_GLOBAL, keys );
 }
 
 // The sealed shared stream draws casters the front end keyed for another walk.
@@ -3199,7 +3204,9 @@ static int VK_ShadowMap_RefreshPointCacheEntry(
 		const vkShadowReceiverPass_t cachePassKind, const int size,
 		int &keptFaces ) {
 	keptFaces = 0;
-	if ( !VK_ShadowMap_PointFaceCacheActive() ) {
+	pointShadowFaceKeys_t wanted;
+	if ( !VK_ShadowMap_PointFaceCacheActive()
+			|| !VK_ShadowMap_PointFaceKeys( vLight, cachePassKind, wanted ) ) {
 		return -1;
 	}
 	const int lightIndex = VK_ShadowMap_LightIndex( vLight );
@@ -3227,8 +3234,6 @@ static int VK_ShadowMap_RefreshPointCacheEntry(
 		return -1;
 	}
 	vkPointShadowCacheEntry_t &entry = vkShadow.pointCache[ newest ];
-	pointShadowFaceKeys_t wanted;
-	VK_ShadowMap_PointFaceKeys( vLight, cachePassKind, wanted );
 	const int dirtyFaces = PointShadowFaceKeys_DirtyMask(
 			entry.faceLightSignature == VK_ShadowMap_BuildPassSignatureForView(
 				vLight, viewDef, cachePassKind, true, size, 1, 1, false ),
@@ -4140,6 +4145,7 @@ static int VK_ShadowMap_ClaimScratchPointCube( const int targetSize ) {
 		vkShadow.pointCubesUsed++;
 		return cubeIndex;
 	}
+	vkShadow.scratchSizesMixed = true;
 
 	const double wantedBytes = static_cast<double>( wantedSize )
 		* static_cast<double>( wantedSize )
@@ -4253,6 +4259,10 @@ static pointShadowSplitReason_t VK_ShadowMap_PointSplitViewReason( const viewDef
 	return POINT_SHADOW_SPLIT_OK;
 }
 
+bool VK_ShadowMap_PointSplitPrepared( void ) {
+	return vkShadow.pointSplitViewReason == POINT_SHADOW_SPLIT_OK;
+}
+
 // Somewhere to draw a cached point pass's live casters: a movers cube its
 // receivers sample beside the resident one (r_shadowMapPointSplit), else a
 // composed copy.
@@ -4263,6 +4273,7 @@ static bool VK_ShadowMap_ClaimPointDynamicTarget( const viewLight_t *vLight,
 	if ( reason == POINT_SHADOW_SPLIT_OK ) {
 		const int moversSize = PointShadowSplit_MoversSize( staticSize,
 				r_shadowMapPointSplitTier.GetInteger() );
+		vkShadow.scratchSizesMixed |= moversSize != staticSize;
 		const int cubeIndex = VK_ShadowMap_ClaimScratchPointCube( moversSize );
 		const VkDescriptorSet splitSet = cubeIndex < 0 ? VK_NULL_HANDLE
 			: VK_Exec_PointShadowSplitSet(
@@ -8694,14 +8705,14 @@ static void VK_ShadowMap_FinalizeCachePasses(
 								light.vLight, receiverPass );
 				cache.signature = pass.cacheSignature;
 				cache.size = light.tileSize;
-				cache.faceKeysValid = VK_ShadowMap_PointFaceCacheActive();
+				cache.faceKeysValid = VK_ShadowMap_PointFaceCacheActive()
+						&& VK_ShadowMap_PointFaceKeys( light.vLight,
+							cache.passKind, cache.faceKeys );
 				if ( cache.faceKeysValid ) {
 					cache.faceLightSignature =
 							VK_ShadowMap_BuildPassSignatureForView(
 									light.vLight, viewDef, cache.passKind,
 									true, cache.size, 1, 1, false );
-					VK_ShadowMap_PointFaceKeys( light.vLight,
-							cache.passKind, cache.faceKeys );
 				}
 				cache.lastUsedFrame = backEnd.frameCount;
 				cache.lastUpdatedFrame = backEnd.frameCount;

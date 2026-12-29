@@ -6621,7 +6621,7 @@ void VK_Interactions_DrawLights( const viewDef_t *viewDef ) {
 	if ( preparedShadowLights > 0 ) {
 		interPass.pipelineShadowed = VK_Exec_ShadowInteractionPipeline();
 		interPass.pipelinePointShadowed = VK_Exec_PointShadowInteractionPipeline();
-		interPass.pipelinePointSplit = r_shadowMapPointSplit.GetBool()
+		interPass.pipelinePointSplit = VK_ShadowMap_PointSplitPrepared()
 				? VK_Exec_PointShadowSplitPipeline( false ) : VK_NULL_HANDLE;
 		interPass.layoutShadowed = VK_Exec_DirectShadowInteractionPipelineLayout();
 		if ( interPass.layoutShadowed != VK_NULL_HANDLE
