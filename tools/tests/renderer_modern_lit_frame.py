@@ -57,6 +57,8 @@ FAILURE_TOKENS = (
     "frame geometry ring overflow", "cross-check mismatch",
     # What the driver itself calls an error or undefined, with --gl-debug
     "type=error", "type=undefined",
+    # Vulkan, with --set r_vkValidation=1
+    "Vulkan validation:", "VUID-", "instance creation with validation failed",
 )
 
 BASE_CVARS: dict[str, object] = {
