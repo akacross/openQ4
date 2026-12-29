@@ -162,9 +162,9 @@ profile goes to the accumulator beside it.
 | `openq4-light-profile-core` | Parser, folding, bakers, lookup and 20,000 mutated files; also under Clang ASan and UBSan |
 | `light_profile_reference.py --native <test>` | Baked images against an independent Python implementation, for each symmetry |
 | `light_profile_contract.py` | Lookup copies, light flags, the one reader and the cache limits |
-| `renderer_light_profiles.py --mode <mode>-reuse` | 70 kinds of light and ten large files in one level: images given to other lights and made again, the same pictures after that, and the table limit |
+| `renderer_light_profiles.py --mode <mode>-reuse` | 70 kinds of light and ten large files in one level: images given to other lights and made again, the same pictures after that, and the table limit. On the OpenGL modern path a few pixels may move by one level, since the image gets another cell of the atlas |
 | `rendererLightProfileSelfTest` | The material keyword, in the running engine |
-| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, clustered, ray traced, PBR, mirror, turned lamps, a wall that belongs to a turned entity, haze, side by side stereo, restarts, reloads, map changes, restricted files, a client of a real pure server and the editor's wireframe |
+| `renderer_light_profiles.py` | Rooms whose walls are predicted from the file: both backends, stencil and shadow maps, the shared interaction stream, clustered, ray traced, PBR, mirror, turned lamps, a wall that belongs to a turned entity, haze, side by side stereo, restarts, reloads, map changes, restricted files, a client of a real pure server and the editor's wireframe |
 | `renderer_light_profiles.py --stock` | Stock maps against a runtime built without the feature: every picture, in each lighting path and after switching the feature off live, must be one the older runtime draws, bit for bit |
 
 The rooms leave two things out. A physically based wall is held to the correlation
