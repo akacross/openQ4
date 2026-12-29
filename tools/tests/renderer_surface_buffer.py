@@ -431,7 +431,8 @@ def run_reflections(args, backend: str, pose_name: str) -> dict:
     matte = ~world | (roughness > limit + 2)
     past = ~world | (roughness > 0.42 * 255.0 + 2)
     everywhere = np.ones_like(world)
-    glossy = world & (roughness < 0.36 * 255.0 - 2)
+    # Automatic materials are rougher than the smoothest stock guess: at least a tenth of the view counts.
+    glossy = world & (roughness < max(0.36 * 255.0 - 2, np.percentile(roughness[world], 10) + 1))
 
     def change(name: str, against: str, where: np.ndarray) -> dict:
         difference = np.abs(images[name] - images[against]).max(axis=2)[where]
@@ -440,9 +441,11 @@ def run_reflections(args, backend: str, pose_name: str) -> dict:
         return {'pixels': int(difference.size), 'changed': int((difference > 0).sum()), 'mean': round(float(difference.mean()), 3),
                 'max': int(difference.max())}
 
-    metrics = {'surface, matte': change('surface', 'plain', matte), 'only polished ones, the rest': change('surface-polished', 'surface-none', past),
+    # Against the same presentation without a reflection: on OpenGL r_rendererSSR alone moves some pixels.
+    metrics = {'surface, matte': change('surface', 'tail-none', matte), 'presentation alone': change('tail-none', 'plain', everywhere),
+               'only polished ones, the rest': change('surface-polished', 'surface-none', past),
                'nothing smooth enough, against no reflections': change('surface-none', 'tail-none', everywhere),
-               'surface, glossy': change('surface', 'plain', glossy),
+               'surface, glossy': change('surface', 'tail-none', glossy),
                'tail, matte': change('tail', 'plain', matte), 'tail, glossy': change('tail', 'plain', glossy),
                'full against half size': change('surface-full', 'surface', world),
                'frame to frame': change('surface-next', 'surface', world),
