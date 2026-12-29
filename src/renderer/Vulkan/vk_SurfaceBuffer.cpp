@@ -1206,6 +1206,7 @@ bool VK_SurfaceBuffer_DrawView( const viewDef_t *viewDef, drawSurf_t **drawSurfs
 		block.frameInfo[ 3 ] = status.ownDepth ? 1.0f : 0.0f;
 		block.filterInfo[ 3 ] = base.topDown ? static_cast<float>( base.targetHeight ) : 0.0f;
 		status.depthLevels = R_SurfaceBuffer_DepthLevels( consumers, block, SURFACE_DEPTH_MIPS );
+		status.levelsDispatched = true;
 		vkSurface.linearDepth = VK_SurfaceBuffer_BuildPyramid( worldDepth );
 		if ( vkSurface.linearDepth && ( consumers & SURFACE_CONSUMER_OCCLUSION ) != 0 ) {
 			vkGpuPhaseScope timing( VK_Exec_ActiveCmd(), VK_GPU_PHASE_SURFACE_OCCLUSION );
