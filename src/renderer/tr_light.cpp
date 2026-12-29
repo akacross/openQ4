@@ -48,33 +48,22 @@ static ID_INLINE idSoundEmitter *R_GetShaderSoundEmitter( int soundEmitterHandle
 	return soundSystem->EmitterForIndex( SOUNDWORLD_GAME, soundEmitterHandle );
 }
 
+typedef struct {
+	size_t			model;
+	unsigned int	order;
+	viewEntity_t *	vEntity;
+} viewEntitySortKey_t;
+
 static int R_QsortViewEntitiesByModel( const void *lhs, const void *rhs ) {
-	const viewEntity_t *const left = *reinterpret_cast<const viewEntity_t *const *>( lhs );
-	const viewEntity_t *const right = *reinterpret_cast<const viewEntity_t *const *>( rhs );
+	const viewEntitySortKey_t *const left = static_cast<const viewEntitySortKey_t *>( lhs );
+	const viewEntitySortKey_t *const right = static_cast<const viewEntitySortKey_t *>( rhs );
 
-	const idRenderModel *const leftModel =
-		( left != NULL && left->entityDef != NULL ) ? left->entityDef->parms.hModel : NULL;
-	const idRenderModel *const rightModel =
-		( right != NULL && right->entityDef != NULL ) ? right->entityDef->parms.hModel : NULL;
-
-	const size_t leftModelKey = reinterpret_cast<size_t>( leftModel );
-	const size_t rightModelKey = reinterpret_cast<size_t>( rightModel );
-	if ( leftModelKey < rightModelKey ) {
-		return -1;
+	if ( left->model != right->model ) {
+		return left->model < right->model ? -1 : 1;
 	}
-	if ( leftModelKey > rightModelKey ) {
-		return 1;
+	if ( left->order != right->order ) {
+		return left->order < right->order ? -1 : 1;
 	}
-
-	const size_t leftEntityKey = reinterpret_cast<size_t>( left );
-	const size_t rightEntityKey = reinterpret_cast<size_t>( right );
-	if ( leftEntityKey < rightEntityKey ) {
-		return -1;
-	}
-	if ( leftEntityKey > rightEntityKey ) {
-		return 1;
-	}
-
 	return 0;
 }
 
@@ -87,14 +76,26 @@ static unsigned int R_SortViewEntities( viewEntity_t ***array ) {
 	viewEntity_t **sortedEntities = (viewEntity_t **)R_FrameAlloc( count * sizeof( *sortedEntities ) );
 	*array = sortedEntities;
 
-	viewEntity_t **nextSortedEntity = sortedEntities;
-	for ( viewEntity_t *vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next ) {
-		*nextSortedEntity++ = vEntity;
-	}
-
 	// Retail Quake 4 clusters view entities by source model before ambient/light
 	// submission so repeated dynamic-model work stays hot in cache.
-	qsort( sortedEntities, count, sizeof( sortedEntities[0] ), R_QsortViewEntitiesByModel );
+	//
+	// Entities of one model keep the order in which they joined the view. Their
+	// surfaces have equal sort values, so this order decides which of two glows
+	// that overlap is blended first. The addresses of the view entities do not
+	// give it: they follow the blocks of frame memory, which depend on all that
+	// a frame allocates, also for things that are not in the picture.
+	viewEntitySortKey_t *keys = (viewEntitySortKey_t *)R_FrameAlloc( count * sizeof( *keys ) );
+	unsigned int order = count;
+	for ( viewEntity_t *vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next ) {
+		--order;	// the newest entity is first in the list
+		keys[order].model = reinterpret_cast<size_t>( vEntity->entityDef != NULL ? vEntity->entityDef->parms.hModel : NULL );
+		keys[order].order = order;
+		keys[order].vEntity = vEntity;
+	}
+	qsort( keys, count, sizeof( keys[0] ), R_QsortViewEntitiesByModel );
+	for ( unsigned int i = 0; i < count; ++i ) {
+		sortedEntities[i] = keys[i].vEntity;
+	}
 	return count;
 }
 
@@ -2684,6 +2685,92 @@ static bool R_ShadowMapAtlasHoldsView( void ) {
 
 /*
 =================
+R_ShadowMapViewHasRoom
+
+Whether the view can lose a light, or a receiver of one, without any other
+light getting a different shadow map for it: a larger atlas tile, a cube from
+the pool or an update out of the view's budget. That is so when its atlas
+lights all fit at the size each would have alone.
+=================
+*/
+bool R_ShadowMapViewHasRoom( const viewDef_t *viewDef ) {
+	if ( !r_shadows.GetBool() || !r_useShadowMap.GetBool() ) {
+		return true;
+	}
+	if ( r_shadowMapMaxUpdatesPerView.GetInteger() > 0 || r_shadowMapAdaptiveResolution.GetBool()
+			|| !RB_ShadowMapPointPoolHasRoom() ) {
+		return false;
+	}
+	const int atlasSize = R_ShadowMapAtlasSizeValue();
+	shadowMapAtlasRequest_t requests[SHADOWMAP_ATLAS_MAX_REQUESTS];
+	int alone[SHADOWMAP_ATLAS_MAX_REQUESTS];
+	const int count = R_ShadowMapGatherAtlasRequests( viewDef, false, atlasSize, requests, NULL );
+	if ( count < 0 ) {
+		return false;
+	}
+	for ( int i = 0; i < count; ++i ) {
+		alone[i] = R_ShadowMapProjectedTileSize( NULL, requests[i].atlasDiv, atlasSize );
+		requests[i].tileSize = alone[i];
+	}
+	if ( !R_ShadowMapFitAtlasTiles( atlasSize, requests, count ) ) {
+		return false;
+	}
+	for ( int i = 0; i < count; ++i ) {
+		if ( requests[i].tileSize != alone[i] ) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+=================
+R_LightDrawsPrelightVolume
+
+Whether R_AddOptimizedPrelightShadows is certain to link this light's volume,
+provided that a surface in the view receives the light.
+=================
+*/
+bool R_LightDrawsPrelightVolume( viewLight_t *vLight ) {
+	if ( !r_shadows.GetBool() || r_useShadowMap.GetBool() || r_limitBatchSize.GetInteger() > 0 ) {
+		return false;
+	}
+	idRenderModel *prelightModel = R_ViewLightPrelightModel( vLight );
+	const modelSurface_t *surface = prelightModel != NULL && prelightModel->NumSurfaces() > 0 ? prelightModel->Surface( 0 ) : NULL;
+	if ( surface == NULL || surface->geometry == NULL ) {
+		return false;
+	}
+	return !r_useShadowCulling.GetBool()
+		|| !R_CullLocalBox( surface->geometry->bounds, tr.viewDef->worldSpace.modelMatrix, 5, tr.viewDef->frustum );
+}
+
+/*
+=================
+R_ShadowMapReceiverIsPlain
+
+Whether no light can be held to stencil shadows by this entity, whether or
+not its surfaces are drawn. An animating entity that has drawn no model yet
+is not known to be.
+=================
+*/
+bool R_ShadowMapReceiverIsPlain( idRenderEntityLocal *def ) {
+#ifdef OPENQ4_RENDERER_VK_MODULE
+	if ( r_shadows.GetBool() && r_useShadowMap.GetBool() ) {
+		const idRenderModel *hModel = def->parms.hModel;
+		if ( hModel != NULL && hModel->IsDynamicModel() == DM_STATIC && def->parms.callback == NULL ) {
+			R_ShadowMapNoteEntityModel( def, hModel );
+		}
+		bool needsStencil = false;
+		return R_EntityReceiverVerdict( def, VK_MaterialPrograms_NeedsStencilGeneration(), needsStencil ) && !needsStencil;
+	}
+#else
+	(void)def;
+#endif
+	return true;
+}
+
+/*
+=================
 R_ShadowMapAssignAtlasTiles
 
 Sets the tile size of every atlas light of the finished view, so that the
@@ -5118,6 +5205,59 @@ void R_AddThroughWorldOutlines( void ) {
 	}
 }
 
+// The share of the screen that a rectangle covers, for the detail of entities.
+static float R_ScissorCoverage( const idScreenRect &rect, const int viewW, const int viewH ) {
+	if ( rect.IsEmpty() || viewW <= 0 || viewH <= 0 ) {
+		return 0.0f;
+	}
+	const float sizeY = static_cast<float>( rect.y2 - rect.y1 );
+	const float sizeX = static_cast<float>( rect.x2 - rect.x1 );
+	return 0.5f * ( sizeY / static_cast<float>( viewH ) + sizeX / static_cast<float>( viewW ) );
+}
+
+/*
+===================
+R_EntityDrawnScissor
+
+The rectangle in which R_AddModelSurfaces is going to draw the entity, empty if
+it is not going to. For the time between the portal flood and that pass.
+===================
+*/
+idScreenRect R_EntityDrawnScissor( viewEntity_t *vEntity ) {
+	idScreenRect rect = vEntity->scissorRect;
+	if ( r_useEntityScissors.GetBool() && !R_ShouldDisableEntityCullingForLevelshot() && !rect.IsEmpty() ) {
+		rect.Intersect( R_CalcEntityScissorRectangle( vEntity ) );
+	}
+	const int viewW = tr.viewDef->viewport.x2 - tr.viewDef->viewport.x1 + 1;
+	const int viewH = tr.viewDef->viewport.y2 - tr.viewDef->viewport.y1 + 1;
+	if ( r_lod_entities.GetBool() && R_ScissorCoverage( rect, viewW, viewH ) < r_lod_entities_percent.GetFloat() ) {
+		rect.Clear();
+	}
+	return rect;
+}
+
+/*
+===================
+R_FinishEntityScissor
+
+Sets the share of the screen the entity covers, and takes its rectangle away
+when it draws nothing itself: what remains then is its shadow.
+===================
+*/
+static void R_FinishEntityScissor( viewEntity_t *vEntity, const int viewW, const int viewH, const bool lodEntities,
+		const float lodEntitiesPercent ) {
+	vEntity->screenCoverage = R_ScissorCoverage( vEntity->scissorRect, viewW, viewH );
+	if ( lodEntities && vEntity->screenCoverage < lodEntitiesPercent ) {
+		vEntity->scissorRect.Clear();
+	}
+	if ( vEntity->occluded ) {
+		// The shadow of a hidden entity can be in plain view. It keeps the
+		// detail that the entity's place on the screen gives it.
+		vEntity->occluded = !vEntity->scissorRect.IsEmpty();
+		vEntity->scissorRect.Clear();
+	}
+}
+
 /*
 ===================
 R_AddModelSurfaces
@@ -5147,16 +5287,7 @@ static void R_ParallelEntityScissorJob( const idFrameJobContext &ctx ) {
 			idScreenRect scissorRect = R_CalcEntityScissorRectangle( vEntity );
 			vEntity->scissorRect.Intersect( scissorRect );
 		}
-		if ( vEntity->scissorRect.IsEmpty() || batch->viewW <= 0 || batch->viewH <= 0 ) {
-			vEntity->screenCoverage = 0.0f;
-		} else {
-			const float sizeY = static_cast<float>( vEntity->scissorRect.y2 - vEntity->scissorRect.y1 );
-			const float sizeX = static_cast<float>( vEntity->scissorRect.x2 - vEntity->scissorRect.x1 );
-			vEntity->screenCoverage = 0.5f * ( sizeY / static_cast<float>( batch->viewH ) + sizeX / static_cast<float>( batch->viewW ) );
-		}
-		if ( batch->lodEntities && vEntity->screenCoverage < batch->lodEntitiesPercent ) {
-			vEntity->scissorRect.Clear();
-		}
+		R_FinishEntityScissor( vEntity, batch->viewW, batch->viewH, batch->lodEntities, batch->lodEntitiesPercent );
 	}
 }
 
@@ -5647,16 +5778,7 @@ void R_AddModelSurfaces( void ) {
 						R_ShowColoredScreenRect( vEntity->scissorRect, vEntity->entityDef->index );
 					}
 				}
-				if ( vEntity->scissorRect.IsEmpty() || viewW <= 0 || viewH <= 0 ) {
-					vEntity->screenCoverage = 0.0f;
-				} else {
-					const float sizeY = static_cast<float>( vEntity->scissorRect.y2 - vEntity->scissorRect.y1 );
-					const float sizeX = static_cast<float>( vEntity->scissorRect.x2 - vEntity->scissorRect.x1 );
-					vEntity->screenCoverage = 0.5f * ( sizeY / static_cast<float>( viewH ) + sizeX / static_cast<float>( viewW ) );
-				}
-				if ( lodEntities && vEntity->screenCoverage < lodEntitiesPercent ) {
-					vEntity->scissorRect.Clear();
-				}
+				R_FinishEntityScissor( vEntity, viewW, viewH, lodEntities, lodEntitiesPercent );
 			}
 		}
 		R_PrewarmDynamicMD5ModelsParallel( sortedEntities, static_cast<int>( numViewEntities ),
@@ -5718,17 +5840,7 @@ void R_AddModelSurfaces( void ) {
 				}
 			}
 
-			if ( vEntity->scissorRect.IsEmpty() || viewW <= 0 || viewH <= 0 ) {
-				vEntity->screenCoverage = 0.0f;
-			} else {
-				const float sizeY = static_cast<float>( vEntity->scissorRect.y2 - vEntity->scissorRect.y1 );
-				const float sizeX = static_cast<float>( vEntity->scissorRect.x2 - vEntity->scissorRect.x1 );
-				vEntity->screenCoverage = 0.5f * ( sizeY / static_cast<float>( viewH ) + sizeX / static_cast<float>( viewW ) );
-			}
-
-			if ( lodEntities && vEntity->screenCoverage < lodEntitiesPercent ) {
-				vEntity->scissorRect.Clear();
-			}
+			R_FinishEntityScissor( vEntity, viewW, viewH, lodEntities, lodEntitiesPercent );
 		}
 
 		// add the ambient surface if it has a visible rectangle

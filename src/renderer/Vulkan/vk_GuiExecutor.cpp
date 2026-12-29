@@ -11410,6 +11410,27 @@ static bool VK_Exec_ResolveDepthImage( vkImageEntry_t *sourceDepth,
 	return true;
 }
 
+// Suspends rendering and makes the depth drawn so far readable in place. The next
+// rendering scope turns it back into an attachment. Fails, with the scope as it
+// was, for a target whose depth cannot be sampled: the window's and multisampled ones.
+bool VK_Exec_SampleActiveDepth( VkImageView &outView, bool &outLowerOrigin,
+		uint32_t &outActiveWidth, uint32_t &outActiveHeight ) {
+	vkImageEntry_t *entry = vkExec.activeRenderTexture != NULL ? vkExec.activeDepthEntry : NULL;
+	if ( entry == NULL || vkExec.cmd == VK_NULL_HANDLE || entry->view == VK_NULL_HANDLE
+			|| entry->samples != VK_SAMPLE_COUNT_1_BIT || entry->isCube
+			|| entry->viewType != VK_IMAGE_VIEW_TYPE_2D
+			|| ( entry->usage & VK_IMAGE_USAGE_SAMPLED_BIT ) == 0 ) {
+		return false;
+	}
+	VK_Exec_EndMainRendering();
+	VK_Exec_TransitionImage( entry, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL );
+	outView = entry->view;
+	outLowerOrigin = VK_Exec_ActiveLowerOrigin();
+	outActiveWidth = static_cast<uint32_t>( Max( 0, VK_Exec_ActiveFramebufferWidth() ) );
+	outActiveHeight = static_cast<uint32_t>( Max( 0, VK_Exec_ActiveFramebufferHeight() ) );
+	return true;
+}
+
 bool VK_Exec_CaptureConservativeHiZDepth( VkImage dstDepthImage, VkImageView dstAttachView,
 		VkFormat dstFormat, uint32_t dstWidth, uint32_t dstHeight,
 		VkImageLayout &ioDstLayout, bool &outLowerOrigin,
@@ -14851,6 +14872,9 @@ static ID_INLINE vkStateCacheStats_t *VK_Exec_StateCacheStats( void ) {
 void VK_Exec_InvalidateStateCache( void ) {
 	vkExec.stateCache.Reset( vkExec.mainScopeGeneration, VK_Exec_StateCacheStats() );
 	vkExec.boundScissorValid = false;
+	vkExec.boundVertBuffers[ 0 ] = VK_NULL_HANDLE;
+	vkExec.boundVertBuffers[ 1 ] = VK_NULL_HANDLE;
+	vkExec.boundIndexBuffer = VK_NULL_HANDLE;
 }
 
 void VK_Exec_InvalidateStateCacheDescriptors( void ) {

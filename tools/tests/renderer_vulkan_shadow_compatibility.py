@@ -10929,8 +10929,8 @@ def validate_static_signature_view_independence_contract() -> None:
     )
     # Nor does it follow the order the casters arrive in. They reach a light
     # in the order their entities are walked, R_SortViewEntities orders
-    # entities that share a model by the address the frame gave each view
-    # entity, and two such casters change places as the camera moves. Chained
+    # entities that share a model by when each joined the view, and two such
+    # casters change places as the camera moves. Chained
     # into one running hash, the same set of casters then had another
     # signature and every map of a still light rendered again. Each caster is
     # hashed from the same start, its bits are spread, and the results are
@@ -10962,8 +10962,10 @@ def validate_static_signature_view_independence_contract() -> None:
     require_order(
         read("src/renderer/tr_light.cpp"),
         (
-            "const size_t leftEntityKey = reinterpret_cast<size_t>( left );",
-            "qsort( sortedEntities, count, sizeof( sortedEntities[0] ), R_QsortViewEntitiesByModel );",
+            "if ( left->order != right->order ) {",
+            "for ( viewEntity_t *vEntity = tr.viewDef->viewEntitys; vEntity != NULL; vEntity = vEntity->next ) {",
+            "keys[order].order = order;",
+            "qsort( keys, count, sizeof( keys[0] ), R_QsortViewEntitiesByModel );",
         ),
         "the entity order the signature must not depend on",
     )

@@ -675,6 +675,10 @@ public:
 	// PBR metadata is consumed only by explicitly enabled modern renderer paths.
 	// Classic callers continue to use the unchanged stage list.
 	bool				HasPBR(void) const { return pbrInfo.enabled; }
+	// Whether any translucent material with PBR metadata has been parsed.
+	static bool			AnyTranslucentPBR(void) { return translucentPBRParsed; }
+	// The largest polygon offset, up or down, of any material and stage parsed.
+	static float		LargestPolygonOffset(void) { return largestPolygonOffset; }
 	const pbrMaterialInfo_t& GetPBRInfo(void) const { return pbrInfo; }
 	// Declared in the material's text. An automatic block (REN-28) is drawn only
 	// by the native per-surface owners (PBRNativeContract.h); every other
@@ -1005,6 +1009,9 @@ public:
 	virtual void		ResolveUse();
 
 private:
+	static bool			translucentPBRParsed;
+	static float		largestPolygonOffset;
+
 	materialConsumedPolicy_t consumedPolicy{};
 	uint64_t consumedParseRevision = 0;
 	uint32_t consumedParseDepth = 0;

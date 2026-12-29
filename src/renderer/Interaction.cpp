@@ -740,9 +740,9 @@ static void R_RecordShadowMapCaster( viewLight_t *vLight,
 	}
 	// Each caster is hashed by itself and the hashes are added up. Casters
 	// reach a light in the order their entities are walked, and that order
-	// follows the view: R_SortViewEntities sorts by model and then by the
-	// address this frame happened to give each view entity, so two casters
-	// that share a model change places as the camera moves. The depth they
+	// follows the view: R_SortViewEntities sorts by model and then by when
+	// each entity joined the view, so two casters that share a model change
+	// places as the camera moves. The depth they
 	// write does not depend on the order, and chained into one running hash
 	// it did: a still light with still casters rendered its maps again for
 	// nothing. A sum does not care which caster came first.
@@ -2553,7 +2553,7 @@ void idInteraction::AddActiveInteraction( void ) {
 		bool previous;
 		explicit shadowOnlyDynamicModelScope_t( bool enable ) : previous( R_PushShadowOnlyDynamicModel( enable ) ) {}
 		~shadowOnlyDynamicModelScope_t() { R_PopShadowOnlyDynamicModel( previous ); }
-	} shadowOnlyScope( vEntity->scissorRect.IsEmpty() && !entityDef->parms.forceUpdate && !R_RayTracing_IsActiveInFrontEnd() );
+	} shadowOnlyScope( vEntity->scissorRect.IsEmpty() && !vEntity->occluded && !entityDef->parms.forceUpdate && !R_RayTracing_IsActiveInFrontEnd() );
 	idRenderModel *model = R_EntityDefDynamicModel( entityDef );
 	if ( model == NULL || model->NumSurfaces() <= 0 ) {
 		return;
