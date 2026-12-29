@@ -10,6 +10,9 @@ checks what the player and a map author would see:
   scenes     stock scenes with classification on: the two backends agree, no
              surface goes black, nothing blows out, and gui, custom-program,
              additive and vertex-coloured materials stay classic
+  modern     the modern OpenGL path draws stock views, leaves them to ARB2 by
+             name once they hold an automatic material, so that the switch is
+             seen there too, and draws them again as before when it goes off
   sidecars   a generated room: _orm, _rmao and _ao maps beside a diffuse map
              give the same picture on both backends, _rmao equals the same data
              packed as _orm, authored PBR and excluded materials ignore them
@@ -52,7 +55,7 @@ except ImportError:
     Image = None
 
 ROOT = Path(__file__).resolve().parents[2]
-CASES = ("off", "scenes", "sidecars", "reload", "rules", "pure")
+CASES = ("off", "scenes", "modern", "sidecars", "reload", "rules", "pure")
 CLASSIFY = "r_pbrInferFromLegacyMaterials"
 SIDECARS = "r_pbrSidecarMaps"
 RULES_FILE = "materials/autopbr.rules"
@@ -64,6 +67,26 @@ SCENES = {
     # a baked light grid, with walls that reach across portals
     "game/waste": {"tunnel": "6920 -968 -50 0 90 0"},
     "game/airdefense2": {"entrance": "-1000 1568 80 0 270 0"},
+}
+
+# Views the modern OpenGL path owns, and the settings its own live test uses.
+MODERN_SCENES = {
+    "game/hub2": {"processing": "3568 -5780 -296 0 0 0"},
+    "game/airdefense1": {"arena": "9400 -6700 72 0 90 0"},
+}
+MODERN_PATH = ("r_rendererModernExecutor", "r_rendererModernSubmit", "r_rendererModernOpaque",
+               "r_rendererModernDeferred", "r_rendererForwardPlus", "r_rendererModernVisible")
+MODERN_PROFILE = {
+    "r_rendererModernQuality": 1, "r_rendererFroxelVolumetrics": 0, "r_hdrToneMap": 0, "r_hdrAutoExposure": 0,
+    "r_bloom": 0, "r_ssao": 0, "r_postAA": 0, "r_motionBlur": 0,
+    # it reports undefined results that glGetError does not
+    "r_glDebug": 1,
+}
+
+# It draws a light that casts shadows by another route for each of these.
+MODERN_SHADOWS = {
+    "mapped": {"r_shadows": 1, "r_useShadowMap": 1, "r_shadowMapPointLights": 1, "r_shadowMapCSM": 1},
+    "stencil": {"r_shadows": 1, "r_useShadowMap": 0},
 }
 
 FAILURE_TOKENS = (
@@ -354,6 +377,46 @@ PITCH = 152			# between panel centres
 CAMERA_Y = -440
 HALF_WIDTH = 4 / 3		# tangent of half the 16:9 view, which widens a 90-degree 4:3 one
 CAMERAS = {"front": f"0 {CAMERA_Y} 130 0 90 0", "grazing": "-560 -120 150 5 35 0", "close": "-300 -110 130 0 90 0"}
+
+
+def case_modern(args: argparse.Namespace, out: Path, failures: Failures, report: dict) -> None:
+    if "gl" not in args.apis:
+        return
+    path = {on: [f"set {name} {on}" for name in MODERN_PATH] + ["wait 12"] for on in (0, 1)}
+    for shadows, (map_name, cameras) in ((mode, scene) for mode in MODERN_SHADOWS for scene in MODERN_SCENES.items()):
+        label = f"modern/{shadows}/{map_name.split('/')[-1]}"
+        save = out / label
+        lines = ["god", "notarget", "noclip", "wait 240", "g_stopTime 1", "wait 20"]
+        for name, position in cameras.items():
+            def look(kind: str) -> list[str]:
+                return [*shot(f"{name}-{kind}"), f"echo AUTOPBR_{kind}", "gfxInfo", "wait 2"]
+            lines += [f"setviewpos {position}", "wait 20", *look("classic"), *path[1], *look("modern"),
+                      f"set {CLASSIFY} 1", "wait 20", *look("automatic"), *path[0], *look("arb2"),
+                      *path[1], f"set {CLASSIFY} 0", "wait 20", *look("again"), *path[0]]
+        code, text = run_client(args, save, "gl", map_name, lines + ["quit"],
+                                cvars={**STILL, **MODERN_PROFILE, **MODERN_SHADOWS[shadows]})
+        clean(failures, label, code, text)
+        for name in cameras:
+            shots = {kind: digest(picture(save, f"{name}-{kind}")) for kind in ("classic", "modern", "automatic", "arb2", "again")}
+            says = {}
+            for kind in ("modern", "automatic", "again"):
+                found = re.search(rf"AUTOPBR_{kind}\b.*?Modern classic lighting:[^\n]* executed=(\d)[^\n]*? decline=(.*?) singlePass=",
+                                  text, re.S)
+                says[kind] = found.groups() if found else None
+            report[f"{label}/{name}"] = {**shots, "gfxInfo": says}
+            if "missing" in shots.values():
+                failures.check(False, f"{label}/{name}: every picture was taken", shots)
+                continue
+            # The two paths round differently, so a picture equal to ARB2's was drawn by ARB2, whatever gfxInfo says.
+            apart = difference(picture(save, f"{name}-classic"), picture(save, f"{name}-modern"))
+            report[f"{label}/{name}"]["modern against ARB2"] = apart
+            failures.check(says["modern"] == says["again"] == ("1", "none") and shots["modern"] == shots["again"] != shots["classic"],
+                           f"{label}/{name}: the modern path draws the view, before the switch and after it", {**says, **apart})
+            failures.check(says["automatic"] is not None and says["automatic"][0] == "0"
+                           and says["automatic"][1].startswith("automatic-pbr:"),
+                           f"{label}/{name}: it leaves automatic materials to ARB2 by name", says["automatic"])
+            failures.check(shots["automatic"] == shots["arb2"] not in (shots["modern"], shots["classic"]),
+                           f"{label}/{name}: the switch is seen with the modern path on")
 
 
 def tga(size: int, pixel) -> bytes:

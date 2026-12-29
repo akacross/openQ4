@@ -769,6 +769,7 @@ The corridor now names its first reason for refusing a view in the
 | Token | The corridor refused because |
 | --- | --- |
 | `no-submit-plan`, `modern-quality-off`, `gbuffer-pipeline`, `msaa`, `no-scissor`, `enhanced-or-cel`, `program` | a frame-level precondition failed |
+| `automatic-pbr:<material>` | the view shows a material drawn by [automatic PBR](automatic-pbr.md), which has only a classic record here; the PBR owners behind ARB2 draw it |
 | `skinned-or-deformed-geometry:<material>` | a classic receiver is GPU-skinned or deformed, or CPU-skinned with bit 8 cleared |
 | `overlay-linear-scene:<material>` | a material with overlay stages in the laboratory's linear scene, where ARB2's display-referred glow cannot be added |
 | `overlay-frame:<material>` | this frame a stage outside the overlay class is active (a burn stage once `parm7` is set), or a stage reads destination alpha its writer did not write |

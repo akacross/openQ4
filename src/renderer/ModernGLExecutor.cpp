@@ -2,6 +2,7 @@
 //
 
 #include "tr_local.h"
+#include "AutoPBR.h"
 #include "ModernGLExecutor.h"
 #include "ModernGLDrawPlan.h"
 #include "GLDebugScope.h"
@@ -19,6 +20,7 @@
 #include "ModernSpecularProbeAtlas.h"
 #include "ModernShadowMaps.h"
 #include "ModernClassicLightingGLSL.h"
+#include "PBRNativeContract.h"
 #include "LightProfiles.h"
 #include "ModernShadowPlanner.h"
 #include "RenderGraphResources.h"
@@ -9940,6 +9942,20 @@ static void R_ModernGLExecutor_PrepareClassicLighting( const idScenePacketFrame 
 			R_ModernGLExecutor_ClassicDecline( "second-view" );
 			R_ModernGLExecutor_ResetClassicCorridorState( false );
 			return;
+		}
+	}
+	// An automatic PBR material (AutoPBR.h) has a classic record here, so the
+	// corridor would draw its classic look and quietly undo the switch. The
+	// native owners behind ARB2 draw it as PBR: leave such a view to them.
+	if ( R_AutoPBR_Active() ) {
+		for ( int i = 0; i < root->numDrawSurfs; ++i ) {
+			const drawSurf_t *surf = root->drawSurfs[i];
+			if ( surf != NULL && surf->material != NULL && surf->material->HasPBR() && !surf->material->HasAuthoredPBR()
+					&& R_PBRNative_AutomaticSurfaceAllowed( surf ) ) {
+				R_ModernGLExecutor_ClassicDecline( "automatic-pbr", surf->material->GetName() );
+				R_ModernGLExecutor_ResetClassicCorridorState( false );
+				return;
+			}
 		}
 	}
 	// REN-02: walk the view's drawSurfs to collect unlit classic ambient
