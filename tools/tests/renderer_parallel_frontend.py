@@ -75,11 +75,6 @@ SERIAL = ("r_parallelFrontEnd 0", "bse_parallelMinCost 100000")
 SAME_GAME = {"bse_enabled": 0, "g_presentationInterpolation": 0, "g_parallelPhysics": 0, "r_lod_shadows": 0}
 
 
-# A shadow map draws a caster that moved within the last quarter second from its
-# list of live casters, by the wall clock; after this wait all of them are still.
-STOP_TIME = ("g_stopTime 1", "waitMsec 500")
-
-
 def combat_wave() -> list[str]:
     from performance_suite import AD1_ARENA_VIEW, _combat_wave
     return ["killMonsters", "killRagdolls", "killMoveables", "wait 10", AD1_ARENA_VIEW, *_combat_wave("fe")]
@@ -242,7 +237,9 @@ def scene_script(options: argparse.Namespace) -> tuple[str, list[str], list[str]
 
 def mode_toggle(options: argparse.Namespace) -> tuple[dict, list[str]]:
     map_name, script, views = scene_script(options)
-    script += [*STOP_TIME, "wait 20", "rendererFrontEndPrepStatus reset"]
+    # A shadow map draws a caster that moved within the last quarter second from its
+    # list of live casters, by the wall clock; after the wait all of them are still.
+    script += ["g_stopTime 1", "waitMsec 500", "wait 20", "rendererFrontEndPrepStatus reset"]
     passes = (("serial", SERIAL), ("parallel", SERIAL if options.control else FORCED), ("serial2", SERIAL))
     for index, view in enumerate(views):
         script += [view] if view else []
@@ -291,7 +288,7 @@ def jobs_script(options: argparse.Namespace, settings: tuple[str, ...]) -> tuple
     for view in views:
         script += [view] if view else []
         for _ in range(options.shots):
-            script += [f"wait {options.frames}", *STOP_TIME, "wait 4", "regenerateWorld", f"r_showFrontEndDigest {options.digest}", "wait 2",
+            script += [f"wait {options.frames}", "g_stopTime 1", "wait 4", "regenerateWorld", f"r_showFrontEndDigest {options.digest}", "wait 2",
                        "r_showFrontEndDigest 0", f"screenshot screenshots/fe_{shots}.tga", "g_stopTime 0"]
             shots += 1
     return map_name, script + ["wait 1", "rendererFrontEndPrepStatus"], shots
@@ -372,7 +369,7 @@ def mode_horde(options: argparse.Namespace) -> tuple[dict, list[str]]:
     if not options.basepath:
         return {}, ["--basepath is needed for Horde mode"]
     command = [sys.executable, str(ROOT / "tools/tests/mp_horde_smoke.py"), "--runtime-dir", str(options.binary.parent),
-               "--basepath", str(options.basepath), "--output-dir", str(output), "--client", "--bots", "2", "--waves", "2",
+               "--basepath", str(options.basepath), "--output-dir", str(output), "--client", "--bots", "2", "--waves", "3",
                "--start-wave", str(options.start_wave), "--wave-seconds", str(options.wave_seconds),
                "--server-set", "net_allowCheats=1", "--server-set", "g_hordeTestTarget=1"]
     settings = {line.split()[0]: line.split()[1] for line in FORCED}
@@ -383,7 +380,7 @@ def mode_horde(options: argparse.Namespace) -> tuple[dict, list[str]]:
     for key, value in settings.items():
         command += ["--client-set", f"{key}={value}"]
     for line in ("wait 200", "rendererFrontEndPrepStatus reset", "r_showFrontEndDigest 1",
-                 *(line for shot in range(6) for line in ("waitMsec 9000", f"screenshot screenshots/fe_{shot}.tga", "rendererFrontEndPrepStatus"))):
+                 *(line for shot in range(6) for line in ("waitMsec 9000", f"screenshot screenshots/fe_{shot}.tga", "rendererFrontEndPrepStatus", "hordeStatus"))):
         command += ["--client-cmd", line]
     result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=options.timeout)
     log = output / "client/baseoq4/logs/openq4.log"
