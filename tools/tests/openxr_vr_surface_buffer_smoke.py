@@ -43,6 +43,14 @@ STEPS = (
 ERRORS = re.compile(r"Validation Error|VUID-|GL_INVALID_|GL_OUT_OF_MEMORY|^ERROR:|failed to link", re.IGNORECASE)
 
 
+def occlusion_images(text: str, step: str) -> tuple[int, ...]:
+    """The bytes reported at a step and the size its occlusion was drawn at."""
+    state = text.partition(f"VR_SURFACE_{step}")[2][:900]
+    found = re.search(r", (\d+) bytes.*?occlusion drawn (\d+)x(\d+)", state, re.DOTALL)
+    assert found, f"no occlusion reported:\n{state}"
+    return tuple(map(int, found.groups()))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--basepath", type=Path, required=True, help="installed retail Quake 4 assets")
@@ -116,6 +124,10 @@ def main() -> None:
 
     state = text.partition("VR_SURFACE_reflections")[2][:900]
     assert re.search(r"reflection drawn \d+x\d+, history on", state), f"no reflections with a history:\n{state}"
+
+    # Four half-float images of history for each eye.
+    without, width, height = occlusion_images(text, "surface")
+    assert occlusion_images(text, "history")[0] - without == 2 * 4 * width * height * 8, "the memory reported is not both eyes'"
 
     def eye(name: str, side: str):
         with Image.open(profile / f"xr_{name}_{side}.tga") as image:
