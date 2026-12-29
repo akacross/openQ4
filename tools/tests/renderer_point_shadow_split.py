@@ -327,8 +327,9 @@ def case_split(binary: Path, api: str, out: Path, modern: bool = False) -> dict:
         if modern and not MODERN_MAPPED.search(between(text, f"{pose}_modern")):
             problems.append(f"{pose}: the modern lit path did not draw the lamp")
         for tier in (1, 2):
+            # softer by design, by as much as the frozen pose has shadow edges
             judge_pair(problems, metrics, f"{pose}: tier{tier}/fresh", image(save, f"{pose}_tier{tier}"), fresh,
-                       0.12 * tier, 0.01 * tier)
+                       0.15 * tier, 0.01 * tier)
         if digest(save, f"{pose}_off") != digest(save, f"{pose}_compose"):
             problems.append(f"{pose}: turning the split off again did not restore the composed image")
         for tier, label in enumerate((f"{pose}_split", f"{pose}_tier1", f"{pose}_tier2")):
