@@ -209,6 +209,14 @@ static void R_RT_AppendEntitySurfaces( const viewDef_t *viewDef, rtSceneSet_t *s
 			continue;
 		}
 
+		// An entity the view does not draw keeps its last pose, whose vertex stream
+		// may have been temporary: that memory holds other vertices by now, and the
+		// block may be freed. The backend then reads the pose from tri->verts.
+		if ( tri->tempAmbientCache && tri->tempAmbientCacheFrame != tr.frameCount ) {
+			tri->ambientCache = NULL;
+			tri->tempAmbientCache = false;
+			tri->tempAmbientCacheFrame = 0;
+		}
 		if ( tri->ambientCache != NULL ) {
 			R_TouchVertexCache( tri->ambientCache );
 		}

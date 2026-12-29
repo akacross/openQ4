@@ -230,8 +230,8 @@ covers both collision and tactical navigation generation.
 - **Large fights cost the processor less.** Worker threads now fill the vertex data of
   animated monsters and build their stencil shadows (`r_parallelFrontEndStages`, default
   `3`). With 64 monsters on `airdefense1` the renderer's front end takes about a third
-  less time on OpenGL and Vulkan, its slowest frames included. Smaller scenes run as
-  before. Players need to do nothing.
+  less time on OpenGL and Vulkan, and its slowest frames are shorter too. Smaller scenes
+  run as before. Players need to do nothing.
 - **Small effects no longer wake worker threads that cost more than they save.**
   The parallel front end (`r_parallelFrontEnd`, default `1`) starts only where a
   scene has enough work: 600 µs by estimate (`r_parallelFrontEndMinCost`), 300 µs
@@ -241,6 +241,9 @@ covers both collision and tactical navigation generation.
   Vulkan.
 - With the Vulkan render thread in mode 2, front-end work that this thread picked
   up could use memory of the wrong frame. That is fixed.
+- With Vulkan ray tracing on (`r_rayTracing` 1 or 2), monsters outside the view could
+  light and shadow the scene with the shape of something else, because their vertex
+  data had expired. In very large fights this could also end the game. That is fixed.
 - The gains on `airdefense1` in the section below came from single runs of an older
   build, and paired timing does not confirm them. How it works: [parallel front end](parallel-front-end.md).
 

@@ -2493,6 +2493,10 @@ capping with cross-emitter batching, and IES photometric light profiles.
   5108 µs on OpenGL. `combat_airdefense1`, `hub2` and Horde stay serial: a wave
   there gains nothing, and finding that out costs 3 to 9 µs. Horde with every
   result computed twice shows no difference in 2.2 million interaction results
-  and 90,291 vertex streams.
+  and 90,291 vertex streams. The review broke 1,115 shadow streams on purpose and
+  no picture changed, because the tests captured a frame after the pose; they now
+  capture the frame that poses the monsters, and the same break fails on both
+  backends. The Vulkan gain is measured at `r_vkRenderThread` 0 only: in mode 2
+  most waves run without streams.
   Open: a gain on scenes with less work than the crowd, which would take skinning
   and interactions in one job.

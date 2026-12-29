@@ -183,6 +183,18 @@ int main(){
 '''
 
 
+def check_off_view_poses() -> None:
+    """Ray tracing reads poses of monsters the view left; their temporary streams have expired by then."""
+    source = (ROOT / "src/renderer/RayTracingScene.cpp").read_text(encoding="utf-8")
+    drop = """if ( tri->tempAmbientCache && tri->tempAmbientCacheFrame != tr.frameCount ) {
+			tri->ambientCache = NULL;"""
+    for name, text, expected in (("production", source, True), ("expired-stream", source.replace(drop, "if ( false ) {"), False)):
+        body = function_body(text, "static void R_RT_AppendEntitySurfaces(")
+        found = body.find(drop)
+        if (0 <= found < body.find("R_TouchVertexCache( tri->ambientCache )")) != expected:
+            raise AssertionError(f"{name}: an expired vertex stream must be dropped before ray tracing touches it")
+
+
 def main():
     main_source = (ROOT / "src/renderer/tr_main.cpp").read_text(encoding="utf-8")
     cache_source = (ROOT / "src/renderer/VertexCache.cpp").read_text(encoding="utf-8")
@@ -214,7 +226,8 @@ def main():
             result = subprocess.run([str(exe)], capture_output=True, timeout=20)
             if (result.returncode == 0) != expected:
                 raise AssertionError(f"{name}: unexpected exit {result.returncode}: {result.stderr.decode(errors='replace')}")
-    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, inline-capture receipts, teardown/reinit and 3 negative controls passed")
+    check_off_view_poses()
+    print("Frame ownership: concurrent arenas, large/aligned allocations, shared-triangle retirement, cache slots, inline-capture receipts, teardown/reinit off-view poses and negative controls passed")
 
 
 if __name__ == "__main__":
