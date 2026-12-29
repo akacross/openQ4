@@ -9,8 +9,9 @@ once the scene is set up, so two captures differ only by what was changed.
   parity   the batched and capped pictures equal a baseline build's, which holds
            whenever only the speed of the feature changed
   fade     with r_transparencyCapSkip no frame of a cap that comes in changes more
-           than the moving scene does or strays from both ends of the fade, and a
-           scene not worth capping is left alone
+           than the moving scene does or strays from both ends of the fade, a
+           mirror fades along with the view that decides, and a scene not worth
+           capping is left alone
   stress   render thread modes, resize, vid_restart, map change, stereo and the
            overlay, with Vulkan validation or OpenGL error checks on
   capture  writes the scenes' primitives for openq4-transparency-batch-benchmark
@@ -43,13 +44,16 @@ CFG = "transparency_batch.cfg"
 LOG = "logs/transparency_batch.log"
 
 FAILURE_TOKENS = (
-    "VUID-", "Validation Error", "SYNC-HAZARD", "Unknown command", "GL_INVALID_", "GL error",
+    "VUID-", "Validation Error", "Vulkan validation:", "GL_CheckErrors", "type=error", "type=undefined", "SYNC-HAZARD", "Unknown command", "GL_INVALID_", "GL error",
     "tracked texture unit", "frame geometry ring overflow", "failed to resume the main rendering scope",
     "shader compile", "program link", "ERROR:",
 )
+# Printed once error checking is on. A run without it proves nothing about errors.
+CHECKING_TOKENS = {"vulkan": "validation enabled (VK_LAYER_KHRONOS_validation", "gl": "OpenGL debug output callback enabled"}
 
 ARENA = (9400.0, -6700.0, 24.0)
 ARENA_VIEW = "setviewpos 9400 -6700 72 0 90 0"
+BEHIND_VIEW = "setviewpos 9400 -7250 72 0 270 0"
 DISTANT_VIEW = "setviewpos 10324 -6964 420 12 0 0"
 FIRES = ("effects/fire/column_128.fx", "effects/smoke/slowsmoke_256.fx", "effects/fire/wall_128.fx",
          "effects/smoke/air_defense_smokecolumn.fx", "effects/fire/columnshort_64.fx", "effects/smoke/slowsmoke_64.fx")
@@ -78,10 +82,16 @@ def repeatable_lines(scene: str) -> list[str]:
     return lines
 
 
+# `spawn` turns an entity by the player's yaw. The mirror's front faces south at angle 0.
+def mirror(x: float) -> str:
+    return spawn("func_static", "tb_mirror", x, ARENA[1] + 130.0, f'model "{MIRROR_MODEL}" solid 0 angle 0', ARENA[2] + 55.0)
+
+
 BARREL = ("model models/mapobjects/strogg/barrels/medium1_low.lwo burn 0 health 5 "
           "fx_explode effects/explosions/barrel.fx def_splash_damage damage_explosion")
 
 MIRROR_MODEL = "models/tb_mirror.ase"
+RENDER_THREAD_TOKEN = "Render thread started"
 
 RESET = ("r_transparencyBatching 0", "r_transparencyOverdrawCap 0", "r_showTransparencyOverdraw 0",
          "r_transparencyMaxLayers 8", "r_transparencyTileSize 64")
@@ -134,9 +144,16 @@ def mirror_scene() -> list[str]:
         lines.append(spawn("func_fx", f"tb_fx{i}", ARENA[0] + (i % 3 - 1) * 90.0 + (-130.0 if ahead else 60.0),
                            ARENA[1] + (260.0 + i // 3 * 90.0 if ahead else -170.0 - (i // 3 - 3) * 80.0),
                            f"fx {FIRES[i % len(FIRES)]} loop 1 start_on 1"))
-    lines.append(spawn("func_static", "tb_mirror", ARENA[0] + 75.0, ARENA[1] + 130.0,
-                       f'model "{MIRROR_MODEL}" solid 0', ARENA[2] + 55.0))
-    return lines + ["wait 420"]
+    return [*lines, mirror(ARENA[0] + 75.0), "wait 420"]
+
+
+def behind_scene() -> list[str]:
+    """Fires behind the arena view, which shows them only in a mirror."""
+    lines = ["killMonsters", "killMoveables", "wait 10", BEHIND_VIEW, "bse_singleEffect e/"]
+    for i in range(18):
+        lines.append(spawn("func_fx", f"tb_fx{i}", ARENA[0] + (i % 6 - 2.5) * 60.0, ARENA[1] - 780.0 - (i // 6) * 70.0,
+                           f"fx {FIRES[i % len(FIRES)]} loop 1 start_on 1"))
+    return [*lines, mirror(ARENA[0] + 20.0), "wait 420"]
 
 
 def ordinary_scene() -> list[str]:
@@ -158,9 +175,12 @@ SCENES = {"effects": ("game/airdefense1", effects_scene), "distant": ("game/aird
           "mirror": ("game/airdefense1", mirror_scene), "hall": ("game/hub2", hall_scene)}
 
 
+def frozen(scene: list[str]) -> list[str]:
+    return ["noclip", "notarget", "god", "g_showHud 0", "ui_showGun 0", *RESET, "wait 30", *scene, "g_stopTime 1", "wait 20"]
+
+
 def scene_lines(scene: str) -> list[str]:
-    return ["noclip", "notarget", "god", "g_showHud 0", "ui_showGun 0", *RESET, "wait 30",
-            *SCENES[scene][1](), "g_stopTime 1", "wait 20"]
+    return frozen(SCENES[scene][1]())
 
 
 def shot(name: str) -> str:
@@ -231,6 +251,8 @@ def run_client(binary: Path, api: str, out: Path, lines: list[str], *, size=(128
     text = re.sub(r"\^\d", "", path.read_text(errors="replace")) if path.exists() else ""
     if code != 0:
         raise RuntimeError(f"{out.name}: client exit {code}")
+    if validation and CHECKING_TOKENS[api] not in text:
+        raise RuntimeError(f"{out.name}: error checking was not active")
     return text
 
 
@@ -442,6 +464,34 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
     if not report["starts_classic"]:
         errors.append(f"fade {api} cap: without batching the uncapped picture is not the classic one")
 
+    # A mirror follows the main view. Once that has nothing left to cap, the mirror gives up the cap in steps too.
+    lines = frozen(behind_scene()) + ["r_transparencyMaxLayers 3"]
+    shots_after = 36
+    for name, cvars in FADES.items():
+        lines += [*cvars, "r_transparencyOverdrawCap 1", ARENA_VIEW, "r_transparencyCapSkip 2", "wait 4", shot(f"{name}_uncapped"),
+                  "r_transparencyCapSkip 0", "wait 4", shot(f"{name}_capped"), "r_transparencyCapSkip 1", BEHIND_VIEW, "wait 100",
+                  f"echo TB_{name}_capping", "rendererTransparencyStatus", ARENA_VIEW, "wait 2",
+                  f"echo TB_{name}_turned", "rendererTransparencyStatus"]
+        for i in range(shots_after):
+            lines += [shot(f"{name}_{i:02d}"), "wait 3"]
+    out = args.out / f"follow_{api}"
+    text = run_client(args.binary, api, out, lines, cvars={**args.device, "bse_singleEffect": "none/", "bse_skipCulledLoopService": 0})
+    errors += log_errors(text, out.name)
+    for name in FADES:
+        uncapped, capped = (picture(out, f"{name}_{kind}") for kind in ("uncapped", "capped"))
+        shots = [picture(out, f"{name}_{i:02d}") for i in range(shots_after)]
+        steps = [difference(a, b)["mean"] for a, b in zip(shots, shots[1:])]
+        info = {when: statuses(text).get(f"{name}_{when}", {}) for when in ("capping", "turned")}
+        row = {"one_step": difference(uncapped, capped), "steps": steps, "status": info,
+               "starts_capped": sha(shots[0]) == sha(capped), "ends_uncapped": sha(shots[-1]) == sha(uncapped)}
+        report[f"follow_{name}"] = row
+        if info["capping"].get("capRan") != "1" or int(info["turned"].get("dropped", 0)) != 0 or not row["one_step"]["changed"]:
+            errors.append(f"fade {api} {name}: the mirror had no cap to give up, so nothing was measured")
+        elif not row["starts_capped"] or not row["ends_uncapped"]:
+            errors.append(f"fade {api} {name}: the mirror does not go from the capped to the uncapped picture")
+        elif max(steps) > 0.5 * row["one_step"]["mean"]:
+            errors.append(f"fade {api} {name}: the mirror gives up its cap in one step")
+
     lines = scene_lines("ordinary")
     for name, cvars in FADES.items():
         lines += [*RESET, *cvars, "wait 6", shot(f"{name}_plain"), "r_transparencyCapSkip 1", "r_transparencyOverdrawCap 1",
@@ -477,13 +527,24 @@ def case_stress(args, api: str, errors: list[str]) -> dict:
         out = args.out / f"stress_{api}_{thread}"
         text = run_client(args.binary, api, out, lines, cvars={**args.device, "r_vkRenderThread": thread}, timeout=420)
         errors += log_errors(text, out.name)
-        report[f"render_thread_{thread}"] = {"status": statuses(text)}
+        info = statuses(text)
+        report[f"render_thread_{thread}"] = {"status": info}
+        for tag, grid in {"on": "20x12", "resized": "25x15", "stereo": "10x12"}.items():
+            seen = info.get(tag, {})
+            if seen.get("grid") != grid or seen.get("capRan") != "1" or int(seen.get("dropped", 0)) == 0:
+                errors.append(f"{out.name} {tag}: the cap did not run on a {grid} grid")
+        if int(info.get("map", {}).get("translucentSurfs", 0)) == 0:
+            errors.append(f"{out.name}: the second map shows no translucent surface")
+        if thread and RENDER_THREAD_TOKEN not in text:
+            errors.append(f"{out.name}: the render thread did not start")
 
     out = args.out / f"mirror_{api}"
     text = run_client(args.binary, api, out, scene_lines("mirror") + [shot("off"), *on, "wait 6", shot("on"), "echo TB_mirror",
                       "rendererTransparencyStatus", *RESET, "wait 6", shot("again")], cvars=args.device)
     errors += log_errors(text, out.name)
     report["mirror"] = {"status": statuses(text), "changed": difference(picture(out, "off"), picture(out, "on"))}
+    if not report["mirror"]["changed"]["changed"]:
+        errors.append(f"stress {api}: the features change nothing in the mirror scene")
     if sha(picture(out, "off")) != sha(picture(out, "again")):
         errors.append(f"stress {api}: the mirror scene does not come back when the features go off")
 
@@ -498,6 +559,8 @@ def case_stress(args, api: str, errors: list[str]) -> dict:
         report["pictures"] = {state: [sha(picture(out, f"{state}_{thread}")) for thread in threads] for state in ("off", "on")}
         if any(len(set(found)) != 1 for found in report["pictures"].values()):
             errors.append(f"stress {api}: the picture depends on r_vkRenderThread")
+        if set(report["pictures"]["off"]) & set(report["pictures"]["on"]) or RENDER_THREAD_TOKEN not in text:
+            errors.append(f"stress {api}: the features or the render thread did not run")
     return report
 
 
