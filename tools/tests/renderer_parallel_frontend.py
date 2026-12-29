@@ -521,15 +521,19 @@ def pair_times(path: Path, pairs: int) -> tuple[list[float], list[float], str]:
     # The profile may start after the first mark, and a frame may be held up.
     # Between the skipped frames and the quickest others, whatever those draw.
     ordered = sorted(times)
-    limit = min(0.5 * percentile(times, 0.5), math.sqrt(max(ordered[PAIR_MARKS], 0.1) * ordered[3 * PAIR_MARKS]))
+    limit = math.sqrt(max(ordered[PAIR_MARKS], 0.1) * ordered[3 * PAIR_MARKS])
     skipped = {i for i, time in enumerate(times) if time < limit}
 
     def marked(start: int) -> set[int]:
         places = (start + 2 * i for i in range(2 * PAIR_MARKS + pairs) if i < PAIR_MARKS or i >= PAIR_MARKS + pairs)
         return {i for i in places if 0 <= i < len(times)}
 
+    # A network game has frames that take long without a front end, so some marks
+    # may be missing. They must not fit half as well one frame on or back, which
+    # would exchange the two sides.
     start = min(range(-4, 9), key=lambda s: len(marked(s) ^ skipped))
-    if len(marked(start) ^ skipped) > 4:
+    fits = [len(marked(s) & skipped) for s in (start, start - 1, start + 1)]
+    if fits[0] < PAIR_MARKS or 2 * max(fits[1:]) > fits[0]:
         return [], [], f"the marked frames are not where they belong: {sorted(skipped)[:40]}"
     begin, end = start + 2 * PAIR_MARKS, start + 2 * (PAIR_MARKS + pairs)
     return times[begin:end:2], times[begin + 1:end:2], ""
