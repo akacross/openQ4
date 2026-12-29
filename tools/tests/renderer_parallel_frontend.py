@@ -12,9 +12,9 @@ writable files under .tmp/, and checks in each mode:
           forced on, play the same fixed-step game and stop its time at the
           same moments, where every interaction is made anew. The draw lists of
           those views, with their geometry and order, the front end's counters
-          and the captures must be the same, bit for bit. Effects and
-          parallel physics are off, so that the renderer sees one game (see
-          SAME_GAME). A weapon's screen still starts its pulse a tic sooner or
+          and the captures must be the same, bit for bit. Effects, parallel
+          physics and the shadow LOD are off, so that the renderer sees one game
+          (see SAME_GAME). A weapon's screen still starts its pulse a tic sooner or
           later, by the wall clock, so two processes of one kind can already
           differ: the pair is repeated, up to --tries times, until each moment
           has been seen the same with and without jobs.
@@ -69,8 +69,10 @@ SERIAL = ("r_parallelFrontEnd 0", "bse_parallelMinCost 100000")
 
 # What makes one process's game differ from the next one's, apart from the
 # renderer: effects and interpolation follow the wall clock, and physics solved
-# in parallel leaves some monsters in a slightly different place.
-SAME_GAME = {"bse_enabled": 0, "g_presentationInterpolation": 0, "g_parallelPhysics": 0}
+# in parallel leaves some monsters in a slightly different place. How long the
+# shadow LOD holds a shadow depends on the frames drawn since the start, which
+# loading screens draw by the wall clock.
+SAME_GAME = {"bse_enabled": 0, "g_presentationInterpolation": 0, "g_parallelPhysics": 0, "r_lod_shadows": 0}
 
 
 def combat_wave() -> list[str]:

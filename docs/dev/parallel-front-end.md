@@ -30,15 +30,18 @@ On the measured machine (a Core i7-13700H) a wave costs its caller about 45
 microseconds before it does anything, and the work itself takes the workers two
 to four times as long as the main thread: they are often efficiency cores, and
 the vertices they read were last touched by the main thread. What they write has
-to come back the same way, because the walk uploads or links it. A wave of 100
-microseconds of work therefore gains nothing, and one of 400 can gain 200.
+to come back the same way, because the walk uploads or links it. Skinning the
+38,000 vertices of 64 monsters (0.3 milliseconds) in a wave made the front end 40
+to 50 microseconds slower; the 153,000 vertices of the same monsters at
+`r_md5Subdivision 1` made it 190 to 230 faster.
 
 `R_FrontEndWave_Run` and `R_FrontEndPrep_Run` hold every wave of the front end
 to `r_parallelFrontEndMinCost`, by estimates in nanoseconds that were measured on
 the stock maps. The waves of a whole view (portal culling, the scissors of its
 entities, the preparation of its lights) are far below the limit there: culling
-all of a large view to its portals takes 10 to 35 microseconds. Skinning is
-above it in a fight with dozens of monsters.
+all of a large view to its portals takes 10 to 35 microseconds. With the default
+limit the stock scenes run the serial front end, at its speed, and a wave starts
+where a view skins more than about 75,000 vertices.
 
 Portal culling decides before it collects its pairs, by what the views before
 needed, because collecting them costs more than culling a small view.
@@ -123,9 +126,9 @@ on the costs, never on timing.
 | --- | --- | --- |
 | `r_parallelFrontEnd` | 1 | every parallel stage of the front end |
 | `r_parallelFrontEndStages` | 2 | 1 = light interactions, 2 = deforms and decals (the numbers add up) |
-| `r_parallelFrontEndMinCost` | 200 | estimated microseconds of a wave below which the main thread runs it alone; 0 = always share |
+| `r_parallelFrontEndMinCost` | 600 | estimated microseconds of a wave below which the main thread runs it alone; 0 = always share |
 | `r_parallelFrontEndVerify` | 0 | the main thread computes every used light-interaction result again and compares |
-| `bse_parallelMinCost` | 120 | the same limit for effect geometry |
+| `bse_parallelMinCost` | 300 | the same limit for effect geometry; at 160 a wave neither gained nor lost |
 | `r_showFrontEndDigest` | 0 | prints hashes of each view's draw lists and counters; 2 = also one line for every surface |
 | `r_stableViewOrder` | 0 | groups a view's entities by model name instead of model address, so two processes draw in the same order |
 
@@ -162,4 +165,7 @@ belong to an allocation of the current frame.
 A view's entities are grouped by the address of their model, as Quake 4 did, so
 two processes draw surfaces of equal sort in different orders unless
 `r_stableViewOrder` is set. Effects draw their random seeds from the wall clock
-and never match between processes.
+and never match between processes. The shadow LOD (`r_lod_shadows`) holds a
+shadow for a number of frames that depends on how many the process has drawn, its
+loading screens included, so a distant monster may cast in one process and not in
+the next; `--mode jobs` turns it off.
