@@ -60,6 +60,8 @@ REPORT = re.compile(
 MODERN = {name: 1 for name in ("r_rendererModernExecutor", "r_rendererModernSubmit", "r_rendererModernOpaque",
                               "r_rendererModernDeferred", "r_rendererForwardPlus", "r_rendererModernVisible")}
 MODERN_MAPPED = re.compile(r"Modern classic lighting: ready=1 executed=1 .* shadowMapped=[1-9]")
+# --basepath and --timeout, for a machine without an installed game or a GPU
+HOST: dict = {"basepath": None, "timeout": 0}
 FIELDS = ("split", "tier", "faceCache", "splitPasses", "moverFaces", "staticCopies", "declined",
           "faceRefreshes", "facesRendered", "facesKept")
 
@@ -104,6 +106,8 @@ def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: d
         "r_shadowMapReport": 1, "r_shadowMapReportInterval": 1, "r_rendererGpuTimers": 1,
     }
     values.update(cvars or {})
+    if HOST["basepath"]:
+        values["fs_basepath"] = HOST["basepath"]
     args = [str(binary)]
     for name, value in values.items():
         args += ["+set", name, str(value)]
@@ -112,7 +116,7 @@ def run_client(binary: Path, api: str, save: Path, lines: list[str], *, cvars: d
         process = subprocess.Popen(args, cwd=str(binary.parent), stdout=out, stderr=subprocess.STDOUT,
                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
         try:
-            code: int | str = process.wait(timeout=timeout)
+            code: int | str = process.wait(timeout=HOST["timeout"] or timeout)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
@@ -759,12 +763,15 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=ROOT / ".tmp" / "point_shadow_split")
     parser.add_argument("--api", nargs="+", choices=("gl", "vulkan"), default=["gl", "vulkan"])
     parser.add_argument("--case", nargs="+", choices=CASES, default=["split", "faces", "combined", "lifetime"])
+    parser.add_argument("--basepath", type=Path, help="Installed Quake 4, where the client does not find it")
+    parser.add_argument("--timeout", type=int, default=0, help="Seconds a launch may take, for software drivers")
     parser.add_argument("--modern", action="store_true", help="Draw the split case through OpenGL's modern lit path")
     args = parser.parse_args()
     if args.modern and (args.api != ["gl"] or args.case != ["split"]):
         parser.error("--modern goes with --api gl --case split")
     if "baseline" in args.case and args.baseline is None:
         parser.error("--case baseline needs --baseline")
+    HOST.update(basepath=args.basepath, timeout=args.timeout)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     binary = args.binary.resolve()
