@@ -37,6 +37,7 @@ from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RUNTIME = ROOT / ".install"
+EXE, LIB = (".exe", ".dll") if os.name == "nt" else ("", ".so")
 DEFAULT_OUT = ROOT / ".tmp" / "renderer-cinematic-dof"
 
 CAMERA_FPS = 24
@@ -366,7 +367,8 @@ def run_scene(args: argparse.Namespace, backend: str, name: str, scene: Scene) -
 
     width, height = (640, 360) if args.survey else (1280, 720)
     cmd = [
-        str(args.runtime / "openQ4-client_x64.exe"),
+        str(args.runtime / f"openQ4-client_x64{EXE}"),
+        *(["+set", "fs_basepath", str(args.basepath)] if args.basepath else []),
         "+set", "fs_savepath", str(savepath),
         # generated images and pipelines, so later scenes start faster
         "+set", "fs_cachepath", str(args.out / f"cache_{backend}"),
@@ -608,7 +610,7 @@ def compare_backends(args: argparse.Namespace, name: str, scene: Scene) -> tuple
 
 
 def runtime_identity(runtime: Path) -> dict[str, str]:
-    files = ("openQ4-client_x64.exe", "renderer-gl_x64.dll", "renderer-vk_x64.dll", "baseoq4/game_x64.dll")
+    files = (f"openQ4-client_x64{EXE}", f"renderer-gl_x64{LIB}", f"renderer-vk_x64{LIB}", f"baseoq4/game_x64{LIB}")
     return {name: hashlib.sha256((runtime / name).read_bytes()).hexdigest()[:16]
             for name in files if (runtime / name).is_file()}
 
@@ -649,6 +651,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runtime", type=Path, default=DEFAULT_RUNTIME)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--basepath", type=Path, help="retail Quake 4 folder; default: the engine's own discovery")
     ap.add_argument("--backends", nargs="+", default=["vk", "gl"], choices=("vk", "gl"))
     ap.add_argument("--scenes", nargs="+", metavar="SCENE", help="default: every scene whose content is available")
     ap.add_argument("--survey", type=int, default=0, metavar="N", help="contact sheet every N camera frames")
