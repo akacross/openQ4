@@ -9,7 +9,8 @@ once the scene is set up, so two captures differ only by what was changed.
   parity   the batched and capped pictures equal a baseline build's, which holds
            whenever only the speed of the feature changed
   fade     with r_transparencyCapSkip no frame of a cap that comes in changes more
-           than the moving scene does, and a scene not worth capping is left alone
+           than the moving scene does or strays from both ends of the fade, and a
+           scene not worth capping is left alone
   stress   render thread modes, resize, vid_restart, map change, stereo and the
            overlay, with Vulkan validation or OpenGL error checks on
   capture  writes the scenes' primitives for openq4-transparency-batch-benchmark
@@ -259,6 +260,12 @@ def difference(a: Path, b: Path) -> dict[str, float]:
             "mean": round(float(delta.mean()), 5)}
 
 
+def outside(path: Path, a: Path, b: Path) -> float:
+    """How far a picture lies outside of two others, for example by a flash that neither of them shows."""
+    image, x, y = (np.asarray(Image.open(p).convert("RGB"), dtype=np.int16) for p in (path, a, b))
+    return round(float(np.maximum(0, np.maximum(np.minimum(x, y) - image, image - np.maximum(x, y))).mean()), 5)
+
+
 def both_runtimes(args, api: str, name: str, scene: str, lines: list[str], errors: list[str], cvars=None,
                   **kw) -> dict[str, Path]:
     dirs = {}
@@ -354,9 +361,10 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
             for i in range(moving):
                 lines += ["wait 1", shot(f"moving_{name}_{cap}_{i}")]
     # Capping holds on for a while after the camera left the smoke, then it lets go.
+    # With batching a view that has nothing to drop needs no hold.
     for name, cvars in FADES.items():
         lines += [*RESET, *cvars, "r_transparencyOverdrawCap 1", "r_transparencyCapSkip 1", "g_stopTime 0", ARENA_VIEW, "wait 100",
-                  DISTANT_VIEW, "wait 2", "g_stopTime 1", "wait 4", f"echo TB_{name}_holds", "rendererTransparencyStatus",
+                  f"echo TB_{name}_capping", "rendererTransparencyStatus", DISTANT_VIEW, "wait 2", "g_stopTime 1", "wait 4", f"echo TB_{name}_holds", "rendererTransparencyStatus",
                   "wait 200", f"echo TB_{name}_released", "rendererTransparencyStatus", shot(f"{name}_released"),
                   "r_transparencyOverdrawCap 0", "wait 4", shot(f"{name}_without")]
     out = args.out / f"fade_{api}"
@@ -367,15 +375,18 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
         uncapped, capped = (picture(out, f"{name}_{kind}") for kind in ("uncapped", "capped"))
         shots = [uncapped] + [picture(out, f"{name}_{i:02d}") for i in range(frames)]
         steps = [difference(a, b) for a, b in zip(shots, shots[1:])]
-        motion = {}
+        motion, travel = {}, {}
         for cap in (0, 1):
             names = [f"moving_{name}_{cap}_{i}" for i in range(moving)]
+            travel[cap] = difference(picture(out, names[0]), picture(out, names[-1]))["mean"]
             motion[cap] = [difference(picture(out, a), picture(out, b))["mean"] for a, b in zip(names, names[1:])]
         fading = [step["mean"] for step in steps if step["mean"] > 0.0] or [0.0]
         row = {"frames": len(shots), "one_step": difference(uncapped, capped),
                "ends_capped": sha(shots[-1]) == sha(capped),
                "released": sha(picture(out, f"{name}_released")) == sha(picture(out, f"{name}_without")),
-               "release": [statuses(text).get(f"{name}_{when}", {}).get("capRan") for when in ("holds", "released")], "end_difference": difference(shots[-1], capped),
+               "release": [statuses(text).get(f"{name}_{when}", {}).get("capRan") for when in ("capping", "holds", "released")],
+               "end_difference": difference(shots[-1], capped),
+               "strays": max(outside(frame, uncapped, capped) for frame in shots), "scene_travel": travel,
                "average_step": statistics.mean(fading), "largest_step": max(fading),
                "fade_top": sorted(fading)[-6:],
                **{f"motion_{kind}": {"average": statistics.mean(motion[cap]), "largest": max(motion[cap]),
@@ -393,8 +404,10 @@ def case_fade(args, api: str, errors: list[str]) -> dict:
         # Batching sorts whole groups, so its picture jumps now and then in any moving scene.
         if name == "cap" and row["largest_step"] > row["motion_uncapped"]["largest"]:
             errors.append(f"fade {api} {name}: a step stands out from the moving scene")
-        if row["release"] != ["1", "0"]:
-            errors.append(f"fade {api} {name}: the cap did not hold on and then let go, so that was not measured")
+        if row["strays"] > max(row["one_step"]["mean"], *travel.values()):
+            errors.append(f"fade {api} {name}: a frame lies far outside of both ends of the fade")
+        if row["release"] != ["1", "0" if name == "both" else "1", "0"]:
+            errors.append(f"fade {api} {name}: the cap did not run, hold on and let go, so that was not measured")
         elif not row["released"]:
             errors.append(f"fade {api} {name}: a cap that let go does not leave the uncapped picture")
 

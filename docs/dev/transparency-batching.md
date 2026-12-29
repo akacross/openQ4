@@ -75,26 +75,29 @@ decide whether capping runs, never what it draws.
   exact depth order also splits the emitters into many more draws.
 
 Capped and uncapped pictures differ, so a view that is on screen never changes
-from one to the other at once. For `CAP_FADE_STEPS` (64) frames the primitives
-that the cap drops are still drawn, weaker from frame to frame. The farthest go
-first, in proportion to the pixels they fill. Smoke hides what is behind it, so
-the nearest dropped smoke makes most of the difference and gets half of the
-time. What the cap keeps is the same in every frame of the fade, the last frame
-is the ordinary capped picture, and capping stops the same way in reverse. The
-strength scales vertex alpha or colour, whichever the material's blend needs. A
-stage that ignores vertex colour cannot fade: its primitives leave one by one,
-each when its strength passes one half.
+from one to the other at once. A fade takes `CAP_FADE_STEPS` (64) frames. What the
+cap keeps is the same in every one of them, the last frame is the ordinary capped
+picture, and capping stops the same way in reverse. The strength scales vertex
+alpha or colour, whichever the material's blend needs. A stage that ignores vertex
+colour cannot fade: its primitives leave when their strength passes one half.
+
+With batching, the primitives that the cap drops are still drawn, weaker from
+frame to frame. The farthest go first, in proportion to the pixels they fill.
+Smoke hides what is behind it, so the nearest dropped smoke makes most of the
+difference and gets half of the time.
 
 Without batching the fade also has to lead from the classic draw order to the
-depth order (`MixDrawOrders`). From the farthest to the nearest the primitives
-leave their classic places and go to the back in depth order, so two of them
-change places at most once, and translucent surfaces that are not batched never
-move. `PrimitiveSet_t::breaks` and `BatchRun_t::breaksBefore` tell where those
-are. A near sprite can cover the whole screen, so none jumps: each is drawn at
-both places for a while, weaker at the one and stronger at the other. That costs
-up to half of the uncapped fill on top for part of the fade. The classic order
-may draw far smoke in front, so what the cap drops starts to weaken only when
-part of it has gone to the back.
+depth order (`ScheduleInOrder`). What the cap keeps is drawn first, stronger from
+frame to frame, and the whole classic picture follows, weaker by the same share.
+Nothing moves to another place in the order, so every primitive changes evenly.
+Translucent surfaces that are not batched stay where they are.
+`PrimitiveSet_t::breaks` and `BatchRun_t::breaksBefore` tell where that is. A
+frame of such a fade fills as much as the uncapped picture and what the cap keeps
+together.
+
+In both cases fire leaves ahead of the smoke. The classic order may hide a fire
+behind smoke that is farther away, and dense fire has many layers that the cap
+drops. If the smoke went first, the full fire would flash up in between.
 
 A view with no earlier frame, for example after a map load, starts capped.
 
@@ -113,7 +116,8 @@ The second eye and the subviews of a frame follow its first main view.
 - `tools/tests/renderer_transparency_batch.py` runs the live checks. See its
   `--help` for the cases. `off` and `parity` compare whole captures with those
   of another build, and `fade` compares every frame of a fade with the
-  frame-to-frame change of the same scene in motion.
+  frame-to-frame change of the same scene in motion, and with both ends of the
+  fade.
 
 A quad twisted into a bow tie can lie outside its own edges in every tile.
 Capping then treats it as off screen, so such a quad disappears while capping

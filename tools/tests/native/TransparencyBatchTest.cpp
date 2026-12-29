@@ -1058,8 +1058,19 @@ static double MeanChange( const std::vector<float> &a, const std::vector<float> 
 	return sum / static_cast<double>( a.size() );
 }
 
+// How far a picture lies outside of two others, for example by a flash of fire
+// that neither of them shows.
+static double MeanOutside( const std::vector<float> &image, const std::vector<float> &a, const std::vector<float> &b ) {
+	double sum = 0.0;
+	for ( size_t i = 0; i < image.size(); ++i ) {
+		sum += std::max( 0.0f, std::max( std::min( a[i], b[i] ) - image[i], image[i] - std::max( a[i], b[i] ) ) );
+	}
+	return sum / static_cast<double>( image.size() );
+}
+
 // Drawn pictures of a whole fade: from the uncapped image to the capped one no
-// step may stand out, and the kept primitives never change.
+// step may stand out, no picture may stray from both, and the kept primitives
+// never change.
 static void TestCapFadesWithoutAStep() {
 	float mv[16], mvp[16];
 	transparencySets::BuildCamera( mv, mvp );
@@ -1081,8 +1092,10 @@ static void TestCapFadesWithoutAStep() {
 		PlanSet( prims, mv, mvp, cfg, -1, ws );
 		// Without batching an uncapped view is left to the classic path.
 		std::vector<float> last = batching ? DrawPlan( ws, mvp ) : DrawClassic( prims, mvp );
-		const double whole = MeanChange( last, capped );
+		const std::vector<float> uncapped = last;
+		const double whole = MeanChange( uncapped, capped );
 		double largest = 0.0;
+		double outside = 0.0;
 		double lastFill = batching ? ws.stats.emittedScreenPixels : 1e30;
 		for ( int fade = CAP_FADE_STEPS - 1; fade >= 0; --fade ) {
 			PlanSet( prims, mv, mvp, cfg, fade, ws, batching );
@@ -1091,22 +1104,27 @@ static void TestCapFadesWithoutAStep() {
 			EXPECT_TRUE( ws.stats.emittedScreenPixels <= lastFill * 1.001, "each step draws less" );
 			const std::vector<float> image = DrawPlan( ws, mvp );
 			largest = std::max( largest, MeanChange( last, image ) );
+			outside = std::max( outside, MeanOutside( image, uncapped, capped ) );
 			last = image;
 			lastFill = ws.stats.emittedScreenPixels;
 		}
-		std::printf( "  %s fade of %d sprites: whole change %.2f, largest step %.2f\n",
-			batching ? "batched" : "classic", set.sprites, whole, largest );
-		EXPECT_TRUE( whole > 0.5 && largest < whole * 0.2, "no step of the fade stands out" );
+		std::printf( "  %s fade of %d sprites: whole change %.2f, largest step %.2f, outside %.2f\n",
+			batching ? "batched" : "classic", set.sprites, whole, largest, outside );
+		EXPECT_TRUE( whole > 0.5 && largest < whole * 0.1, "no step of the fade stands out" );
+		EXPECT_TRUE( outside < whole * 0.25, "no picture of the fade strays from both ends" );
 		EXPECT_TRUE( MeanChange( last, capped ) == 0.0, "the fade ends on the ordinary capped image" );
 	}
 }
 
-// Surfaces that are not in the set stay where the classic order has them. The
-// primitives that go to the back pass them.
+// Without batching a fade draws what the cap keeps behind the classic picture.
+// Surfaces that are not in the set stay where the classic order has them.
 static void TestFadeKeepsForeignSurfacesInPlace() {
 	float mv[16], mvp[16];
 	transparencySets::BuildCamera( mv, mvp );
-	const std::vector<InputPrimitive_t> prims = transparencySets::MakeEmitters( { 21u, 10, 1200, 180.0f, 900.0f, 30.0f, 90.0f, 60.0f } );
+	std::vector<InputPrimitive_t> prims = transparencySets::MakeEmitters( { 21u, 10, 1200, 180.0f, 900.0f, 30.0f, 90.0f, 60.0f } );
+	for ( size_t i = 0; i < prims.size(); i += 50u ) {
+		prims[i].fadeMode = FADE_NONE;
+	}
 	const int count = static_cast<int>( prims.size() );
 	const uint32_t breaks[4] = { 240u, 240u, 600u, 1100u };
 	BatchConfig_t cfg = DefaultConfig( false, true );
@@ -1115,44 +1133,54 @@ static void TestFadeKeepsForeignSurfacesInPlace() {
 	PrimitiveSet_t set = { ws.inputPositions.data(), ws.inputAttributes.data(), count };
 	set.breaks = breaks;
 	set.breakCount = 4;
-	uint32_t lastBehind = 0u;
-	int doubled = 0;
+	std::vector<int> lastClassic( prims.size(), 255 );
 	for ( int fade = CAP_FADE_STEPS - 1; fade >= 0; --fade ) {
 		EXPECT_TRUE( BeginTransparencyView( mv, mvp, cfg, count, ws ), "a view with primitives begins" );
 		ProjectTransparencyPrims( set, 0, count, ws );
 		PlanTransparencyBatches( set, 0, count, fade, ws, [&prims]( uint32_t primIndex, BatchVertex_t verts[4] ) {
 			std::memcpy( verts, prims[primIndex].verts, sizeof( prims[primIndex].verts ) );
 		} );
+		std::vector<int> kept( prims.size(), 0 );
+		for ( const detail::Survivor_t &survivor : ws.survivors ) {
+			kept[survivor.primIndex] = 1;
+		}
 		// What the plan draws, run by run, with the breaks that come before it.
 		uint32_t next[2] = { 0u, 0u };
 		uint32_t passed = 0u;
-		uint32_t behind = 0u;
-		std::vector<int> strengths( prims.size(), 0 );
+		int64_t lastPrim = -1;
+		std::vector<int> behind( prims.size(), 0 );
+		std::vector<int> classic( prims.size(), 0 );
 		for ( const detail::FlushedRun_t &run : ws.flushedRuns ) {
 			EXPECT_TRUE( run.breaksBefore >= passed && run.breaksBefore <= 4u, "runs pass the breaks in order" );
 			passed = run.breaksBefore;
 			for ( uint32_t n = 0; n < run.itemCount; ++n ) {
 				const detail::StreamEmitItem_t &item = ws.streamItems[run.stream][next[run.stream]++];
-				doubled += ( strengths[item.primIndex] != 0 ) ? 1 : 0;
-				strengths[item.primIndex] += static_cast<int>( item.strength );
-				uint32_t classic = 0u;
-				while ( classic < 4u && breaks[classic] <= item.primIndex ) {
-					++classic;
+				const int strength = static_cast<int>( item.strength );
+				EXPECT_TRUE( strength > 0, "nothing invisible is drawn" );
+				const int classicStrength = static_cast<int>( detail::ClassicStrength( prims[item.primIndex].fadeMode, run.stream, fade ) );
+				if ( lastPrim < 0 && kept[item.primIndex] != 0 && behind[item.primIndex] == 0 && strength == 255 - classicStrength ) {
+					behind[item.primIndex] = strength;
+					EXPECT_TRUE( passed == 0u, "what the cap keeps is behind the foreign surfaces" );
+					continue;
 				}
-				EXPECT_TRUE( passed == 0u || passed == classic, "a primitive is at its classic place or at the back" );
-				behind += ( passed == 0u && classic > 0u ) ? 1u : 0u;
+				uint32_t place = 0u;
+				while ( place < 4u && breaks[place] <= item.primIndex ) {
+					++place;
+				}
+				EXPECT_TRUE( passed == place && static_cast<int64_t>( item.primIndex ) > lastPrim, "the classic order stays as it is" );
+				lastPrim = static_cast<int64_t>( item.primIndex );
+				classic[item.primIndex] = strength;
 			}
 		}
-		for ( const detail::Survivor_t &survivor : ws.survivors ) {
-			EXPECT_TRUE( strengths[survivor.primIndex] == static_cast<int>( survivor.strength ), "both places together have the strength of one" );
+		for ( size_t i = 0; i < prims.size(); ++i ) {
+			const bool drawn = ( ws.prepared[i].flags & detail::PRIM_FLAG_VISIBLE ) != 0u;
+			EXPECT_TRUE( kept[i] == 0 || behind[i] + classic[i] == 255, "both places together have the strength of one" );
+			EXPECT_TRUE( !drawn || classic[i] <= lastClassic[i], "the classic picture only gets weaker" );
+			EXPECT_TRUE( !drawn || fade < CAP_FADE_STEPS - 1 || classic[i] >= 240, "a fade starts next to the classic picture" );
+			lastClassic[i] = classic[i];
 		}
-		if ( fade == CAP_FADE_STEPS - 1 ) {
-			EXPECT_TRUE( passed == 4u && behind < 80u, "a fade starts next to the classic order" );
-		}
-		EXPECT_TRUE( fade > 0 || passed == 0u, "the depth order draws foreign surfaces last" );
-		lastBehind = behind;
+		EXPECT_TRUE( fade > 0 ? ( fade < 4 || lastPrim >= 0 ) : lastPrim < 0, "the last step leaves only what the cap keeps" );
 	}
-	EXPECT_TRUE( lastBehind > 0u && doubled > 0, "primitives went to the back in steps" );
 }
 
 // The staged calls an engine front end makes, with projection and vertex output

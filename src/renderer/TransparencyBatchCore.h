@@ -1419,14 +1419,6 @@ struct FlushedRun_t {
 	uint32_t				breaksBefore;
 };
 
-// One draw of an unbatched fade. The primitives at the back come first in depth
-// order, then those at their classic places.
-struct MixedDraw_t {
-	uint32_t	key;
-	uint32_t	survivor;
-	uint32_t	strength;
-};
-
 struct StreamEmitItem_t {
 	uint32_t	primIndex;
 	uint32_t	clipSlice;
@@ -1482,10 +1474,7 @@ struct TransparencyBatchWorkspace_t {
 	std::vector<uint8_t>					featherTileClass;
 	std::vector<detail::ClipColumn_t>		clipColumns;
 
-	std::vector<uint32_t>					classicRanks;	// for an unbatched fade, by primitive
-	std::vector<uint32_t>					movedStrengths;	// how much of it is drawn at the back already
-	std::vector<uint32_t>					breakRanks;
-	std::vector<detail::MixedDraw_t>		mixedDraws;
+	std::vector<uint32_t>					classicPrims;	// what an unbatched fade still draws in the classic order
 	std::vector<detail::SchedNode_t>		schedNodes;
 	std::vector<detail::OpenBucket_t>		openBuckets[2];	// by TransparencyStream_t, oldest first
 	std::vector<detail::FlushedRun_t>		flushedRuns;
@@ -1866,7 +1855,8 @@ static inline void ScaleColor( uint8_t color[4], TransparencyFadeMode_t fadeMode
 // touches an evicted tile and 1 elsewhere. Tiles with four full corners merge
 // into maximal rectangles at full strength; the one-tile border fades to zero,
 // so no tile seam shows and no triangle enters an evicted tile. While the cap
-// fades, all touched tiles are drawn and no corner is weaker than capFade says.
+// fades with batching, all touched tiles are drawn and no corner is weaker than
+// capFade says.
 template <class V, typename FetchFn>
 static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t primIndex, const PreparedPrim_t &p,
 		const RowBits_t *touch, const RowBits_t *kept, TransparencyBatchWorkspace_t &ws, FetchFn &fetchVerts,
@@ -1907,7 +1897,8 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 	const int bw = p.tileMaxX - p.tileMinX + 1;
 	const int bh = p.tileMaxY - p.tileMinY + 1;
 	const int gw = bw + 1;
-	const float buriedWeight = static_cast<float>( ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
+	const float buriedWeight = ws.config.enableBatching
+		? static_cast<float>( ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS ) : 0.0f;
 	auto hasTile = [&p]( const RowBits_t *rows, int rx, int ry ) -> bool {
 		const int tx = p.tileMinX + rx;
 		return ( ( rows[p.tileMinY + ry].w[tx >> 6] >> ( tx & 63 ) ) & 1u ) != 0u;
@@ -2063,29 +2054,23 @@ static inline uint32_t ClipToSurvivingTiles( const PrimitiveSet_t &set, uint32_t
 	return static_cast<uint32_t>( ws.clipSlices.size() - 1u );
 }
 
-// An unbatched fade changes the draw order until MIX_MOVE_END and weakens what
-// the cap drops from MIX_FADE_START on.
-static constexpr float MIX_MOVE_END = 0.7f;
-static constexpr float MIX_FADE_START = 0.3f;
-
-// Sets how strongly a fading cap still draws the primitives it is about to
-// drop, which are the ones without a strength, and forgets those that are gone.
+// Sets how strongly a cap that fades with batching still draws the primitives it
+// is about to drop, which are the ones without a strength, and forgets those
+// that are gone.
 //
 // The farthest leave first, each over a quarter of the fade, in proportion to
 // the pixels they fill. Smoke hides what is behind it, so most of the change
 // comes from its few nearest dropped layers, and these get half of the time.
-//
-// An unbatched fade first has to hide them: the classic order may draw far smoke
-// on top. See MixDrawOrders.
+// Fire leaves faster: it must be gone before the smoke in front of it lets it
+// through, or the picture flashes.
 static inline void FadeBuriedPrims( const PrimitiveSet_t &set, const double buriedPixels[2], double &emittedPixels,
 		TransparencyBatchWorkspace_t &ws ) {
-	const bool mixed = !ws.config.enableBatching;
-	const float RAMP = mixed ? 1.0f : 0.25f;
+	static constexpr float RAMP = 0.25f;
 	static constexpr double NEAR_SMOKE_LAYERS = 4.0;
 	const double screenPixels = 4.0 * static_cast<double>( ws.grid.halfW ) * static_cast<double>( ws.grid.halfH );
 	const double nearSmoke = NEAR_SMOKE_LAYERS * screenPixels / ( buriedPixels[STREAM_ABSORBING] + 1.0 );
 	const float left = static_cast<float>( ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
-	const float front = ( 1.0f + RAMP ) * ( mixed ? MinF( left / ( 1.0f - MIX_FADE_START ), 1.0f ) : left );
+	const float front[2] = { ( 1.0f + RAMP ) * left, ( 1.0f + RAMP ) * left * left * left };	// by TransparencyStream_t
 	double nearerPixels[2] = { 0.0, 0.0 };
 	size_t drawn = 0u;
 	for ( size_t i = 0; i < ws.survivors.size(); ++i ) {
@@ -2097,7 +2082,7 @@ static inline void FadeBuriedPrims( const PrimitiveSet_t &set, const double buri
 			if ( s == STREAM_ABSORBING ) {
 				place *= ( 1.0 + nearSmoke ) / ( place + nearSmoke );
 			}
-			const float strength = ClampF( ( front - static_cast<float>( place ) ) / RAMP, 0.0f, 1.0f );
+			const float strength = ClampF( ( front[s] - static_cast<float>( place ) ) / RAMP, 0.0f, 1.0f );
 			if ( set.attributes[survivor.primIndex].fadeMode == FADE_NONE ) {
 				survivor.strength = ( strength >= 0.5f ) ? FULL_STRENGTH : 0u;
 			} else {
@@ -2122,6 +2107,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 	const BatchConfig_t &cfg = ws.config;
 	const int cap = cfg.maxLayersPerTile;
 	const bool exact = cfg.exactTileStats;
+	const bool fadeBuried = cfg.capFade > 0 && cfg.enableBatching;
 	const bool cutoffCanFire = OpacityCutoffCanFire( cfg );
 	const int minKeep = LayersKeptBeforeOpacityCutoff( cfg );
 	const size_t rowWordCount = static_cast<size_t>( g.tilesY * WORDS );
@@ -2156,9 +2142,9 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 	float opaqueDepth = 0.0f;
 	double emittedPixels = 0.0;
 	double buriedPixels[2] = { 0.0, 0.0 };
-	auto drop = [&ws, &buriedPixels]( uint32_t primIndex, int stream ) {
+	auto drop = [&ws, &buriedPixels, fadeBuried]( uint32_t primIndex, int stream ) {
 		ws.stats.droppedPrims++;
-		if ( ws.config.capFade > 0 ) {
+		if ( fadeBuried ) {
 			ws.survivors.push_back( { primIndex, NOT_CLIPPED, 0u } );
 			buriedPixels[stream] += ws.prepared[primIndex].uncappedAreaPx;
 		}
@@ -2186,7 +2172,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 		}
 
 		const bool smallPrim = ( p.flags & PRIM_FLAG_SMALL ) != 0u;
-		if ( !smallPrim && !exact && cfg.capFade == 0 ) {
+		if ( !smallPrim && !exact && !fadeBuried ) {
 			uint64_t open = 0u;
 			for ( int w = 0; w < WORDS; ++w ) {
 				const uint64_t range = RowMaskWord( p.tileMinX, p.tileMaxX, w );
@@ -2366,7 +2352,7 @@ static inline void CapTiles( const PrimitiveSet_t &set, int visibleCount, touchR
 		emittedPixels += emittedAreaPx;
 		ws.survivors.push_back( { primIndex, clipSlice, FULL_STRENGTH } );
 	}
-	if ( cfg.capFade > 0 ) {
+	if ( fadeBuried ) {
 		FadeBuriedPrims( set, buriedPixels, emittedPixels, ws );
 	}
 	ws.stats.emittedScreenPixels = emittedPixels;
@@ -2537,71 +2523,18 @@ static inline void ScheduleBatches( const PrimitiveSet_t &set, TransparencyBatch
 	}
 }
 
-// Prepares the draw order of an unbatched fade, which starts from the classic
-// order.
+// How strongly an unbatched fade still draws a primitive at its classic place.
 //
-// From the farthest to the nearest the primitives leave their classic places
-// and go to the back in depth order, in proportion to the pixels they fill.
-// Two of them so change places at most once, when the farther one leaves. The
-// surfaces between them never move: the depth order draws those after all
-// primitives, which is where the last one to leave puts them.
-//
-// One sprite in front of a face covers the whole screen, so none may jump.
-// Each is drawn at both places for a while, weaker at the one and stronger at
-// the other. With this MOVE_RAMP a third of them are drawn twice at a time.
-static inline void MixDrawOrders( const PrimitiveSet_t &set, int begin, int end, int visibleCount, double visiblePixels,
-		TransparencyBatchWorkspace_t &ws ) {
-	static constexpr float MOVE_RAMP = 0.5f;
-	EnsureSize( ws.classicRanks, static_cast<size_t>( end ) );
-	EnsureSize( ws.movedStrengths, static_cast<size_t>( end ) );
-	ws.breakRanks.clear();
-	uint32_t rank = 0u;
-	int nextBreak = 0;
-	for ( int i = begin; i <= end; ++i ) {
-		for ( ; nextBreak < set.breakCount && ( i == end || set.breaks[nextBreak] <= static_cast<uint32_t>( i ) ); ++nextBreak ) {
-			ws.breakRanks.push_back( rank );
-		}
-		if ( i < end && ( ws.prepared[static_cast<size_t>( i )].flags & PRIM_FLAG_VISIBLE ) != 0u ) {
-			ws.classicRanks[static_cast<size_t>( i )] = rank++;
-		}
+// Many weak layers of smoke hide nearly as much as a few strong ones, so the
+// strength falls fast at first and slowly at the end. Fire falls faster, as in
+// FadeBuriedPrims.
+static inline uint32_t ClassicStrength( TransparencyFadeMode_t fadeMode, TransparencyStream_t stream, int capFade ) {
+	if ( fadeMode == FADE_NONE ) {
+		return ( capFade * 2 >= CAP_FADE_STEPS ) ? FULL_STRENGTH : 0u;
 	}
-	const float done = static_cast<float>( CAP_FADE_STEPS - ws.config.capFade ) / static_cast<float>( CAP_FADE_STEPS );
-	const float front = ( 1.0f + MOVE_RAMP ) * MinF( done / MIX_MOVE_END, 1.0f );
-	double fartherPixels = 0.0;
-	for ( int order = visibleCount - 1; order >= 0; --order ) {
-		const uint32_t primIndex = ws.sortKeys[static_cast<size_t>( order )].primIndex;
-		const float place = static_cast<float>( fartherPixels / ( visiblePixels + 1.0 ) );
-		fartherPixels += ws.prepared[primIndex].uncappedAreaPx;
-		const float moved = ClampF( ( front - place ) / MOVE_RAMP, 0.0f, 1.0f );
-		ws.movedStrengths[primIndex] = ( set.attributes[primIndex].fadeMode == FADE_NONE )
-			? ( ( moved >= 0.5f ) ? FULL_STRENGTH : 0u )
-			: static_cast<uint32_t>( moved * static_cast<float>( FULL_STRENGTH ) + 0.5f );
-	}
-}
-
-// Lists what an unbatched fade draws, in draw order.
-static inline void ListMixedDraws( TransparencyBatchWorkspace_t &ws ) {
-	const uint32_t count = static_cast<uint32_t>( ws.survivors.size() );
-	ws.mixedDraws.clear();
-	for ( uint32_t i = count; i-- > 0u; ) {
-		const Survivor_t &survivor = ws.survivors[i];
-		const uint32_t atBack = ( survivor.strength * ws.movedStrengths[survivor.primIndex] + FULL_STRENGTH / 2u ) / FULL_STRENGTH;
-		if ( atBack > 0u ) {
-			ws.mixedDraws.push_back( { count - 1u - i, i, atBack } );
-		}
-	}
-	const std::ptrdiff_t backDraws = static_cast<std::ptrdiff_t>( ws.mixedDraws.size() );
-	for ( uint32_t i = count; i-- > 0u; ) {
-		const Survivor_t &survivor = ws.survivors[i];
-		const uint32_t atBack = ( survivor.strength * ws.movedStrengths[survivor.primIndex] + FULL_STRENGTH / 2u ) / FULL_STRENGTH;
-		if ( atBack < survivor.strength ) {
-			ws.mixedDraws.push_back( { count + ws.classicRanks[survivor.primIndex], i, survivor.strength - atBack } );
-		}
-	}
-	std::sort( ws.mixedDraws.begin() + backDraws, ws.mixedDraws.end(),
-		[]( const MixedDraw_t &a, const MixedDraw_t &b ) {
-			return ( a.key != b.key ) ? ( a.key < b.key ) : ( a.survivor > b.survivor );
-		} );
+	const float left = static_cast<float>( capFade ) / static_cast<float>( CAP_FADE_STEPS );
+	const float strength = left * left * ( stream == STREAM_EMISSIVE ? left : 1.0f );
+	return static_cast<uint32_t>( strength * static_cast<float>( FULL_STRENGTH ) + 0.5f );
 }
 
 // A weaker copy of a cut primitive.
@@ -2619,44 +2552,65 @@ static inline uint32_t CopyClipSlice( TransparencyBatchWorkspace_t &ws, uint32_t
 	return static_cast<uint32_t>( ws.clipSlices.size() - 1u );
 }
 
-// Without batching the exact order is kept and only neighbours are merged.
-static inline void ScheduleInOrder( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
-	const bool mixed = ws.config.capFade > 0;
-	if ( mixed ) {
-		ListMixedDraws( ws );
+static inline void AppendInOrder( const PrimitiveSet_t &set, const Survivor_t &survivor, uint32_t breaksBefore,
+		TransparencyBatchWorkspace_t &ws ) {
+	const PrimAttributes_t &a = set.attributes[survivor.primIndex];
+	const TransparencyStream_t stream = static_cast<TransparencyStream_t>( ws.prepared[survivor.primIndex].stream );
+	std::vector<StreamEmitItem_t> &items = ws.streamItems[stream];
+	if ( ws.flushedRuns.empty() || ws.flushedRuns.back().stream != stream || ws.flushedRuns.back().stateIndex != a.stateIndex
+			|| ws.flushedRuns.back().breaksBefore != breaksBefore ) {
+		ws.flushedRuns.push_back( { a.stateKey, a.stateIndex, stream, static_cast<uint32_t>( items.size() ), 0u, breaksBefore } );
 	}
-	const size_t count = mixed ? ws.mixedDraws.size() : ws.survivors.size();
-	const uint32_t survivorCount = static_cast<uint32_t>( ws.survivors.size() );
+	StreamEmitItem_t item = {};
+	SetEmitItem( ws, survivor, item );
+	items.push_back( item );
+	ws.flushedRuns.back().itemCount++;
+}
+
+// Without batching the exact order is kept and only neighbours are merged.
+//
+// A fade then has to lead from the classic draw order to the depth order. What
+// the cap keeps is drawn first, stronger from frame to frame, and all primitives
+// follow at their classic places, weaker by the same share. Nothing changes its
+// place, so no fire comes out from behind the smoke that hides it in both
+// pictures. The breaks stay where the classic order has them, behind everything
+// that the cap keeps, which is where the depth order draws them.
+static inline void ScheduleInOrder( const PrimitiveSet_t &set, TransparencyBatchWorkspace_t &ws ) {
+	const int capFade = ws.config.capFade;
+	const size_t count = ws.survivors.size() + ( capFade > 0 ? ws.classicPrims.size() : 0u );
 	for ( int s = 0; s < 2; ++s ) {
 		ws.streamItems[s].clear();
 		ws.streamItems[s].reserve( count );
 	}
 	ws.flushedRuns.clear();
 
-	uint32_t breaksBefore = 0u;
-	for ( size_t i = 0; i < count; ++i ) {
-		Survivor_t survivor = ws.survivors[mixed ? ws.mixedDraws[i].survivor : ( count - 1u - i )];
-		const PrimAttributes_t &a = set.attributes[survivor.primIndex];
-		const TransparencyStream_t stream = static_cast<TransparencyStream_t>( ws.prepared[survivor.primIndex].stream );
-		if ( mixed ) {
-			const MixedDraw_t &draw = ws.mixedDraws[i];
-			while ( breaksBefore < ws.breakRanks.size() && survivorCount + ws.breakRanks[breaksBefore] <= draw.key ) {
+	for ( size_t i = ws.survivors.size(); i-- > 0u; ) {
+		Survivor_t survivor = ws.survivors[i];
+		if ( capFade > 0 ) {
+			const TransparencyFadeMode_t fadeMode = set.attributes[survivor.primIndex].fadeMode;
+			const TransparencyStream_t stream = static_cast<TransparencyStream_t>( ws.prepared[survivor.primIndex].stream );
+			survivor.strength = FULL_STRENGTH - ClassicStrength( fadeMode, stream, capFade );
+			if ( survivor.strength == 0u ) {
+				continue;
+			}
+			if ( survivor.clipSlice != NOT_CLIPPED && survivor.strength != FULL_STRENGTH ) {
+				survivor.clipSlice = CopyClipSlice( ws, survivor.clipSlice, fadeMode, stream, survivor.strength );
+			}
+		}
+		AppendInOrder( set, survivor, 0u, ws );
+	}
+	if ( capFade > 0 ) {
+		uint32_t breaksBefore = 0u;
+		for ( const uint32_t primIndex : ws.classicPrims ) {
+			while ( breaksBefore < static_cast<uint32_t>( set.breakCount ) && set.breaks[breaksBefore] <= primIndex ) {
 				++breaksBefore;
 			}
-			if ( survivor.clipSlice != NOT_CLIPPED && draw.strength != FULL_STRENGTH ) {
-				survivor.clipSlice = CopyClipSlice( ws, survivor.clipSlice, a.fadeMode, stream, draw.strength );
+			const uint32_t strength = ClassicStrength( set.attributes[primIndex].fadeMode,
+				static_cast<TransparencyStream_t>( ws.prepared[primIndex].stream ), capFade );
+			if ( strength != 0u ) {
+				AppendInOrder( set, { primIndex, NOT_CLIPPED, strength }, breaksBefore, ws );
 			}
-			survivor.strength = draw.strength;
 		}
-		std::vector<StreamEmitItem_t> &items = ws.streamItems[stream];
-		if ( ws.flushedRuns.empty() || ws.flushedRuns.back().stream != stream || ws.flushedRuns.back().stateIndex != a.stateIndex
-				|| ws.flushedRuns.back().breaksBefore != breaksBefore ) {
-			ws.flushedRuns.push_back( { a.stateKey, a.stateIndex, stream, static_cast<uint32_t>( items.size() ), 0u, breaksBefore } );
-		}
-		StreamEmitItem_t item = {};
-		SetEmitItem( ws, survivor, item );
-		items.push_back( item );
-		ws.flushedRuns.back().itemCount++;
 	}
 }
 
@@ -2813,8 +2767,15 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 	detail::OrderEqualDepths( ws.sortKeys.data(), visibleCount, set.attributes );
 
 	const bool batching = cfg.enableBatching;
-	if ( !batching && cfg.capFade > 0 ) {
-		detail::MixDrawOrders( set, begin, end, visibleCount, uncappedPixels, ws );
+	const bool dissolve = !batching && cfg.capFade > 0;
+	if ( dissolve ) {
+		// Listed before capping, which hides primitives that touch no tile.
+		ws.classicPrims.clear();
+		for ( int i = begin; i < end; ++i ) {
+			if ( ( ws.prepared[static_cast<size_t>( i )].flags & detail::PRIM_FLAG_VISIBLE ) != 0u ) {
+				ws.classicPrims.push_back( static_cast<uint32_t>( i ) );
+			}
+		}
 	}
 	if ( capFade < 0 ) {
 		detail::KeepAllPrims( visibleCount, ws );
@@ -2833,6 +2794,9 @@ inline void PlanTransparencyBatches( const PrimitiveSet_t &set, int begin, int e
 		detail::ScheduleBatches( set, ws );
 	} else {
 		detail::ScheduleInOrder( set, ws );
+	}
+	if ( dissolve ) {
+		ws.stats.emittedScreenPixels += uncappedPixels;
 	}
 	if ( cfg.simdLevel == SIMD_LEVEL_SCALAR ) {
 		detail::CompactRuns<detail::ScalarVec4>( set, ws );
