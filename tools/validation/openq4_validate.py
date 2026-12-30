@@ -670,6 +670,7 @@ def run_python_tests(args: argparse.Namespace, root: Path, env: dict[str, str]) 
         root / "tools" / "tests" / "awakening_speeder_physics_contract.py",
         root / "tools" / "tests" / "game_retail_parity_contract.py",
         root / "tools" / "tests" / "awakening_gameplay_contract.py",
+        root / "tools" / "tests" / "companion_protection_contract.py",
         root / "tools" / "tests" / "awakening_content_repairs.py",
         root / "tools" / "tests" / "voice_generation_lines.py",
         root / "tools" / "tests" / "mp_buying_rules_contract.py",
