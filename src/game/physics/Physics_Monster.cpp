@@ -716,6 +716,19 @@ bool idPhysics_Monster::Evaluate( int timeStepMSec, int endTimeMSec ) {
 	// move the monster velocity into the frame of a pusher
 	current.velocity -= current.pushVelocity;
 
+	// A monster that lands on a descending pusher stops in the world frame, so the first push
+	// would read as an upward velocity as large as the pusher's speed: the monster hops off,
+	// lands with no velocity again, and never counts as on the ground until the pusher stops.
+	// The pusher has already carried it along, so let the landing take on the new downward push.
+	if ( !current.onGround && !fly && !forceDeltaMove && gravityNormal != vec3_zero ) {
+		const float downPush = current.pushVelocity * gravityNormal;
+		const float gainedPush = downPush - Max( 0.0f, current.lastPushVelocity * gravityNormal );
+		const float strip = Min( -( current.velocity * gravityNormal ), gainedPush );
+		if ( strip > 0.0f ) {
+			current.velocity += gravityNormal * strip;
+		}
+	}
+
 	// If a grounded monster was carried upward by an elevator/pusher that just stopped,
 	// strip the residual upward push component so stopping elevators do not launch grounded AI.
 	if ( current.onGround && !fly && !forceDeltaMove && current.pushVelocity == vec3_origin && current.lastPushVelocity != vec3_origin ) {

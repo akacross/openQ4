@@ -377,6 +377,7 @@ jobs:
             tools/tests/interaction_cull_bits_test.py \
             tools/tests/awakening_status_behavior.py \
             tools/tests/clip_owner_behavior.py \
+            tools/tests/monster_pusher_landing.py \
             tools/tests/clip_empty_model_behavior.py \
             tools/tests/medic_yield_behavior.py \
             tools/tests/awakening_m07_behavior.py \
@@ -1077,6 +1078,7 @@ jobs:
           python tools/tests/interaction_cull_bits_test.py
           python tools/tests/awakening_status_behavior.py
           python tools/tests/clip_owner_behavior.py
+          python tools/tests/monster_pusher_landing.py
           python tools/tests/clip_empty_model_behavior.py
           python tools/tests/medic_yield_behavior.py
           python tools/tests/awakening_m07_behavior.py

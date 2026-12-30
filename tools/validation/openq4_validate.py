@@ -639,6 +639,7 @@ def run_python_tests(args: argparse.Namespace, root: Path, env: dict[str, str]) 
         root / "tools" / "tests" / "awakening_m07_behavior.py",
         root / "tools" / "tests" / "awakening_chapter_behavior.py",
         root / "tools" / "tests" / "clip_owner_behavior.py",
+        root / "tools" / "tests" / "monster_pusher_landing.py",
         root / "tools" / "tests" / "clip_empty_model_behavior.py",
         root / "tools" / "tests" / "ui_engine_thread.py",
         root / "tools" / "tests" / "ui_generated_images.py",
