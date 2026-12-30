@@ -97,6 +97,20 @@ Completion substeps must keep three forms of evidence distinct:
   drain and scripted damage can bypass protection. Companions on foot
   remain vulnerable. The request for optional escort protection stays open.
 
+  **Companion protection ([#270](https://github.com/openQ4/openQ4/issues/270), 30 December 2026).**
+  With `g_protectCompanions 1`, one hit left a marine at 105, a Walker with a
+  friendly driver at 930 and the marines' tram at 549. Enemies and an empty
+  Walker still took damage. Low health plus a hit, `kill()` and a gib hit
+  still killed. The full Convoy escort was not played.
+
+  **Network 2 and Nexus Core ([#325](https://github.com/openQ4/openQ4/issues/325), [#326](https://github.com/openQ4/openQ4/issues/326), 30 December 2026).**
+  Killed during his crash landing, the Tower Guard now rests 7.1 s after
+  death with Corpse Time on Never and on 5 s, and the end of the level loads
+  `game/core1`. There, 8 of 8 marines that jump onto the lift stand on the
+  next tick, with Enhanced Physics on and off. Before, five of eight hung for
+  over four seconds. Pieces bound to movers on splines report no speed and
+  still sink away from under a monster.
+
   **Automatic fire ([#315](https://github.com/openQ4/openQ4/issues/315), 27 December 2026).**
   On Windows, held fire in `game/airdefense2` and `game/convoy2b` gave
   the same intervals on OpenGL and Vulkan. The unzoomed machinegun and

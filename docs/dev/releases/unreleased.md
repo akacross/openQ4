@@ -10,6 +10,21 @@ the [development roadmap](../roadmap.md) for current scope.
 
 ## Highlights
 
+- **Levels load completely on Vulkan when you switch away.** Minimizing the
+  game during a level change no longer leaves walls, models and weapons black
+  (#259).
+- **Toggle Crouch is easy to find.** It sits beside Toggle Zoom on
+  **Settings → Controls → Mouse**, and Jump ends the crouch (#324).
+- **Marines land on the Nexus Core lift.** They no longer hang in their
+  landing pose for several seconds while the lift goes down (#326).
+- **The Tower Guard stays down.** His body comes to rest in Network 2, also
+  with Corpse Time set to Never (#325).
+- **Keep your companions alive.** `g_protectCompanions 1` is a new
+  single-player cheat that covers the marines on your side and their
+  vehicles. Scripted deaths still happen (#270).
+- **Whole reflections instead of thin lines** with the experimental
+  Screen-Space Reflections (#323).
+- **The Steam Frame grip no longer opens the weapon wheel** during play (#275).
 - **Safer recovery when a save uses different scripts.** A failed load
   could leave the game in a state that caused a crash when leaving the map.
   You can keep your existing saves.
