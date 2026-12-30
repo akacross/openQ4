@@ -141,6 +141,7 @@ def validate_vulkan_lazy_residency_contract() -> None:
 RESIDENT_SUPPORT = r"""
 #undef NDEBUG
 #include <cassert>
+#include <cstddef>
 static int now = 1000, reads = 0, warnings = 0;
 static bool loadWorks = true, tableFull = false, onRenderThread = false, overlap = false;
 struct idImage {
