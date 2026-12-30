@@ -397,6 +397,7 @@ static VkDescriptorSet VK_SurfaceBuffer_AllocSet( VkDescriptorSetLayout layout )
 }
 
 static VkDescriptorSet VK_SurfaceBuffer_Descriptor( idImage *image ) {
+	image = VK_Exec_ResidentImage( image, NULL );
 	VkDescriptorSet set = image != NULL ? VK_Exec_ImageDescriptor( image->GetDeviceHandle(), true ) : VK_NULL_HANDLE;
 	return set != VK_NULL_HANDLE ? set : VK_Exec_ImageDescriptor( globalImages->whiteImage->GetDeviceHandle(), true );
 }
