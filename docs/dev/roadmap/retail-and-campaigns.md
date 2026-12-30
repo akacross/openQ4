@@ -143,6 +143,16 @@ Completion substeps must keep three forms of evidence distinct:
   They do not establish that the sound mixer dropped shots or let them
   overlap.
 
+  A campaign clock at 62.5 ticks per second was tried on 30 December and not
+  landed. All three weapons matched retail's intervals, a 45-second cinematic
+  stayed within 12 ms of its sound instead of drifting 1.8 s, multiplayer kept
+  60 ticks, and 0.16.0 saves and demos still played. Drawn motion got steadier
+  at 60 fps and under a 144 fps cap. At 120 fps its spread rose from 23.9% to
+  30.3% (median of five runs), and the cause is not known. With presentation
+  interpolation off, a 60 fps player would see a double step about three times
+  a second. Landing it also needs the gameplay-timing decision that
+  [HF-01](high-refresh.md) reserves.
+
   **Nexus Hub ambush ([#310](https://github.com/openQ4/openQ4/issues/310), 27 December 2026).**
   The convoy truck’s joint-bound collision box (`truck_clip_1`) already
   overlapped the Harvester. After a missed sweep, the rising-platform

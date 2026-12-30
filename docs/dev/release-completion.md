@@ -54,6 +54,12 @@ marines' tram lose no health. Characters the story means to kill still die. It
 is off each time you start the game and greyed out in multiplayer. The console
 command is `g_protectCompanions 1`.
 
+## Unreleased — Weapons stay on screen (#328)
+
+A very low **Weapon FOV** or an extreme weapon offset under **Settings → Game
+Options → View Weapon** can no longer push the gun off the screen. Your saved
+numbers do not change. To play without a visible weapon, turn off **Show Gun**.
+
 ## Unreleased — Gyro aim with an Android handheld (#330)
 
 On Android, a gamepad without its own gyro can now aim with the phone's or
