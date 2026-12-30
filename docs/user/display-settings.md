@@ -501,7 +501,7 @@ If you chose **Centered** in an older build, select it again once. Older configs
 
 To play without a weapon on screen, turn off **Show Gun** on the same page instead of moving the weapon out of view.
 
-Use the three `cl_gun_*` offsets for fine adjustments. They stay in place when you change **Gun Position**. Centered takes its starting position from the barrel and ignores the old `g_gunY` offset.
+Use the three `cl_gun_*` offsets for fine adjustments. They stay in place when you change **Gun Position**. An offset stops working where it would push the weapon off the screen; the number you set is kept. Centered takes its starting position from the barrel and ignores the old `g_gunY` offset.
 
 ```cfg
 // Classic framing, slightly lower
