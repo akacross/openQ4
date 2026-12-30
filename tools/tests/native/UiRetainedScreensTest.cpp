@@ -364,6 +364,8 @@ static const std::set<std::string> PlayerSettings = {"ui_handicap","ui_identity"
 	"vr_playSpace","vr_body","vr_hudMode","vr_hrtf","vr_weaponPitch","vr_weaponYaw","vr_hudWidth",
 	// openQ4: GENERAL's VIDEO CAPTURE section
 	"com_videoFormat","com_videoQuality","com_videoFPS","com_videoHeight","com_videoAudio","com_videoTiming",
+	// openQ4: GENERAL's CHEATS section
+	"g_protectCompanions",
 	// openQ4: VIRTUAL REALITY's STEREOSCOPIC 3D section
 	"r_stereo3D","r_stereoSeparation","r_stereoConvergence","r_stereoSwapEyes",
 	// openQ4 (PAD): the Controller and Aim tabs
@@ -5537,6 +5539,7 @@ static void CheckGamePage(ScreenHost& host, const char* path) {
 		{"game_vrsnap","vr_snapTurnAngle"},{"game_viewkick","g_viewKick"},{"game_vr","vr_enable"},{"game_vrseparateconfig","vr_separateConfig"},{"game_vrcrouch","vr_physicalCrouch"},
 		{"game_videoformat","com_videoFormat"},{"game_videoquality","com_videoQuality"},{"game_videofps","com_videoFPS"},
 		{"game_videoheight","com_videoHeight"},{"game_videoaudio","com_videoAudio"},{"game_videotiming","com_videoTiming"},
+		{"game_protectcompanions","g_protectCompanions"},
 		{"game_screenshotnaming","r_screenshotNaming"},{"game_screenshotclipboard","r_screenshotCopyClipboard"},
 		{"game_screenshotnotice","r_screenshotNotice"},{"game_screenshotsound","r_screenshotSound"},
 		{"game_stereo3d","r_stereo3D"},{"game_stereodepth","r_stereoSeparation"},{"game_stereoconvergence","r_stereoConvergence"},
@@ -5610,6 +5613,19 @@ static void CheckGamePage(ScreenHost& host, const char* path) {
 	host.cvars["com_videoFormat"] = std::string("mp4");
 	runtime.Frame(viewport,0.62);
 	Check(runtime.FocusControl("game_videoaudio",0.63),"an MP4 records sound again");
+	// CHEATS closes the second column; in multiplayer, where the cheat does
+	// nothing, its row rests.
+	const auto cheat = bounds("game_protectcompanions");
+	Check(std::abs(cheat.x-interface.x) < .5f && cheat.y > bounds("game_videotiming").y,"CHEATS follows VIDEO CAPTURE");
+	Check(runtime.FocusControl("game_protectcompanions",0.64),"focus Protect Companions");
+	press(MenuInput::Accept,0.65);
+	Check(std::get<bool>(taken("set.g_protectCompanions").arguments.at("value")),"Accept protects the companions");
+	Check(runtime.SetState({{"game.multiplayer",true}},error,0.66),"a multiplayer game runs");
+	runtime.Frame(viewport,0.67);
+	Check(!runtime.FocusControl("game_protectcompanions",0.68),"the cheat rests in multiplayer");
+	Check(runtime.SetState({{"game.multiplayer",false}},error,0.69),"back in the campaign");
+	runtime.Frame(viewport,0.7);
+	Check(runtime.FocusControl("game_protectcompanions",0.71),"and wakes in the campaign");
 	// HUD: the crosshair colour list reads g_crosshairColor and offers the
 	// next colour once the 220 ms tab slide settles.
 	Check(runtime.RunEvent("onTabNext",1.0,effects,error),"the next tab");

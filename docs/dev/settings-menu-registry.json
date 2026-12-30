@@ -3995,6 +3995,25 @@
       "accessibility": "Focusable choiceDef row. The physics mode is committed when a map loads, so a change applies from the next map or saved game; in multiplayer every peer follows the server's value."
     },
     {
+      "id": "game.protect_companions",
+      "pane": "Game Options",
+      "section": "Gameplay And View",
+      "path": "Settings > Game Options > Gameplay And View > Protect Companions",
+      "source": "game",
+      "container": "set_game_protectcompanions",
+      "widgets": [
+        "set_game_protectcompanions_value"
+      ],
+      "widget_type": "choice",
+      "label_key": "#str_234449",
+      "choices_key": "#str_234450",
+      "target_type": "cvar",
+      "target": "g_protectCompanions",
+      "default": "0",
+      "restart_required": false,
+      "accessibility": "Focusable choiceDef row under the Cheats heading. Greyed out and skipped while a multiplayer game runs; not archived, so it reads Off after each launch."
+    },
+    {
       "id": "game.gun_position",
       "pane": "Game Options",
       "section": "Gameplay And View",

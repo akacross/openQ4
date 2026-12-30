@@ -16779,6 +16779,9 @@ windowDef Desktop
 			set "set_game_cinematicshake_hover::visible" "1" ;
 			set "set_game_enhancedphysics::visible" "1" ;
 			set "set_game_enhancedphysics_hover::visible" "1" ;
+			set "set_game_cheats::visible" "1" ;
+			set "set_game_protectcompanions::visible" "1" ;
+			set "set_game_protectcompanions_hover::visible" "1" ;
 			set "set_game_viewweapon::visible" "1" ;
 			set "set_game_cl_gunfov::visible" "1" ;
 			set "set_game_cl_gunfov_hover::visible" "1" ;
@@ -16935,6 +16938,20 @@ windowDef Desktop
 			set "set_game_screenshotformat::noevents" "0" ;
 			set "set_game_autoskipcinematics::noevents" "0" ;
 			set "set_game_enhancedphysics::noevents" "0" ;
+			// does nothing in multiplayer, so it rests there
+			if ( "gui::ingame" == 2 ) {
+				set "set_game_protectcompanions_background::matcolor" "$desktop::grey1_4" ;
+				set "set_game_protectcompanions_description::forecolor" "$desktop::white_4" ;
+				set "set_game_protectcompanions_value::forecolor_w" "0.4" ;
+				set "set_game_protectcompanions_hover::visible" "0" ;
+				set "set_game_protectcompanions::noevents" "1" ;
+			} else {
+				set "set_game_protectcompanions_background::matcolor" "$desktop::corner" ;
+				set "set_game_protectcompanions_description::forecolor" "$desktop::white_8" ;
+				set "set_game_protectcompanions_value::forecolor_w" "0.8" ;
+				set "set_game_protectcompanions_hover::visible" "1" ;
+				set "set_game_protectcompanions::noevents" "0" ;
+			}
 			set "set_game_cl_gunfov::noevents" "0" ;
 			set "set_game_cl_gunfov_adjust::noevents" "0" ;
 			set "set_game_cl_gun_x::noevents" "0" ;
@@ -17122,6 +17139,9 @@ windowDef Desktop
 			set "set_game_cinematicshake_hover::visible" "0" ;
 			set "set_game_enhancedphysics::visible" "0" ;
 			set "set_game_enhancedphysics_hover::visible" "0" ;
+			set "set_game_cheats::visible" "0" ;
+			set "set_game_protectcompanions::visible" "0" ;
+			set "set_game_protectcompanions_hover::visible" "0" ;
 			set "set_game_viewweapon::visible" "0" ;
 			set "set_game_cl_gunfov::visible" "0" ;
 			set "set_game_cl_gunfov_hover::visible" "0" ;
@@ -17278,6 +17298,7 @@ windowDef Desktop
 			set "set_game_screenshotformat::noevents" "1" ;
 			set "set_game_autoskipcinematics::noevents" "1" ;
 			set "set_game_enhancedphysics::noevents" "1" ;
+			set "set_game_protectcompanions::noevents" "1" ;
 			set "set_game_cl_gunfov::noevents" "1" ;
 			set "set_game_cl_gunfov_adjust::noevents" "1" ;
 			set "set_game_cl_gun_x::noevents" "1" ;
@@ -19557,6 +19578,7 @@ windowDef Desktop
 				set "set_game_screenshotformat_background::matcolor_w" "0.4" ;
 				set "set_game_autoskipcinematics_background::matcolor_w" "0.4" ;
 				set "set_game_enhancedphysics_background::matcolor_w" "0.4" ;
+				set "set_game_protectcompanions_background::matcolor_w" "0.4" ;
 				set "set_game_cl_gunfov_background::matcolor_w" "0.4" ;
 				set "set_game_cl_gunfov_adjust_background::matcolor_w" "0.4" ;
 				set "set_game_cl_gun_x_background::matcolor_w" "0.4" ;
