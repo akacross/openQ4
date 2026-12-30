@@ -48,10 +48,17 @@ experimental and off by default.
 
 ## Unreleased — Protect your companions (#270)
 
-A new single-player cheat, `g_protectCompanions 1`, keeps the marines on your
-side, the vehicles they drive and the marines' tram from losing health.
-Characters the story means to kill still die. It is off each time you start the
-game and does nothing in multiplayer.
+**Settings → Game Options → General → Protect Companions** is a new
+single-player cheat. The marines on your side, the vehicles they drive and the
+marines' tram lose no health. Characters the story means to kill still die. It
+is off each time you start the game and greyed out in multiplayer. The console
+command is `g_protectCompanions 1`.
+
+## Unreleased — Gyro aim with an Android handheld (#330)
+
+On Android, a gamepad without its own gyro can now aim with the phone's or
+handheld's. Turn it on under **Settings → Controls → Aim → Gyro**. It is
+experimental and off by default. Headset builds do not use it.
 
 ## Unreleased — Steam Frame grip (#275)
 

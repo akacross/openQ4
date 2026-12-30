@@ -19,9 +19,13 @@ the [development roadmap](../roadmap.md) for current scope.
   landing pose for several seconds while the lift goes down (#326).
 - **The Tower Guard stays down.** His body comes to rest in Network 2, also
   with Corpse Time set to Never (#325).
-- **Keep your companions alive.** `g_protectCompanions 1` is a new
-  single-player cheat that covers the marines on your side and their
-  vehicles. Scripted deaths still happen (#270).
+- **Keep your companions alive.** **Protect Companions** under
+  **Settings → Game Options → General** is a new single-player cheat that
+  covers the marines on your side and their vehicles. Scripted deaths still
+  happen (#270).
+- **Aim by moving your Android handheld.** Gamepads without a gyro can use
+  the device's own. Turn on **Gyro** under **Settings → Controls → Aim**. It
+  is experimental, so tell us if a direction feels wrong (#330).
 - **Whole reflections instead of thin lines** with the experimental
   Screen-Space Reflections (#323).
 - **The Steam Frame grip no longer opens the weapon wheel** during play (#275).

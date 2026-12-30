@@ -101,7 +101,9 @@ Completion substeps must keep three forms of evidence distinct:
   With `g_protectCompanions 1`, one hit left a marine at 105, a Walker with a
   friendly driver at 930 and the marines' tram at 549. Enemies and an empty
   Walker still took damage. Low health plus a hit, `kill()` and a gib hit
-  still killed. The full Convoy escort was not played.
+  still killed. The full Convoy escort was not played. The **Protect
+  Companions** row in Game Options switched it in play: the same hit took
+  Cortez from 125 to 117 with the row off and left 117 with it on.
 
   **Network 2 and Nexus Core ([#325](https://github.com/openQ4/openQ4/issues/325), [#326](https://github.com/openQ4/openQ4/issues/326), 30 December 2026).**
   Killed during his crash landing, the Tower Guard now rests 7.1 s after

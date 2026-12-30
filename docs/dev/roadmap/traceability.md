@@ -19,7 +19,6 @@ list the release or commit that contains each fix.
 | [#260 MacBook fullscreen presets](https://github.com/openQ4/openQ4/issues/260) | PLAT-04, UI-01 | 0.16.0 accepts the smaller fullscreen area below the notch. Confirm Balanced → Ultra → Balanced on the built-in 16-inch display. |
 | [#262 DualSense rumble](https://github.com/openQ4/openQ4/issues/262) | PAD-08, PAD-09 | A [Windows retest](https://github.com/openQ4/openQ4/issues/262#issuecomment-8123599542) compares Test Rumble with gameplay. Local diagnostics distinguish muted output and unavailable motors. A physical DualSense is still needed. |
 | [#267 RADV sky mask crash](https://github.com/openQ4/openQ4/issues/267) | VK-01, PLAT-01 | The first patch still crashed on the RX 6500M. Verify the 0.16.0 dynamic-state fix with SSAO on and the default sky mask enabled in `game/airdefense1`. |
-| [#270 Vehicle and companion protection](https://github.com/openQ4/openQ4/issues/270) | Q4-02 | `g_protectCompanions` covers companions, the vehicles they drive and the tram. The menu row is still open. |
 | [#273 Awakening map builds](https://github.com/openQ4/openQ4/issues/273) | Q4-04, CORE-05 | 0.16.0 restores command-line expansion mounting. Check whether the later assertions, crashes and menu loss recur with the expansion mounted. |
 | [#274 Android microSD storage](https://github.com/openQ4/openQ4/issues/274) | AND-03 | [Direct PK4 reads](android.md) passed host tests after 0.16.0. Check storage use and relaunch on the Odin 2. The reporter’s loose configs and extracted `q4xbase` files sit outside the archive reader. |
 | [#275 Steam Frame controls and lighting](https://github.com/openQ4/openQ4/issues/275) | VR-02, VR-04 | The weapon-hand grip no longer opens the wheel on Steam Frame controllers. Recheck the grip and the lighting after Air Defense 1 → 2 on the headset. |
@@ -39,6 +38,8 @@ list the release or commit that contains each fix.
 - [#259 Black world after a level change](https://github.com/openQ4/openQ4/issues/259) (VK-01). A window minimized
   during the load stopped the texture loads for good. The same transition now
   loads every texture, and a draw loads a texture that is missing.
+- [#270 Companion protection](https://github.com/openQ4/openQ4/issues/270) (Q4-02). **Protect Companions** in Game
+  Options covers companions, the vehicles they drive and the tram.
 - [#323 Lines in reflections](https://github.com/openQ4/openQ4/issues/323) (REN-23). The search accepted a hit only
   where a step happened to end behind a surface. It now narrows each hit down.
 - [#324 Toggle Crouch](https://github.com/openQ4/openQ4/issues/324) (UI-01, PAD-06). The option has a row beside
@@ -53,7 +54,7 @@ list the release or commit that contains each fix.
 - [#328 Invisible weapons](https://github.com/openQ4/openQ4/issues/328) (UI-01). A low **Weapon FOV** hides several
   weapons and matches the report. Await the reporter's setting.
 - [#330 Gyro aim](https://github.com/openQ4/openQ4/issues/330) (PAD-04). The reporter's Android handheld has its own
-  gyro, which the Android version does not read yet.
+  gyro. The next build can lend it to the gamepad; await the reporter's check of the directions.
 
 ### Closed on 27 December
 
