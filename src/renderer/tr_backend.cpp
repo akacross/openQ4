@@ -1680,6 +1680,7 @@ void RB_ExecuteBackEndCommands( const emptyCommand_t *cmds ) {
 	// maps, cluster compute, Forward+) are honestly accounted inside gpuUs.
 	backEndStartTime = Sys_Milliseconds();
 	R_RendererMetrics_BeginGpuBackendFrame();
+	const unsigned long long modernPipelineStart = R_RendererMetrics_CpuClock();
 	if ( R_ScenePackets_SidePipelineRequired() ) {
 		auto nowUs = []() -> long long {
 			return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1692,7 +1693,8 @@ void RB_ExecuteBackEndCommands( const emptyCommand_t *cmds ) {
 		if ( !sceneScale.active && R_ScenePackets_FrontEndFrameAvailable() ) {
 			scenePackets = &R_ScenePackets_FrontEndFrame();
 		} else {
-			R_ScenePackets_BuildLegacyCommandStream( cmds, rg_backendScenePacketFrame );
+			R_ScenePackets_BuildLegacyCommandStream( cmds, rg_backendScenePacketFrame,
+				R_ScenePackets_ShadowMapCastersRead( cmds ) );
 			scenePackets = &rg_backendScenePacketFrame;
 		}
 		R_RendererMetrics_AddPacketBuildMsec( Sys_Milliseconds() - packetBuildStart );
@@ -1770,6 +1772,7 @@ void RB_ExecuteBackEndCommands( const emptyCommand_t *cmds ) {
 		// The ES module has no native PBR owner (draw_pbr.cpp is not built).
 		RB_GLPBR_AdoptExecutorFrame();
 #endif
+		R_RendererMetrics_EndBackEndPhase( RENDERER_BACKEND_MODERN_PIPELINE, modernPipelineStart );
 		rg_modernStatMirrorsZeroed = false;	// active frame wrote real stats; re-zero on next dormant frame
 	} else {
 		// the zeroed stat mirrors cannot change while the side pipeline is
@@ -1853,6 +1856,7 @@ void RB_ExecuteBackEndCommands( const emptyCommand_t *cmds ) {
 			pendingSharedSubview = sharedSubview != NULL
 				&& R_ClassicSubviewDomain_IsCaptureBacked( *sharedSubview )
 				? sharedSubview : NULL;
+			const unsigned long long drawViewStart = R_RendererMetrics_CpuClock();
 			R_RendererMetrics_BeginGpuTimer( drawView->viewEntitys ? RENDERER_GPU_TIMER_DRAW3D : RENDERER_GPU_TIMER_DRAW2D );
 			const bool sharedRenderDemo = drawView->viewEntitys != NULL
 				&& r_rendererSharedSpecialFrame.GetBool()
@@ -1884,6 +1888,7 @@ void RB_ExecuteBackEndCommands( const emptyCommand_t *cmds ) {
 				RB_DrawView( cmds );
 			}
 			R_RendererMetrics_EndGpuTimer();
+			R_RendererMetrics_EndBackEndPhase( drawView->viewEntitys ? RENDERER_BACKEND_DRAW3D : RENDERER_BACKEND_DRAW2D, drawViewStart );
 			if ( ((const drawSurfsCommand_t *)cmds)->viewDef->viewEntitys ) {
 				c_draw3d++;
 			}
@@ -1976,14 +1981,18 @@ void RB_ExecuteBackEndCommands( const emptyCommand_t *cmds ) {
 			c_renderTargetOps++;
 			break;
 		case RC_SWAP_BUFFERS: {
+			const unsigned long long composeStart = R_RendererMetrics_CpuClock();
 			R_ModernGLExecutor_ComposeVisibleFrame();
+			R_RendererMetrics_EndBackEndPhase( RENDERER_BACKEND_COMPOSE, composeStart );
 			R_ModernGLExecutor_DrawDepthDebugOverlay();
 			R_ModernGLExecutor_DrawGBufferDebugOverlay();
 			R_ModernGLExecutor_DrawDeferredDebugOverlay();
 			R_ModernClusteredLighting_DrawDebugOverlay();
 			R_RendererMetrics_BeginGpuTimer( RENDERER_GPU_TIMER_SWAP_BUFFERS );
 			const int presentStart = Sys_Milliseconds();
+			const unsigned long long presentClock = R_RendererMetrics_CpuClock();
 			RB_SwapBuffers( cmds );
+			R_RendererMetrics_EndBackEndPhase( RENDERER_BACKEND_PRESENT, presentClock );
 			R_RendererMetrics_AddPresentMsec( Sys_Milliseconds() - presentStart );
 			R_RendererMetrics_EndGpuTimer();
 			c_swapBuffers++;

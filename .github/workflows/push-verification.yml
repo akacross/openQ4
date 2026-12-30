@@ -103,6 +103,8 @@ jobs:
             tools/tests/mp_mvd_quota_smoke.py \
             tools/tests/mp_mvd_seek_smoke.py \
             tools/tests/performance_presets_smoke.py \
+            tools/tests/renderer_declined_features.py \
+            tools/tests/renderer_render_thread_parity.py \
             tools/tests/renderer_transparency_batch.py \
             tools/tests/rendering_selection_smoke.py \
             tools/build/android_cross.py \
@@ -809,6 +811,7 @@ jobs:
             tools/tests/openxr_vr_wall_clearance_smoke.py \
             tools/tests/openxr_vr_haptics_smoke.py \
             tools/tests/openxr_vr_detection_smoke.py \
+            tools/tests/openxr_vr_occlusion_smoke.py \
             tools/tests/openxr_vr_surface_buffer_smoke.py \
             tools/tests/openxr_vr_wrist_smoke.py \
             tools/tests/renderer_display_presentation.py \

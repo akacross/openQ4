@@ -496,8 +496,8 @@ def test_parity_stays_unpromoted_and_follow_ons_have_separate_gates() -> None:
     # VR eyes share one history per frame, so the history-backed effects stand down
     require(
         temporal,
-        "const bool allowed = !R_TemporalPresentation_VRFrame();",
-        "advanced screen space stands down while a VR frame presents",
+        "const bool allowed = !R_TemporalPresentation_VRFrame()\n\t\t&& R_TemporalPresentation_ScreenSpaceEffectsSupported();",
+        "advanced screen space stands down while a VR frame presents, and where it cannot draw",
     )
 
     core = read("src/renderer/AdvancedScreenSpaceCore.h")
