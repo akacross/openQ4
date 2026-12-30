@@ -1961,18 +1961,38 @@ jobs:
           filter: blob:none
           fetch-depth: 0
 
+      # A pull request that changes nothing but Markdown files cannot change what
+      # this job builds, so it skips the hour-long build. The other jobs still
+      # run the native tests that read documents.
+      - name: Look for changes outside Markdown files
+        id: changes
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The checkout is the merge commit; its first parent is the base branch.
+          files="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+          docs_only=false
+          if [ -n "${files}" ] && ! grep -qv '\.md$' <<< "${files}"; then
+            docs_only=true
+          fi
+          echo "docs_only=${docs_only}" | tee -a "${GITHUB_OUTPUT}"
+
       - name: Setup Python
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-python@v7
         with:
           python-version: "3.x"
 
       - name: Setup Java for Android host storage validation
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Install Meson and Ninja
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -1980,6 +2000,7 @@ jobs:
           python -m pip install meson ninja
 
       - name: Install Linux native dependencies
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -2031,6 +2052,7 @@ jobs:
           done
 
       - name: Run sanitizer build
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -2049,6 +2071,7 @@ jobs:
             --extra-setup-arg=-Db_sanitize=address,undefined
 
       - name: Stage sanitizer runtime
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -2058,6 +2081,7 @@ jobs:
             --skip-subprojects
 
       - name: Run sanitizer native Wayland smoke
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -2113,6 +2137,7 @@ jobs:
             --output-dir "${output_dir}"
 
       - name: Run ThreadSanitizer multithreading native tests
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -2165,7 +2190,7 @@ jobs:
             openq4-warning-summary
 
       - name: Publish sanitizer validation artifacts
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: commit-linux-sanitizer-build-logs
