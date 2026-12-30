@@ -56,9 +56,9 @@ command is `g_protectCompanions 1`.
 
 ## Unreleased — Weapons stay on screen (#328)
 
-A very low **Weapon FOV** or an extreme weapon offset under **Settings → Game
-Options → View Weapon** can no longer push the gun off the screen. Your saved
-numbers do not change. To play without a visible weapon, turn off **Show Gun**.
+A very low **Weapon FOV** under **Settings → Game Options → View Weapon** can no
+longer push the gun off the screen: 1 to 49 now count as 50. Your saved number
+does not change. To play without a visible weapon, turn off **Show Gun**.
 
 ## Unreleased — Gyro aim with an Android handheld (#330)
 

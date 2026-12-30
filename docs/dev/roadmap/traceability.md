@@ -52,8 +52,9 @@ list the release or commit that contains each fix.
 ### New reports still open on 30 December
 
 - [#328 Invisible weapons](https://github.com/openQ4/openQ4/issues/328) (UI-01). A low **Weapon FOV** or an extreme
-  weapon offset hides weapons and matches the report. Neither can push a weapon
-  off the screen now. Await the reporter's settings.
+  weapon offset hides weapons and matches the report. Weapon FOV now stops at 50,
+  where the 11 campaign weapons are in view. Open: the gauntlet at that limit,
+  the offsets, and the reporter's settings.
 - [#330 Gyro aim](https://github.com/openQ4/openQ4/issues/330) (PAD-04). The reporter's Android handheld has its own
   gyro. The next build can lend it to the gamepad; await the reporter's check of the directions.
 

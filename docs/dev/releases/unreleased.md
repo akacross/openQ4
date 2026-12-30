@@ -23,9 +23,9 @@ the [development roadmap](../roadmap.md) for current scope.
   **Settings → Game Options → General** is a new single-player cheat that
   covers the marines on your side and their vehicles. Scripted deaths still
   happen (#270).
-- **Your gun can't slip off the screen.** Extreme Weapon FOV and offset
-  settings no longer hide it. Turn off Show Gun if you prefer to play without
-  one (#328).
+- **A low Weapon FOV no longer hides your campaign weapons.** Values from 1 to
+  49 now count as 50. Turn off Show Gun if you prefer to play without one
+  (#328).
 - **Aim by moving your Android handheld.** Gamepads without a gyro can use
   the device's own. Turn on **Gyro** under **Settings → Controls → Aim**. It
   is experimental, so tell us if a direction feels wrong (#330).
