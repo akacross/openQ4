@@ -74,6 +74,11 @@ and untested drivers remain open, with no tolerance or support-tier change.
   from Ultra (4× MSAA) to Auto (Enhanced, MSAA off), with a renderer
   restart after each change. Both save copies matched the original after
   the runs. Match the player's save location on an Apple GPU next.
+  On 30 December, synchronization validation of `game/hub2` on Windows
+  showed that the last barrier of a frame ended after the stage the present
+  semaphore signals at (`PRESENT_AFTER_WRITE`). The barrier now uses that
+  stage, and seven reports became none. It is not known to be the cause of
+  the device loss.
 
   Progress, 10 November: Windows x64 support was rechecked on a clean
   debugoptimized build of `8735ad1b`, the first since the 4 October sign-off,

@@ -14,7 +14,7 @@ list the release or commit that contains each fix.
 | Report | Roadmap | Evidence and next check |
 | --- | --- | --- |
 | [#253 Air Defense 1 crate shadows](https://github.com/openQ4/openQ4/issues/253) | REN-03 | The [same corridor](https://github.com/openQ4/openQ4/issues/253#issuecomment-8124157119) shows floor shadows in retail and openQ4. GTAO darkened the floor beside the left stack by another 27%. Check any remaining object the reporter identifies. |
-| [#258 Vulkan frame stalls](https://github.com/openQ4/openQ4/issues/258) | VK-02, FPS-07 | A [player trace](https://github.com/openQ4/openQ4/issues/258#issuecomment-8123751019) shows 105 ms and 163 ms stalls. Only the second follows a swapchain rebuild. The local `com_speeds` fix removes a bogus first interval. Check for display or focus changes at the second stall. |
+| [#258 Vulkan frame stalls](https://github.com/openQ4/openQ4/issues/258) | VK-02, FPS-07 | A [player trace](https://github.com/openQ4/openQ4/issues/258#issuecomment-8123751019) shows 105 ms and 163 ms stalls. Only the second follows a swapchain rebuild. The local `com_speeds` fix removes a bogus first interval. The steady 16–19 ms `bk` frames between the stalls reproduce with a minimized window, which the log now names. [Opening the weapon wheel](https://github.com/openQ4/openQ4/issues/258#issuecomment-8209456116) hitches by 40–60 ms and may explain the single spikes; await the player's answer. |
 | [#259 Black world after a level change](https://github.com/openQ4/openQ4/issues/259) | VK-01, Q4-02 | Fixed on 30 December, see [below](#fixed-on-30-december). The reporters' own trigger and exclusive fullscreen are unconfirmed. |
 | [#260 MacBook fullscreen presets](https://github.com/openQ4/openQ4/issues/260) | PLAT-04, UI-01 | 0.16.0 accepts the smaller fullscreen area below the notch. Confirm Balanced → Ultra → Balanced on the built-in 16-inch display. |
 | [#262 DualSense rumble](https://github.com/openQ4/openQ4/issues/262) | PAD-08, PAD-09 | A [Windows retest](https://github.com/openQ4/openQ4/issues/262#issuecomment-8123599542) compares Test Rumble with gameplay. Local diagnostics distinguish muted output and unavailable motors. A physical DualSense is still needed. |
@@ -52,9 +52,8 @@ list the release or commit that contains each fix.
 ### New reports still open on 30 December
 
 - [#328 Invisible weapons](https://github.com/openQ4/openQ4/issues/328) (UI-01). A low **Weapon FOV** or an extreme
-  weapon offset hides weapons and matches the report. Weapon FOV now stops at 50,
-  where the 11 campaign weapons are in view. Open: the gauntlet at that limit,
-  the offsets, and the reporter's settings.
+  weapon offset hides weapons and matches the report. Weapon FOV now stops at 50, and
+  an offset stops where the gun could disappear. Await the reporter's settings.
 - [#330 Gyro aim](https://github.com/openQ4/openQ4/issues/330) (PAD-04). The reporter's Android handheld has its own
   gyro. The next build can lend it to the gamepad; await the reporter's check of the directions.
 
