@@ -424,6 +424,22 @@ Controllers with motion sensors or a touchpad (PlayStation controllers, Switch P
 
 Gyro aiming has its own speed. Mouse Sensitivity, Mouse CPI, Smooth Mouse, View Filter and mouse acceleration no longer change it, and it works with the mouse turned off.
 
+### Gyro on an Android phone or handheld
+
+*Experimental, not in 0.16.0, and not yet tried on a real device.*
+
+When the gamepad has no gyro of its own, as with the built-in controls of most handhelds and many clip-on and Bluetooth gamepads, openQ4 uses the gyro of the phone or handheld itself. Turn on **Gyro** as above; all the settings in the table work the same. A gamepad with its own gyro keeps using that.
+
+- It follows the screen: aiming stays the right way round when you turn the device over.
+- It needs a gamepad. Playing with the touch controls alone does not use the gyro.
+- With a separate Bluetooth gamepad, it is the phone that aims, not the gamepad in your hands. If the phone lies on a table or stands in a dock, leave **Gyro** off.
+- **Calibrate Gyro** measures the phone or handheld, so that is what must lie still.
+- `listControllers` prints `gyro source: this device` while it is in use, and which way up it takes the screen to be.
+
+If a direction is wrong, please [report it](https://github.com/openQ4/openQ4/issues) with that line. Until then, **Invert Gyro Turn** and **Invert Gyro Tilt** correct it.
+
+### If nothing happens
+
 If gyro or the touchpad does nothing, run `listControllers` to see whether the game can see them, and check that Steam Input is not turning them into mouse movement first (see the [Steam Deck guide](steam-deck.md)).
 
 ## Using the console

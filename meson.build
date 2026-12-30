@@ -4034,6 +4034,10 @@ if build_engine
     openq4_engine_sources += files('src/sys/openxr/OpenXRSystem.cpp', 'src/sys/openxr/OpenXRRuntimeProbe.cpp')
     client_engine_cpp_args += ['-DOPENQ4_OPENXR=1']
   endif
+  # The headset flavor keeps the device's motion for the player's head.
+  if host_system == 'android' and get_option('android_headset')
+    client_engine_cpp_args += ['-DOPENQ4_ANDROID_HEADSET=1']
+  endif
 
   # The in-game updater (manifest, verification, staging and its HTTPS
   # transport) is client-only too; win_update.cpp, globbed for both, compiles

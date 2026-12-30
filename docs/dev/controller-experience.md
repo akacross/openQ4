@@ -277,6 +277,30 @@ checks; Invert Gyro Turn and Invert Gyro Tilt correct either axis.
 Gyro aim does not wait for the mouse to be captured: a player with the mouse
 turned off still aims with the gyro.
 
+**A device's own gyro (Android).** `SDL_HINT_GAMECONTROLLER_SENSOR_FUSION` has
+SDL lend the phone's or handheld's gyro and accelerometer to a gamepad that
+reports none, so everything above applies to it. Not in the headset flavor
+(`OPENQ4_ANDROID_HEADSET`), whose motion is the player's head, and on no other
+platform.
+
+- *The way up.* SDL turns the axes once, when the gamepad opens, for the screen
+  in its `LANDSCAPE`. Held the other way up, x and z change sign: looking up
+  would look down, and Roll would steer the wrong way. `GyroForScreen` corrects
+  each sample from `SDL_GetCurrentDisplayOrientation`, portrait included. SDL's
+  Java layer notices a landscape turned over from its accelerometer listener,
+  because Android sends no configuration change for it.
+- *Calibration* runs before that turn: the bias belongs to the chip. It is stored
+  under the gamepad's identity, so two gamepads on one phone each measure it.
+- *Whose gyro it is.* SDL does not say. A lent gyro has no data rate, and only
+  lending opens the device's sensor. SDL's Android driver names no rate for a
+  gamepad's own gyro either, so while one gamepad borrows the device's gyro, a
+  co-pilot gamepad's own is taken for it and ignored.
+- *Co-pilot* gamepads do not borrow it: one motion would aim twice.
+- *Rate.* SDL asks Android for 60 samples a second.
+
+No device run has been recorded. `ControllerGyroTest.cpp` checks the turns for
+devices that are naturally portrait and naturally landscape.
+
 ## PAD-06: a complete layout
 
 **Context actions** give a few buttons a command while a context lasts,
