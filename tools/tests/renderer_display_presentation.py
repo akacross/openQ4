@@ -513,6 +513,10 @@ int main(){
     reset();vkCtx.surfaceExtentZero=true;surfaceExtent={0,0};
     assert(!VK_Device_RecreateSwapchain() && recreateCalls==0);for(const auto& call:calls)assert(call!="idle");
     surfaceExtent={1280,720};assert(VK_Device_RecreateSwapchain() && recreateCalls==1);
+    // The rebuild that ends it is counted as the restore, whatever asked for it.
+    assert(vkRecreateAccounting.lastReason==VK_RECREATE_RESTORED);
+    vkCtx.surfaceExtentZero=false;assert(VK_Device_RecreateSwapchainForReason(VK_RECREATE_ACQUIRE));
+    assert(vkRecreateAccounting.lastReason==VK_RECREATE_ACQUIRE);
     // Minimizing fails that first rebuild and leaves nothing to present into, but
     // the device is healthy: work left for a restart would never be done (#259).
     reset();recreateOkay=false;assert(!VK_Device_RecreateSwapchain());
