@@ -26,6 +26,8 @@ the [development roadmap](../roadmap.md) for current scope.
 - **Your gun can't slip off the screen.** A very low Weapon FOV or extreme
   weapon offsets no longer hide it, and your saved numbers stay as they are.
   Turn off Show Gun if you prefer to play without one (#328).
+- **The weapon wheel opens more smoothly.** Its longest frame is about a
+  quarter shorter. A short hitch can remain (#258).
 - **Aim by moving your Android handheld.** Gamepads without a gyro can use
   the device's own. Turn on **Gyro** under **Settings → Controls → Aim**. It
   is experimental, so tell us if a direction feels wrong (#330).

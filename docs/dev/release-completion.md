@@ -62,6 +62,11 @@ on the same page stop where the gun could disappear. Your saved numbers do not
 change, and at the default Weapon FOV offsets from -2 to 2 work as before. To
 play without a visible weapon, turn off **Show Gun**.
 
+## Unreleased — A smoother weapon wheel (#258)
+
+Opening the weapon wheel stutters less: its longest frame is about a quarter
+shorter. A short hitch can remain.
+
 ## Unreleased — Gyro aim with an Android handheld (#330)
 
 On Android, a gamepad without its own gyro can now aim with the phone's or
