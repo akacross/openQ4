@@ -241,6 +241,7 @@ TOOLTIPS = {
     "controls_freelook": "#str_233124",
     "controls_invertmouse": "#str_233125",
     "controls_togglezoom": "#str_233126",
+    "controls_crouchkey": "#str_233144",
     "controls_scopesensitivity": "#str_233127",
     "controls_msensitivity": "#str_233128",
     "controls_mcpi": "#str_233129",

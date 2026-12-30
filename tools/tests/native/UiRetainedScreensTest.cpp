@@ -5003,6 +5003,7 @@ static void CheckControlsPage(ScreenHost& host, const char* path) {
 	for (const char* tab : {"tab-move","tab-weapons","tab-attack","tab-other","tab-mouse","tab-controller","tab-aim"})
 		Check(document.Model().FindNode(tab) != nullptr,"the stock tabs, then the devices'");
 	CheckCvarRows(document,{{"controls_freelook","in_freeLook"},{"controls_togglezoom","in_toggleZoom"},
+		{"controls_crouchkey","in_toggleCrouch"},{"controls_togglecrouch","in_toggleCrouch"},
 		{"controls_scopesensitivity","pm_zoomedSlow"},{"controls_msensitivity","sensitivity"},
 		{"controls_controller","in_joystick"},{"controls_promptstyle","in_promptStyle"},{"controls_swapconfirm","in_swapConfirmBack"}});
 	Check(document.Model().FindNode("controls-move-note") && document.Model().FindNode("controls-other-note") &&

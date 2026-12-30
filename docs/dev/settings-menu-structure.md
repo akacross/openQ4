@@ -23,7 +23,7 @@ With `ui_retained 1` (the default) the Settings screen opens the retained SETTIN
 | Page | Tab | First column | Second column |
 |---|---|---|---|
 | Controls | Movement, Weapons, Attack/Look, Other | The stock bindings | The stock bindings (Other ends with Record Video, `toggleVideo`) |
-| Controls | Mouse | Aim: Free Look, Invert Mouse, Toggle Zoom, Scope Sensitivity. Mouse Input: Sensitivity, CPI, Smoothing, View Filter | Acceleration: Mouse Accel, Accel Offset, Accel Curve, Sensitivity Cap |
+| Controls | Mouse | Aim: Free Look, Invert Mouse, Toggle Zoom, Toggle Crouch (also on Controller), Scope Sensitivity. Mouse Input: Sensitivity, CPI, Smoothing, View Filter | Acceleration: Mouse Accel, Accel Offset, Accel Curve, Sensitivity Cap |
 | Controls | Controller | Sticks: Controller Input, Stick Layout, Dead Zone, Look Sensitivity, Look Curve, Invert Look, Wheel Sensitivity, Wheel Offset. Prompts: Prompt Style, Swap Confirm and Back | Triggers and Rumble: Trigger Threshold, Rumble, Rumble Strength, the low battery rumble pair. Gyro and Touch: Gyro, Gyro Sensitivity, Touchpad Mode, Touchpad Sensitivity, Touchscreen |
 | Game Options | General | Gameplay: Auto Reload, Auto Switch, Show Decals, Corpse Sink, Corpse Time, Enhanced Physics, Auto Skip Cinematics | Interface: Language, Console Access, Screenshot Format. Video Capture: Video Format, Video Quality, Video Frame Rate, Video Resolution, Record Sound, Video Timing |
 | Game Options | HUD | HUD: Layout, Size, Width, Safe Area Inset, Opacity, Toggle Objectives, Damage Direction, Pickup Messages, Weapon Strip | Crosshair: Custom Crosshair, the crosshair, Size, Color, Hit Marker, Animated Crosshair |
@@ -263,6 +263,7 @@ The Game Options pane is `p_settings_game` and is included from `content/baseoq4
 | Auto Reload | `choiceDef` | `set_game_autoreload_value` | `ui_autoReload` | `No;Yes` | Boolean picker. |
 | Auto Switch | `choiceDef` | `set_game_autoswitch_value` | `ui_autoSwitch` | `Off;Always;Smart` | 0 never, 1 always (Quake 4), 2 smart (default): see `docs/user/weapon-switching.md`. |
 | Toggle Zoom | `choiceDef` | `set_game_togglezoom_value` | `in_toggleZoom` | `No;Yes` | Boolean picker. |
+| Toggle Crouch | `choiceDef` | `set_game_togglecrouch_value` | `in_toggleCrouch` | `No;Yes` | Boolean picker. A press of Jump also ends the crouch. |
 | Scope Sensitivity | `sliderDef` + `editDef` | `set_game_scopesensitivity_slider_bar`, `set_game_scopesensitivity_value` | `pm_zoomedSlow` | `1..100`, step `1` | Percent of normal mouse, gyro/touchpad mouse-look, and controller look speed while scoped. Fresh configs default to `50`. |
 | Show Decals | `choiceDef` | `set_game_showdecals_value` | `g_decals` | `No;Yes` | Boolean picker. |
 | Show Gun | `choiceDef` | `set_game_showgun_value` | `ui_showGun` | `No;Yes` | Boolean picker. |

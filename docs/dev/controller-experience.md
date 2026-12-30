@@ -19,6 +19,7 @@ the real-hardware checklist is [controller qualification](controller-qualificati
 | Virtual test controllers | `src/sys/sdl3/VirtualController.inl` | `controller_runtime.py` |
 | Stick and gyro look in the usercmd and the late look | `src/framework/UsercmdGen.cpp` | `presentation_hf_contract.py`, `sp_turbo_weapon_wheel.py` |
 | Context actions, layouts, separate resets | `src/framework/KeyInput.cpp` | `controller_runtime.py --scenario layout` |
+| Toggle Crouch, and Jump ending it | `src/framework/CrouchToggle.h`, `UsercmdGen.cpp` | `openq4-crouch-toggle`, `controller_runtime.py --scenario crouch` |
 | Rumble mix, trigger pulses, side-biased hits | `src/sys/sys_local.cpp` | `controller_runtime.py --scenario feedback` |
 | Aim assistance targets, controller light and trigger feel | `src/game/Player.cpp` | `controller_runtime.py --scenario assist` |
 | The on-screen keyboard's layouts | `src/framework/OnScreenKeyboard.h` | `openq4-on-screen-keyboard` |

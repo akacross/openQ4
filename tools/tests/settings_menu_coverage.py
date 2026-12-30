@@ -1448,11 +1448,11 @@ def main() -> None:
     for token in (
         "rect\t204,104,377,16",
         "rect\t0,128,640,256",
-        "rect\t-24,-41,640,2858",
+        "rect\t-24,-41,640,2882",
         "rect\t613,128,16,256",
-        "high\t106",
+        "high\t107",
         "cvar\tgui_set_game_scroll",
-        "640,2858",
+        "640,2882",
     ):
         require(game_gui + mainmenu, token, "Game Options scroll coverage")
     for token in (
@@ -1462,15 +1462,15 @@ def main() -> None:
         "#str_229960",
         "game_section_choice",
         'set "gui::gui_set_game_scroll" "0"',
-        'set "gui::gui_set_game_scroll" "12"',
-        'set "gui::gui_set_game_scroll" "22"',
-        'set "gui::gui_set_game_scroll" "42"',
-        'set "gui::gui_set_game_scroll" "49"',
-        'set "gui::gui_set_game_scroll" "61"',
-        'set "gui::gui_set_game_scroll" "69"',
-        'set "gui::gui_set_game_scroll" "76"',
-        'set "gui::gui_set_game_scroll" "94"',
-        'set "gui::gui_set_game_scroll" "99"',
+        'set "gui::gui_set_game_scroll" "13"',
+        'set "gui::gui_set_game_scroll" "23"',
+        'set "gui::gui_set_game_scroll" "43"',
+        'set "gui::gui_set_game_scroll" "50"',
+        'set "gui::gui_set_game_scroll" "62"',
+        'set "gui::gui_set_game_scroll" "70"',
+        'set "gui::gui_set_game_scroll" "77"',
+        'set "gui::gui_set_game_scroll" "95"',
+        'set "gui::gui_set_game_scroll" "100"',
         'set "cmd" "applySettingsScroll game"',
         "set_game_section_choice::noevents",
     ):
@@ -1483,7 +1483,7 @@ def main() -> None:
     reject(audio_gui + mainmenu, "set gui_set_audio_scroll", "Audio scroll cvar command")
     for token in (
         'gui_set_sys_scroll( "gui_set_sys_scroll", "0", CVAR_GUI | CVAR_INTEGER, "display menu scroll step", 0, 29 )',
-        'gui_set_game_scroll( "gui_set_game_scroll", "0", CVAR_GUI | CVAR_INTEGER, "game menu scroll step", 0, 106 )',
+        'gui_set_game_scroll( "gui_set_game_scroll", "0", CVAR_GUI | CVAR_INTEGER, "game menu scroll step", 0, 107 )',
         "HandleMainMenuSettingsScrollInput( guiActive, event->evValue )",
         'MainMenuWindowStateEqualsInt( gui, "desktop::curr", page.expectedPage )',
         "MainMenuSettingsPopupIsVisible( gui )",

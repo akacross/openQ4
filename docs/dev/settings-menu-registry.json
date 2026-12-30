@@ -2352,6 +2352,25 @@
       "accessibility": "Standard focusable choiceDef row."
     },
     {
+      "id": "game.toggle_crouch",
+      "pane": "Game Options",
+      "section": "Gameplay And View",
+      "path": "Settings > Game Options > Gameplay And View > Toggle Crouch",
+      "source": "game",
+      "container": "set_game_togglecrouch",
+      "widgets": [
+        "set_game_togglecrouch_value"
+      ],
+      "widget_type": "choice",
+      "label_key": "#str_232745",
+      "choices_key": "#str_200059",
+      "target_type": "cvar",
+      "target": "in_toggleCrouch",
+      "default": "0",
+      "restart_required": false,
+      "accessibility": "Standard focusable choiceDef row."
+    },
+    {
       "id": "game.scope_sensitivity",
       "pane": "Game Options",
       "section": "Gameplay And View",
