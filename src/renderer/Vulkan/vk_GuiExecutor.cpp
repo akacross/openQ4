@@ -13847,7 +13847,10 @@ static bool VK_GuiExecutor_SubmitFrame( bool present ) {
 		toPresent.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
 		toPresent.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 		toPresent.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-		toPresent.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+		// The semaphore the present waits on signals after this stage. A later
+		// destination leaves the layout change unordered with that signal, and the
+		// image could be presented while it is still being transitioned.
+		toPresent.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 		toPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 		toPresent.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;

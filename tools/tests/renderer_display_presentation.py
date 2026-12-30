@@ -271,7 +271,11 @@ static VkResult vkResetFences(VkDevice,uint32_t,const VkFence*){return resetFenc
 static VkResult vkResetCommandBuffer(VkCommandBuffer,VkCommandBufferResetFlags){return resetResult;}
 static VkResult vkBeginCommandBuffer(VkCommandBuffer,const VkCommandBufferBeginInfo*){return beginResult;}
 static VkResult vkEndCommandBuffer(VkCommandBuffer){calls.emplace_back("end-command");return endResult;}
-static void vkCmdPipelineBarrier2(VkCommandBuffer,const VkDependencyInfo*){}
+static VkPipelineStageFlags2 presentTransitionStage=0;
+static void vkCmdPipelineBarrier2(VkCommandBuffer,const VkDependencyInfo* dep){
+    for(uint32_t i=0;i<dep->imageMemoryBarrierCount;++i)
+        if(dep->pImageMemoryBarriers[i].newLayout==VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)presentTransitionStage=dep->pImageMemoryBarriers[i].dstStageMask;
+}
 static VkResult vmaFlushAllocation(VmaAllocator,VmaAllocation,VkDeviceSize,VkDeviceSize){return flushResult;}
 static VkResult VK_Ring_Flush(const vkRing_t&){return flushResult;}
 static void vmaDestroyBuffer(VmaAllocator,VkBuffer,VmaAllocation){calls.emplace_back("destroy-upload");}
@@ -279,6 +283,9 @@ static VkResult vkAcquireNextImageKHR(VkDevice,VkSwapchainKHR,uint64_t,VkSemapho
 static VkResult vkQueueSubmit(VkQueue,uint32_t,const VkSubmitInfo*,VkFence){calls.emplace_back("upload-submit");return uploadResult;}
 static VkResult vkQueueSubmit2(VkQueue,uint32_t,const VkSubmitInfo2* info,VkFence){
     calls.emplace_back("submit"); ++submitCalls;
+    // The present waits on this signal, so it must come after the transition to
+    // the present layout: the two chain only through a stage they share.
+    if(info->signalSemaphoreInfoCount>0)assert((presentTransitionStage & info->pSignalSemaphoreInfos[0].stageMask)!=0);
     submittedWaits=info->waitSemaphoreInfoCount;submittedSignals=info->signalSemaphoreInfoCount;return queueResult;
 }
 static VkResult vkQueuePresentKHR(VkQueue,const VkPresentInfoKHR*){calls.emplace_back("present");++presentCalls;return presentResult;}
