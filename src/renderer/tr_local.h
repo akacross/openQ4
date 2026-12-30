@@ -2715,7 +2715,8 @@ void RB_LeaveDepthHack();
 //
 // The gun sits low and to one side of the view, so a narrow cl_gunfov magnifies
 // it off the screen: at 30 degrees nothing is left of most of them. This is the
-// narrowest one that is honored, as the angle across a 4:3 screen (#328).
+// narrowest one that is honored, as the angle across a 4:3 screen (#328). The
+// game keeps the gun offsets inside the same picture (VIEW_WEAPON_FOV_MIN).
 const float WEAPON_FOV_MIN = 50.0f;
 void R_GetDepthHackProjectionMatrix( const viewDef_t *viewDef, bool weaponDepthHack, float modelDepthHack, float matrix[16] );
 void RB_DrawElementsImmediate( const srfTriangles_t *tri );

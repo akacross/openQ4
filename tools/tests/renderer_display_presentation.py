@@ -271,7 +271,11 @@ static VkResult vkResetFences(VkDevice,uint32_t,const VkFence*){return resetFenc
 static VkResult vkResetCommandBuffer(VkCommandBuffer,VkCommandBufferResetFlags){return resetResult;}
 static VkResult vkBeginCommandBuffer(VkCommandBuffer,const VkCommandBufferBeginInfo*){return beginResult;}
 static VkResult vkEndCommandBuffer(VkCommandBuffer){calls.emplace_back("end-command");return endResult;}
-static void vkCmdPipelineBarrier2(VkCommandBuffer,const VkDependencyInfo*){}
+static VkPipelineStageFlags2 presentTransitionStage=0;
+static void vkCmdPipelineBarrier2(VkCommandBuffer,const VkDependencyInfo* dep){
+    for(uint32_t i=0;i<dep->imageMemoryBarrierCount;++i)
+        if(dep->pImageMemoryBarriers[i].newLayout==VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)presentTransitionStage=dep->pImageMemoryBarriers[i].dstStageMask;
+}
 static VkResult vmaFlushAllocation(VmaAllocator,VmaAllocation,VkDeviceSize,VkDeviceSize){return flushResult;}
 static VkResult VK_Ring_Flush(const vkRing_t&){return flushResult;}
 static void vmaDestroyBuffer(VmaAllocator,VkBuffer,VmaAllocation){calls.emplace_back("destroy-upload");}
@@ -279,6 +283,9 @@ static VkResult vkAcquireNextImageKHR(VkDevice,VkSwapchainKHR,uint64_t,VkSemapho
 static VkResult vkQueueSubmit(VkQueue,uint32_t,const VkSubmitInfo*,VkFence){calls.emplace_back("upload-submit");return uploadResult;}
 static VkResult vkQueueSubmit2(VkQueue,uint32_t,const VkSubmitInfo2* info,VkFence){
     calls.emplace_back("submit"); ++submitCalls;
+    // The present waits on this signal, so it must come after the transition to
+    // the present layout: the two chain only through a stage they share.
+    if(info->signalSemaphoreInfoCount>0)assert((presentTransitionStage & info->pSignalSemaphoreInfos[0].stageMask)!=0);
     submittedWaits=info->waitSemaphoreInfoCount;submittedSignals=info->signalSemaphoreInfoCount;return queueResult;
 }
 static VkResult vkQueuePresentKHR(VkQueue,const VkPresentInfoKHR*){calls.emplace_back("present");++presentCalls;return presentResult;}
@@ -506,6 +513,10 @@ int main(){
     reset();vkCtx.surfaceExtentZero=true;surfaceExtent={0,0};
     assert(!VK_Device_RecreateSwapchain() && recreateCalls==0);for(const auto& call:calls)assert(call!="idle");
     surfaceExtent={1280,720};assert(VK_Device_RecreateSwapchain() && recreateCalls==1);
+    // The rebuild that ends it is counted as the restore, whatever asked for it.
+    assert(vkRecreateAccounting.lastReason==VK_RECREATE_RESTORED);
+    vkCtx.surfaceExtentZero=false;assert(VK_Device_RecreateSwapchainForReason(VK_RECREATE_ACQUIRE));
+    assert(vkRecreateAccounting.lastReason==VK_RECREATE_ACQUIRE);
     // Minimizing fails that first rebuild and leaves nothing to present into, but
     // the device is healthy: work left for a restart would never be done (#259).
     reset();recreateOkay=false;assert(!VK_Device_RecreateSwapchain());
