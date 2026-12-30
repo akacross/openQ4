@@ -121,6 +121,7 @@ void VK_Device_BlockPresentation( renderDisplayOutcome_t outcome, VkResult error
 	vkCtx.presentationBlocked = true;
 	R_DisplayPresentationFailed( outcome, static_cast<int32_t>( error ) );
 	R_DisplayPresentationShutdown();
+	R_DisplayPresentationRequireRestart();
 	common->Warning( "Vulkan: %s failed (%d); presentation requires a full device restart", operation, (int)error );
 	if ( error == VK_ERROR_DEVICE_LOST ) {
 		VK_Checkpoint_DumpQueues( operation );
