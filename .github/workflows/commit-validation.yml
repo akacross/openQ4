@@ -338,6 +338,7 @@ jobs:
             tools/tests/awakening_speeder_physics_contract.py \
             tools/tests/game_retail_parity_contract.py \
             tools/tests/awakening_gameplay_contract.py \
+            tools/tests/companion_protection_contract.py \
             tools/tests/awakening_content_repairs.py \
             tools/tests/voice_generation_lines.py \
             tools/tests/mp_buying_rules_contract.py \
@@ -373,6 +374,8 @@ jobs:
             tools/tests/interaction_cull_bits_test.py \
             tools/tests/awakening_status_behavior.py \
             tools/tests/clip_owner_behavior.py \
+            tools/tests/monster_pusher_landing.py \
+            tools/tests/dead_ragdoll_placement.py \
             tools/tests/clip_empty_model_behavior.py \
             tools/tests/medic_yield_behavior.py \
             tools/tests/awakening_m07_behavior.py \
@@ -1046,6 +1049,7 @@ jobs:
           python tools/tests/awakening_speeder_physics_contract.py
           python tools/tests/game_retail_parity_contract.py
           python tools/tests/awakening_gameplay_contract.py
+          python tools/tests/companion_protection_contract.py
           python tools/tests/awakening_content_repairs.py
           python tools/tests/voice_generation_lines.py
           python tools/tests/mp_buying_rules_contract.py
@@ -1073,6 +1077,8 @@ jobs:
           python tools/tests/interaction_cull_bits_test.py
           python tools/tests/awakening_status_behavior.py
           python tools/tests/clip_owner_behavior.py
+          python tools/tests/monster_pusher_landing.py
+          python tools/tests/dead_ragdoll_placement.py
           python tools/tests/clip_empty_model_behavior.py
           python tools/tests/medic_yield_behavior.py
           python tools/tests/awakening_m07_behavior.py

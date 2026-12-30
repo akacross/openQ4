@@ -12,6 +12,10 @@ Verifies:
    labelled frame/view/target identity, bounded slots, failed-submit discard,
    and absence of synchronous GPU waits on the diagnostic readback path.
 5. Bounded deferred-destroy queue retirement and memory telemetry.
+6. The narrowest weapon field of view (#328): both copies of
+   R_GetDepthHackProjectionMatrix agree for every value of the menu slider, on
+   every screen shape and with either aspect setting, and none of them magnifies
+   the weapon beyond the limit that keeps it on the screen.
 """
 
 from __future__ import annotations
@@ -186,6 +190,12 @@ def test_native_cpp_behaviors() -> None:
 
     calc_fov_body = function_body(debug_cpp, "static float VK_Debug_CalcFovForAspect( float fovX, float width, float height )")
     depth_hack_body = function_body(debug_cpp, "void R_GetDepthHackProjectionMatrix( const viewDef_t *viewDef, bool weaponDepthHack, float modelDepthHack, float matrix[16] )")
+    # The OpenGL and OpenGL ES copy of the same math, and the limit they share.
+    backend_cpp = read("src/renderer/tr_backend.cpp")
+    gl_calc_fov_body = function_body(backend_cpp, "static float RB_CalcFovForAspect( float fovX, float width, float height )")
+    gl_depth_hack_body = function_body(backend_cpp, "void R_GetDepthHackProjectionMatrix( const viewDef_t *viewDef, bool weaponDepthHack, float modelDepthHack, float matrix[16] )")
+    weapon_fov_min = re.search(r"^const float WEAPON_FOV_MIN = [\d.]+f;$", read("src/renderer/tr_local.h"), re.M)
+    assert weapon_fov_min, "Could not locate WEAPON_FOV_MIN in tr_local.h"
     print_stencil_body = function_body(debug_cpp, "void VK_DebugTools_PrintStencilReadback( const byte *stencil, int width, int height, int mode )")
     uses_range_body = function_body(hooks_h, "static inline bool\tVK_UsesWeaponDepthRange( const viewEntity_t *space )")
 
@@ -261,8 +271,13 @@ struct {{
 static float g_lastLineWidth = -1.0f;
 static void vkCmdSetLineWidth(void *, float w) {{ g_lastLineWidth = w; }}
 
+{weapon_fov_min.group(0)}
 {calc_fov_body}
 {depth_hack_body}
+namespace gl {{
+{gl_calc_fov_body}
+{gl_depth_hack_body}
+}}
 {print_stencil_body}
 {uses_range_body}
 
@@ -334,6 +349,41 @@ int main() {{
     R_GetDepthHackProjectionMatrix(&vd, true, 0.4f, m);
     assert(std::fabs(m[14] - (-6.4f)) < 1e-5f); // modelDepthHack takes precedence
     assert(std::fabs(m[0] - 1.0f) < 1e-6f);     // gunfov NOT applied
+
+    // 2b. The weapon field of view limit (#328)
+    const float narrowestY = VK_Debug_CalcFovForAspect(WEAPON_FOV_MIN, 4.0f, 3.0f);
+    const float mostY = 1.0f / std::tan(DEG2RAD(narrowestY) * 0.5f);
+    const int shapes[][2] = {{ {{ 1024, 768 }}, {{ 1280, 1024 }}, {{ 1280, 800 }}, {{ 1920, 1080 }}, {{ 3440, 1440 }}, {{ 5120, 1440 }} }};
+    for (const auto &shape : shapes) {{
+        vd.viewport = {{ 0, 0, shape[0] - 1, shape[1] - 1 }};
+        const float aspect = float(shape[0]) / float(shape[1]);
+        for (int adjust = 0; adjust < 2; ++adjust) {{
+            cl_gunfov_adjust.value = float(adjust);
+            float last = 0.0f;
+            for (int fov = 179; fov >= 0; --fov) {{
+                cl_gunfov.value = float(fov);
+                float g[16];
+                R_GetDepthHackProjectionMatrix(&vd, true, 0.0f, m);
+                gl::R_GetDepthHackProjectionMatrix(&vd, true, 0.0f, g);
+                for (int i = 0; i < 16; ++i) assert(std::fabs(m[i] - g[i]) < 1e-5f);
+                if (fov == 0) {{ // follows the view
+                    assert(m[0] == vd.projectionMatrix[0] && m[5] == vd.projectionMatrix[5]);
+                    continue;
+                }}
+                assert(m[5] <= mostY * 1.0001f);
+                assert(std::fabs(m[5] - m[0] * aspect) < 1e-3f * m[5]); // square pixels
+                assert(m[5] >= last * 0.9999f);                         // narrower never shrinks it
+                last = m[5];
+                // Values above the limit still mean exactly what they say.
+                const float wanted = std::fmin(float(fov), 160.0f);
+                if (adjust) {{
+                    if (wanted >= WEAPON_FOV_MIN) assert(std::fabs(m[5] * 3.0f / 4.0f - 1.0f / std::tan(DEG2RAD(wanted) * 0.5f)) < 1e-3f * m[5]);
+                }} else if (aspect / std::tan(DEG2RAD(wanted) * 0.5f) < mostY && wanted >= WEAPON_FOV_MIN) {{
+                    assert(std::fabs(m[0] - 1.0f / std::tan(DEG2RAD(wanted) * 0.5f)) < 1e-3f * m[0]);
+                }}
+            }}
+        }}
+    }}
 
     // 3. Stencil readback count & histogram scan formatting
     const byte stencil[4] = {{ 0, 1, 2, 3 }};

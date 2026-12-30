@@ -16,6 +16,61 @@ still needs confirmation on Apple hardware.
 protocol 2.42 and render demo v14 do not interoperate with 0.14.1. Its
 player-facing notes are [releases/v0.15.0.md](releases/v0.15.0.md).
 
+## Unreleased — Black walls after a level change on Vulkan (#259)
+
+Switching away from the game while a level loads no longer leaves walls, models
+and weapons black. A texture the load missed is now loaded when it is needed.
+Exclusive fullscreen has not been tested.
+
+## Unreleased — Toggle Crouch (#324)
+
+**Toggle Crouch** now sits beside **Toggle Zoom** on **Settings → Controls →
+Mouse**, so keyboard and mouse players can find it. Press Crouch once to go
+down and again to stand. Jump also ends the crouch. It stays off by default.
+
+## Unreleased — Marines on the Nexus Core lift (#326)
+
+Enemies that jump onto a moving lift now land and fight. Before, they could
+hang in their landing pose for several seconds while the lift went down.
+
+## Unreleased — The Tower Guard stays down (#325)
+
+In Network 2, the Tower Guard's body comes to rest when you kill him during a
+crash landing. With **Corpse Time** set to **Never** it used to wiggle on the
+roof for good.
+
+## Unreleased — Reflection lines (#323)
+
+With **Screen-Space Reflections** on, walls and floors show whole reflections
+instead of rows of thin lines. More of the picture reflects than before. For a
+softer look, set `r_screenReflectionIntensity 0.2`. The option is still
+experimental and off by default.
+
+## Unreleased — Protect your companions (#270)
+
+**Settings → Game Options → General → Protect Companions** is a new
+single-player cheat. The marines on your side, the vehicles they drive and the
+marines' tram lose no health. Characters the story means to kill still die. It
+is off each time you start the game and greyed out in multiplayer. The console
+command is `g_protectCompanions 1`.
+
+## Unreleased — Weapons stay on screen (#328)
+
+A very low **Weapon FOV** under **Settings → Game Options → View Weapon** can no
+longer push the gun off the screen: 1 to 49 now count as 50. Your saved number
+does not change. To play without a visible weapon, turn off **Show Gun**.
+
+## Unreleased — Gyro aim with an Android handheld (#330)
+
+On Android, a gamepad without its own gyro can now aim with the phone's or
+handheld's. Turn it on under **Settings → Controls → Aim → Gyro**. It is
+experimental and off by default. Headset builds do not use it.
+
+## Unreleased — Steam Frame grip (#275)
+
+Squeezing the weapon-hand grip on a Steam Frame controller no longer opens the
+weapon wheel during play. Other VR controllers work as before.
+
 ## Unreleased — Real lamp shapes for map lights
 
 Map makers can give a light the measured shape of a real lamp by naming an IES

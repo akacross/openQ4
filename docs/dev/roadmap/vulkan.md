@@ -51,6 +51,19 @@ and untested drivers remain open, with no tolerance or support-tier change.
   and after loading a copy of the transition autosave. The reporter's
   exact route, graphics driver and trigger for the blackout remain unknown.
 
+  **Cause of the black world ([#259](https://github.com/openQ4/openQ4/issues/259), 30 December 2026).**
+  On Windows, a window minimized while `game/building_b` loads after
+  `game/convoy1` has no area, so its swapchain rebuild fails. The texture
+  loads took that for a lost device and left the rest to a restart that never
+  came: 351 textures with the defaults, 1,300 with
+  `com_levelLoadAssetRetentionMB 0`, which gives the reported picture. Only a
+  blocked device now waits for a restart, and a draw loads a missing texture.
+  Both cases end with none missing. Exclusive fullscreen is untested. With
+  `r_vkRenderThread 2` a draw cannot read files, so a missing texture keeps
+  its plain stand-in. `VK_Exec_ResidentImage`, `vk_SceneEffects.cpp`,
+  `vk_ShadowMap.cpp` and `vk_MaterialPrograms.cpp` need one main-thread load
+  queue before that mode can become a default.
+
   **Nexus Hub 2 on M4 Max ([#305](https://github.com/openQ4/openQ4/issues/305), 27 December 2026).**
   On macOS 15.8.5 with the 0.16.0 Metal bridge, the first world view
   in `game/hub2` preceded a frame fence failure (`VK_ERROR_DEVICE_LOST`).
