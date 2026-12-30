@@ -559,7 +559,9 @@ idPhysics_Monster::SetDelta
 */
 void idPhysics_Monster::SetDelta( const idVec3 &d ) {
 	delta = d;
-	if ( delta != vec3_origin ) {
+	// a piece bound to a lift starts to move without waking the monster that rests on it
+	float sinkSpeed;
+	if ( delta != vec3_origin || ( IsAtRest() && SinkingBoundFloor( sinkSpeed ) != ENTITYNUM_NONE ) ) {
 		Activate();
 	}
 }
@@ -665,6 +667,59 @@ void idPhysics_Monster::DisableImpact( void ) {
 
 /*
 ================
+idPhysics_Monster::SinkingBoundFloor
+
+Returns the static floor under the monster that a mover is taking down, and how fast it sinks.
+Attachments of an actor or of anything else that is not a mover are no such floor.
+================
+*/
+int idPhysics_Monster::SinkingBoundFloor( float &speed ) const {
+	for ( int i = 0; i < contacts.Num(); i++ ) {
+		const idEntity *piece = gameLocal.entities[ contacts[i].entityNum ];
+		if ( !piece || !piece->GetBindMaster() || contacts[i].normal * -gravityNormal < minFloorCosine ) {
+			continue;
+		}
+		const idPhysics *mover = piece->GetTeamMaster()->GetPhysics();
+		if ( !mover->IsType( idPhysics_Parametric::GetClassType() ) || !piece->GetPhysics()->IsType( idPhysics_Static::GetClassType() ) ) {
+			continue;
+		}
+		speed = mover->GetLinearVelocity() * gravityNormal;
+		if ( speed > 0.0f ) {
+			return contacts[i].entityNum;
+		}
+	}
+	return ENTITYNUM_NONE;
+}
+
+/*
+================
+idPhysics_Monster::FollowBoundFloor
+
+A pusher carries the monsters that stand on it. A static that is bound to it, such as a lamp in the
+deck of a lift, cannot push: it only sinks away from under them, and they would drop after it in
+steps without ever being on the ground. Take them down with it as a push would.
+================
+*/
+void idPhysics_Monster::FollowBoundFloor( float timeStep ) {
+	float speed;
+	if ( fly || forceDeltaMove || gravityNormal == vec3_zero || current.pushVelocity != vec3_origin || current.velocity * -gravityNormal > 1.0f ) {
+		return;
+	}
+	const int piece = SinkingBoundFloor( speed );
+	if ( piece == ENTITYNUM_NONE ) {
+		return;
+	}
+	trace_t trace;
+	const idVec3 down = current.origin + gravityNormal * ( speed * timeStep + CONTACT_EPSILON );
+	gameLocal.Translation( self, trace, current.origin, down, clipModel, clipModel->GetAxis(), clipMask, self );
+	if ( trace.fraction < 1.0f && trace.c.entityNum == piece ) {
+		current.pushVelocity = ( trace.endpos - current.origin ) / timeStep;
+		current.origin = trace.endpos;
+	}
+}
+
+/*
+================
 idPhysics_Monster::Evaluate
 ================
 */
@@ -712,6 +767,8 @@ bool idPhysics_Monster::Evaluate( int timeStepMSec, int endTimeMSec ) {
 	}
 
 	ActivateContactEntities();
+
+	FollowBoundFloor( timeStep );
 
 	// move the monster velocity into the frame of a pusher
 	current.velocity -= current.pushVelocity;

@@ -4,8 +4,9 @@
 A marine that dropped onto Nexus Core's descending lift stopped in the world
 frame. The first push then read as an upward velocity, so it hopped, landed and
 hopped again, never counted as on the ground, and held its drop pose until the
-scripted jump gave up. The method runs here as it is and with the landing rule
-cut out, which must bring the fault back.
+scripted jump gave up. A marine on a lamp bound to the lift did the same, since
+that carries nobody. The methods run here as they are and without the rules,
+which must bring the fault back.
 """
 from __future__ import annotations
 import argparse
@@ -41,11 +42,17 @@ def main():
             raise AssertionError(f'{signature} changed the saved monster state: {lines}')
 
     evaluate = function_body(source, 'bool idPhysics_Monster::Evaluate(', SOURCE.name)
+    bodies = {mark: function_body(source, signature, SOURCE.name) for mark, signature in {
+        '// @SINKING@': 'int idPhysics_Monster::SinkingBoundFloor(',
+        '// @FOLLOW@': 'void idPhysics_Monster::FollowBoundFloor(',
+        '// @SETDELTA@': 'void idPhysics_Monster::SetDelta('}.items()}
     if evaluate.count(RULE) != 1:
         raise AssertionError('idPhysics_Monster::Evaluate lost the landing rule (#326)')
     start = evaluate.index(RULE)
     end = evaluate.index('\n\t}\n', start) + len('\n\t}\n')
     fixture = (ROOT/'tools/tests/native/MonsterPusherLanding.cpp').read_text(encoding='utf-8')
+    for mark, body in bodies.items():
+        fixture = fixture.replace(mark, body)
     projection = output/'landing.cpp'
     projection.write_text(fixture.replace('// @WITH_RULE@', evaluate)
                           .replace('// @WITHOUT_RULE@', evaluate[:start]+evaluate[end:]), encoding='utf-8')

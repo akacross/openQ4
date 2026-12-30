@@ -40,11 +40,26 @@ template<class T> static T Max( T a, T b ) { return a > b ? a : b; }
 
 static const float CONTACT_EPSILON = 0.25f;
 enum monsterMoveResult_t { MM_OK, MM_SLIDING, MM_BLOCKED, MM_STEPPED, MM_FALLING };
-struct contactInfo_t { idVec3 normal; };
-struct trace_t { float fraction; contactInfo_t c; };
+struct contactInfo_t { idVec3 normal; int entityNum; };
+struct trace_t { float fraction; idVec3 endpos; contactInfo_t c; };
 struct monsterPState_t { int atRest; bool onGround; idVec3 origin, velocity, localOrigin, pushVelocity, lastPushVelocity; };
 
+enum { PHYSICS_STATIC, PHYSICS_PARAMETRIC, PHYSICS_MONSTER };
+struct idPhysics {
+	int type = PHYSICS_STATIC;
+	idVec3 velocity;
+	bool IsType( int t ) const { return type == t; }
+	const idVec3 &GetLinearVelocity( void ) const { return velocity; }
+};
+struct idPhysics_Static { static int GetClassType( void ) { return PHYSICS_STATIC; } };
+struct idPhysics_Parametric { static int GetClassType( void ) { return PHYSICS_PARAMETRIC; } };
+static const int ENTITYNUM_NONE = 4095;
 struct idEntity {
+	idPhysics physics;
+	idEntity *master = nullptr;
+	idEntity *GetBindMaster( void ) const { return master; }
+	idEntity *GetTeamMaster( void ) const { return master ? master : const_cast<idEntity *>( this ); }
+	const idPhysics *GetPhysics( void ) const { return &physics; }
 	struct idStr { const char *c_str( void ) const { return "monster"; } } name;
 	int GetClassType( void ) const { return 0; }
 	bool IsType( int ) const { return false; }
@@ -59,12 +74,33 @@ struct idClipModel {
 	void Link( idEntity *, int, const idVec3 &, const idMat3 & ) {}
 	void Unlink( void ) {}
 };
-static struct { void Warning( const char *, ... ) {} } gameLocal;
 
-// The world is one endless floor across the gravity direction. It is the pusher.
+// The world is one endless floor across the gravity direction. It is the pusher,
+// or a piece bound to the pusher that only moves along with it.
+static idEntity pusher, piece;
 struct World {
 	idVec3 up, side;
 	float floor = 0.0f;
+	bool bound = false;
+};
+static World *traceWorld;
+static struct {
+	idEntity *entities[2] = { &pusher, &piece };
+	void Warning( const char *, ... ) {}
+	void Translation( const idEntity *, trace_t &trace, const idVec3 &start, const idVec3 &end, const idClipModel *, const idMat3 &, int, const idEntity * ) {
+		const float from = start * traceWorld->up - traceWorld->floor, to = end * traceWorld->up - traceWorld->floor;
+		trace.fraction = to >= 0.0f || from <= to ? 1.0f : Max( 0.0f, from / ( from - to ) );
+		trace.endpos = start + ( end - start ) * trace.fraction;
+		trace.c.normal = traceWorld->up;
+		trace.c.entityNum = traceWorld->bound;
+	}
+} gameLocal;
+
+struct Contacts {
+	int count = 0;
+	contactInfo_t contact;
+	int Num( void ) const { return count; }
+	const contactInfo_t &operator[]( int ) const { return contact; }
 };
 
 template<bool WITH_RULE>
@@ -76,7 +112,10 @@ public:
 	idEntity entity, *self = &entity, *masterEntity = nullptr, *blockingEntity = nullptr;
 	idClipModel clip, *clipModel = &clip;
 	float masterYaw = 0, masterDeltaYaw = 0, minFloorCosine = 0.7f;
+	int clipMask = 0;
+	Contacts contacts;
 	bool awake = true;
+	int awakeTicks = 0;
 	bool fly = false, forceDeltaMove = false, useVelocityMove = false, contact = false;
 	monsterMoveResult_t moveResult = MM_OK;
 
@@ -102,13 +141,22 @@ public:
 		return MM_SLIDING;
 	}
 	monsterMoveResult_t StepMove( idVec3 &start, idVec3 &velocity, const idVec3 &move ) { trace_t impact; return SlideMove( start, velocity, move, &impact ); }
-	void EvaluateContacts( void ) { contact = Height() - world->floor <= CONTACT_EPSILON; }
-	void ClearContacts( void ) { contact = false; }
+	void EvaluateContacts( void ) {
+		contact = Height() - world->floor <= CONTACT_EPSILON;
+		contacts.count = contact;
+		contacts.contact.normal = world->up;
+		contacts.contact.entityNum = world->bound;
+	}
+	void ClearContacts( void ) { contact = false; contacts.count = 0; }
 	void ActivateContactEntities( void ) {}
 	void Rest( void ) { current.atRest = 0; current.velocity.Zero(); awake = false; }
 	void Activate( void ) { current.atRest = -1; awake = true; }
 	bool IsOutsideWorld( void ) const { return false; }
 
+	bool IsAtRest( void ) const { return current.atRest >= 0; }
+	int SinkingBoundFloor( float &speed ) const;
+	void FollowBoundFloor( float timeStep );
+	void SetDelta( const idVec3 &d );
 	bool Evaluate( int timeStepMSec, int endTimeMSec );
 
 	// what idPush does before the monster thinks: carry a rider, report the speed
@@ -120,14 +168,35 @@ public:
 	void Tick( const idVec3 &pusherVelocity, int ms ) {
 		const float step = MS2SEC( ms );
 		world->floor += ( pusherVelocity * world->up ) * step;
-		if ( contact && pusherVelocity != vec3_origin ) {
+		pusher.physics.velocity = pusherVelocity;
+		traceWorld = world;
+		if ( contact && !world->bound && pusherVelocity != vec3_origin ) {
 			Push( pusherVelocity, step );
 		}
+		SetDelta( vec3_origin );	// the AI sets it on every think
+		awakeTicks += awake;
 		if ( awake ) {
 			Evaluate( ms, 0 );
 		}
 	}
 };
+
+template<> int idPhysics_Monster<true>::SinkingBoundFloor( float &speed ) const {
+// @SINKING@
+}
+template<> void idPhysics_Monster<true>::FollowBoundFloor( float timeStep ) {
+// @FOLLOW@
+}
+template<> void idPhysics_Monster<true>::SetDelta( const idVec3 &d ) {
+// @SETDELTA@
+}
+template<> void idPhysics_Monster<false>::FollowBoundFloor( float ) {}
+template<> void idPhysics_Monster<false>::SetDelta( const idVec3 &d ) {
+	delta = d;
+	if ( delta != vec3_origin ) {
+		Activate();
+	}
+}
 
 template<> bool idPhysics_Monster<true>::Evaluate( int timeStepMSec, int endTimeMSec ) {
 	(void)endTimeMSec;
@@ -285,6 +354,91 @@ static void Crusher( const idVec3 &up, const idVec3 &side, float monsterSpeed ) 
 	}
 }
 
+// A static bound to the lift carries nobody: a monster on it has to follow it.
+static void BindPiece( int pieceType, int masterType, bool bound ) {
+	piece.master = bound ? &pusher : nullptr;
+	piece.physics.type = pieceType;
+	pusher.physics.type = masterType;
+}
+
+static void BoundPiece( const idVec3 &up, const idVec3 &side, float speed ) {
+	const idVec3 lift = up * -speed;
+	Run<true> with( up, side, 100.0f );
+	Run<false> without( up, side, 100.0f );
+	with.world.bound = without.world.bound = true;
+	BindPiece( PHYSICS_STATIC, PHYSICS_PARAMETRIC, true );
+	int landed = -1, groundedWith = 0, groundedWithout = 0;
+	bool attached = true;
+	for ( int tick = 0; tick < 300; tick++ ) {
+		with.monster.Tick( lift, 16 );
+		without.monster.Tick( lift, 16 );
+		if ( landed < 0 && with.monster.contact ) {
+			landed = tick;
+		} else if ( landed >= 0 && tick <= landed + 100 ) {
+			groundedWith += with.monster.current.onGround;
+			attached &= with.monster.contact;
+			groundedWithout += without.monster.current.onGround;
+		}
+	}
+	CHECK( landed > 0 && groundedWith == 100 && attached, "bound piece, speed %g: on the ground in %d of 100 ticks", speed, groundedWith );
+	CHECK( groundedWithout == 0, "bound piece, speed %g: the control was on the ground %d ticks", speed, groundedWithout );
+
+	// while the lift stands the monster comes to rest and sleeps
+	for ( int tick = 0; tick < 60; tick++ ) {
+		with.monster.Tick( vec3_origin, 16 );
+		with.monster.awakeTicks = tick < 10 ? 0 : with.monster.awakeTicks;
+	}
+	CHECK( with.monster.current.onGround && with.monster.IsAtRest(), "bound piece: no rest on a standing lift" );
+	CHECK( with.monster.awakeTicks == 0, "bound piece: awake for %d of 50 ticks on a standing lift", with.monster.awakeTicks );
+
+	// when it starts again the monster wakes at once; a sudden start may throw it up
+	// as any pusher does, but it lands and stays on the piece
+	int grounded = 0;
+	for ( int tick = 0; tick < 60; tick++ ) {
+		with.monster.Tick( lift, 16 );
+		if ( tick == 0 ) {
+			CHECK( with.monster.awakeTicks == 1, "bound piece, speed %g: asleep when the lift starts", speed );
+		}
+		grounded += tick >= 30 && with.monster.contact && with.monster.current.onGround;
+	}
+	CHECK( grounded == 30, "bound piece, speed %g: left behind when the lift starts again, %d of 30 ticks", speed, grounded );
+}
+
+// Every other floor is left alone, and a monster on it sleeps as before.
+static void OtherFloor( const idVec3 &up, const idVec3 &side, const idVec3 &speed, const char *what ) {
+	Run<true> with( up, side, 60.0f );
+	Run<false> without( up, side, 60.0f );
+	with.world.bound = without.world.bound = true;
+	bool same = true;
+	for ( int tick = 0; tick < 120; tick++ ) {
+		const idVec3 kick = tick == 90 ? up * 300.0f : vec3_origin;
+		if ( tick == 90 ) {
+			with.monster.Activate();
+			without.monster.Activate();
+		}
+		with.monster.current.velocity += kick;
+		without.monster.current.velocity += kick;
+		with.monster.Tick( speed, 16 );
+		without.monster.Tick( speed, 16 );
+		same &= SameState( with.monster.current, without.monster.current );
+	}
+	CHECK( same && with.monster.awakeTicks == without.monster.awakeTicks, "%s: same %d, awake for %d ticks instead of %d", what, same, with.monster.awakeTicks, without.monster.awakeTicks );
+}
+
+static void OtherFloors( const idVec3 &up, const idVec3 &side ) {
+	const idVec3 down = up * -38.5f;
+	BindPiece( PHYSICS_STATIC, PHYSICS_PARAMETRIC, true );
+	OtherFloor( up, side, vec3_origin, "a piece of a standing lift" );
+	OtherFloor( up, side, up * 38.5f, "a piece of a rising lift" );
+	OtherFloor( up, side, side * 38.5f, "a piece of a sliding lift" );
+	BindPiece( PHYSICS_STATIC, PHYSICS_MONSTER, true );
+	OtherFloor( up, side, down, "an attachment of an actor" );
+	BindPiece( PHYSICS_PARAMETRIC, PHYSICS_PARAMETRIC, true );
+	OtherFloor( up, side, down, "a piece that pushes by itself" );
+	BindPiece( PHYSICS_STATIC, PHYSICS_PARAMETRIC, false );
+	OtherFloor( up, side, vec3_origin, "level geometry" );
+}
+
 // Flying, scripted deltas and no gravity never take the rule.
 static void Exempt( const idVec3 &up, const idVec3 &side ) {
 	for ( int kind = 0; kind < 3; kind++ ) {
@@ -313,10 +467,12 @@ int main( void ) {
 		for ( float speed : speeds ) {
 			Landing( ups[i], sides[i], speed, 16 );
 			Landing( ups[i], sides[i], speed, 8 );
+			BoundPiece( ups[i], sides[i], speed );
 		}
 		Unchanged( ups[i], sides[i], ups[i] * 38.5f, "a rising" );
 		Unchanged( ups[i], sides[i], sides[i] * 120.0f, "a sideways" );
 		Unchanged( ups[i], sides[i], vec3_origin, "a still" );
+		OtherFloors( ups[i], sides[i] );
 		Riding( ups[i], sides[i] );
 		Knockback( ups[i], sides[i], 120.0f );
 		Knockback( ups[i], sides[i], 400.0f );
