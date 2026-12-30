@@ -2712,6 +2712,11 @@ void RB_LeaveDepthHack();
 // view projection with the model/weapon depth-hack transforms applied
 // (modelDepthHack wins; the weapon hack honors the cl_gunfov override);
 // shared so the fixed-function and packed-MD5R env-param paths cannot diverge
+//
+// The gun sits low and to one side of the view, so a narrow cl_gunfov magnifies
+// it off the screen: at 30 degrees nothing is left of most of them. This is the
+// narrowest one that is honored, as the angle across a 4:3 screen (#328).
+const float WEAPON_FOV_MIN = 50.0f;
 void R_GetDepthHackProjectionMatrix( const viewDef_t *viewDef, bool weaponDepthHack, float modelDepthHack, float matrix[16] );
 void RB_DrawElementsImmediate( const srfTriangles_t *tri );
 void RB_RenderTriangleSurface( const srfTriangles_t *tri );
